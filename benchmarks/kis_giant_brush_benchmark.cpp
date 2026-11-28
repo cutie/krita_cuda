@@ -24,8 +24,10 @@
 #include <kis_transaction.h>
 #include <KisRenderedDab.h>
 
+#ifdef HAVE_KRITA_GPU
 #include <KisCudaContext.h>
 #include <KisGpuTileCache.h>
+#endif
 
 namespace {
 
@@ -153,6 +155,7 @@ void KisGiantBrushBenchmark::benchmark4000pxStrokeAndMergeRgba16()
     runGiantStrokeBench(KoColorSpaceRegistry::instance()->rgb16(), "RGBA16");
 }
 
+#ifdef HAVE_KRITA_GPU
 namespace {
 
 void runGiantStrokeGpuBench(const KoColorSpace *cs, const char *label)
@@ -238,6 +241,14 @@ void runGiantStrokeGpuBench(const KoColorSpace *cs, const char *label)
 }
 
 } // namespace
+#else
+namespace {
+void runGiantStrokeGpuBench(const KoColorSpace *, const char *)
+{
+    QSKIP("Built without CUDA GPU canvas (libkritagpu)");
+}
+} // namespace
+#endif
 
 void KisGiantBrushBenchmark::benchmark4000pxCudaGpuRgba8()
 {

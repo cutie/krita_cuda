@@ -13,6 +13,8 @@
 #if !defined(QT_OPENGL_ES)
 #include <QOpenGLBuffer>
 #endif
+#include <QOpenGLContext>
+#include <QOpenGLExtraFunctions>
 
 #ifndef GL_BGRA
 #define GL_BGRA 0x814F
@@ -71,7 +73,8 @@ inline QRectF relativeRect(const QRect &br /* baseRect */,
 
 KisTextureTile::KisTextureTile(const QRect &imageRect, const KisGLTexturesInfo *texturesInfo,
                                const QByteArray &fillData, KisOpenGL::FilterMode filter,
-                               KisOpenGLBufferCircularStorage *bufferStorage, int numMipmapLevels, QOpenGLFunctions *fcn)
+                               KisOpenGLBufferCircularStorage *bufferStorage, int numMipmapLevels, QOpenGLFunctions *fcn,
+                               bool immutableStorage)
 
     : m_textureId(0)
     , m_tileRectInImagePixels(imageRect)
@@ -82,6 +85,7 @@ KisTextureTile::KisTextureTile(const QRect &imageRect, const KisGLTexturesInfo *
     , m_numMipmapLevels(numMipmapLevels)
     , f(fcn)
     , m_bufferStorage(bufferStorage)
+    , m_immutableStorage(immutableStorage)
 {
     const GLvoid *fd = fillData.constData();
 
@@ -97,19 +101,47 @@ KisTextureTile::KisTextureTile(const QRect &imageRect, const KisGLTexturesInfo *
 
     setTextureParameters();
 
-    KisOpenGLBufferCircularStorage::BufferBinder binder(
-        m_bufferStorage, &fd, fillData.size());
+    QOpenGLExtraFunctions *ef = m_immutableStorage && QOpenGLContext::currentContext()
+        ? QOpenGLContext::currentContext()->extraFunctions() : nullptr;
+    if (m_immutableStorage && !ef) {
+        m_immutableStorage = false;
+    }
 
-    f->glTexImage2D(GL_TEXTURE_2D, 0,
-                 m_texturesInfo->internalFormat,
-                 m_texturesInfo->width,
-                 m_texturesInfo->height, 0,
-                 m_texturesInfo->format,
-                 m_texturesInfo->type, fd);
+    {
+        KisOpenGLBufferCircularStorage::BufferBinder binder(
+            m_bufferStorage, &fd, fillData.size());
+
+        if (m_immutableStorage) {
+            // Fixed-size mip chain: storage never gets re-specified, so it can stay
+            // registered with CUDA for the lifetime of the tile.
+            ef->glTexStorage2D(GL_TEXTURE_2D, m_numMipmapLevels + 1,
+                               m_texturesInfo->internalFormat,
+                               m_texturesInfo->width,
+                               m_texturesInfo->height);
+            f->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                               m_texturesInfo->width,
+                               m_texturesInfo->height,
+                               m_texturesInfo->format,
+                               m_texturesInfo->type, fd);
+        } else {
+            f->glTexImage2D(GL_TEXTURE_2D, 0,
+                         m_texturesInfo->internalFormat,
+                         m_texturesInfo->width,
+                         m_texturesInfo->height, 0,
+                         m_texturesInfo->format,
+                         m_texturesInfo->type, fd);
+        }
+    }
 
     restoreTextureParameters();
 
-    setNeedsMipmapRegeneration();
+    if (m_immutableStorage) {
+        // All planes must be defined before CUDA or textureLod() touches them
+        regenerateMipmap();
+        setPreparedLodPlane(0);
+    } else {
+        setNeedsMipmapRegeneration();
+    }
 }
 
 KisTextureTile::~KisTextureTile()
@@ -142,6 +174,12 @@ void KisTextureTile::setPreparedLodPlane(int lod)
 {
     m_preparedLodPlane = lod;
     m_needsMipmapRegeneration = false;
+}
+
+void KisTextureTile::markUpdatedExternally()
+{
+    m_mipmapHasBeenAllocated = true;
+    setPreparedLodPlane(0);
 }
 
 void KisTextureTile::regenerateMipmap()
@@ -329,13 +367,24 @@ void KisTextureTile::update(const KisTextureTileUpdateInfo &updateInfo, bool blo
         KisOpenGLBufferCircularStorage::BufferBinder b(
             m_bufferStorage, &fd, updateInfo.patchPixelsLength());
 
-        f->glTexImage2D(GL_TEXTURE_2D, patchLevelOfDetail,
-                     m_texturesInfo->internalFormat,
-                     patchSize.width(),
-                     patchSize.height(), 0,
-                     m_texturesInfo->format,
-                     m_texturesInfo->type,
-                     fd);
+        if (m_immutableStorage) {
+            // Immutable storage cannot be re-specified (and must not be, while CUDA holds it)
+            f->glTexSubImage2D(GL_TEXTURE_2D, patchLevelOfDetail,
+                               0, 0,
+                               patchSize.width(),
+                               patchSize.height(),
+                               m_texturesInfo->format,
+                               m_texturesInfo->type,
+                               fd);
+        } else {
+            f->glTexImage2D(GL_TEXTURE_2D, patchLevelOfDetail,
+                         m_texturesInfo->internalFormat,
+                         patchSize.width(),
+                         patchSize.height(), 0,
+                         m_texturesInfo->format,
+                         m_texturesInfo->type,
+                         fd);
+        }
 
     } else {
         const GLvoid *fd = updateInfo.data();

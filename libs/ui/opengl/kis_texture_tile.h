@@ -11,6 +11,7 @@
 // no forward-declaration, used to get GL* primitive types defined
 #include <QOpenGLFunctions>
 
+#include "kritaui_export.h"
 #include "kis_opengl.h"
 
 
@@ -37,12 +38,13 @@ struct KisGLTexturesInfo {
     GLint type {0};
 };
 
-class KisTextureTile
+class KRITAUI_EXPORT KisTextureTile
 {
 public:
     KisTextureTile(const QRect &imageRect, const KisGLTexturesInfo *texturesInfo,
                    const QByteArray &fillData, KisOpenGL::FilterMode mode,
-                   KisOpenGLBufferCircularStorage *bufferStorage, int numMipmapLevels, QOpenGLFunctions *f);
+                   KisOpenGLBufferCircularStorage *bufferStorage, int numMipmapLevels, QOpenGLFunctions *f,
+                   bool immutableStorage = false);
     ~KisTextureTile();
 
     void setBufferStorage(KisOpenGLBufferCircularStorage *bufferStorage) {
@@ -76,6 +78,24 @@ public:
      */
     int bindToActiveTexture(bool blockMipmapRegeneration);
 
+    inline GLuint textureId() const {
+        return m_textureId;
+    }
+
+    /**
+     * True when the texture uses glTexStorage2D() (fixed mip chain), which is
+     * required for registering it with CUDA for zero-copy GPU canvas updates.
+     */
+    inline bool hasImmutableStorage() const {
+        return m_immutableStorage;
+    }
+
+    /**
+     * Called after the level 0 plane *and* the mip pyramid were rewritten
+     * outside of update() (e.g. by the CUDA GPU canvas presenter).
+     */
+    void markUpdatedExternally();
+
 private:
     inline void setTextureParameters();
     inline void restoreTextureParameters();
@@ -97,6 +117,7 @@ private:
     QOpenGLFunctions *f;
     KisOpenGLBufferCircularStorage *m_bufferStorage;
     bool m_mipmapHasBeenAllocated = false;
+    bool m_immutableStorage = false;
     Q_DISABLE_COPY(KisTextureTile)
 };
 

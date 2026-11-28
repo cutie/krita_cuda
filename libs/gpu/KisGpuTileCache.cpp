@@ -395,6 +395,10 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
     }
 
     cudaSetDevice(ctx->primaryDevice());
+    if (st != ctx->computeStream()) {
+        // Ensure any in-flight GPU dab/composite kernels have retired before readback DMA
+        ctx->synchronizeCompute();
+    }
     for (int i = 0; i < dirty.size(); ++i) {
         cudaMemcpyAsync(staging + size_t(i) * tileBytes,
                         dirty[i].d_ptr,

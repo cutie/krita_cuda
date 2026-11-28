@@ -45,6 +45,14 @@
 #include <half.h>
 #endif
 
+#include <kis_paint_device.h>
+#include "KisProofingConfiguration.h"
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuCanvasPresenter.h>
+#include <KisGpuTileCache.h>
+#endif
+
 #ifndef GL_CLAMP_TO_EDGE
 #define GL_CLAMP_TO_EDGE 0x812F
 #endif
@@ -84,6 +92,7 @@ KisOpenGLImageTextures::KisOpenGLImageTextures()
     if (cfg.useBlackPointCompensation()) m_conversionFlags |= KoColorConversionTransformation::BlackpointCompensation;
     if (!cfg.allowLCMSOptimization()) m_conversionFlags |= KoColorConversionTransformation::NoOptimization;
     m_useOcio = cfg.useOcio();
+    m_gpuPresentAllowed = cfg.readEntry<bool>("useCudaGpuCanvas", true);
 }
 
 KisOpenGLImageTextures::KisOpenGLImageTextures(KisImageWSP image,
@@ -101,6 +110,8 @@ KisOpenGLImageTextures::KisOpenGLImageTextures(KisImageWSP image,
     , m_initialized(false)
 {
     Q_ASSERT(renderingIntent < 4);
+    KisConfig cfg(true);
+    m_gpuPresentAllowed = cfg.readEntry<bool>("useCudaGpuCanvas", true);
 }
 
 void KisOpenGLImageTextures::initGL(QOpenGLFunctions *f)
@@ -132,6 +143,10 @@ KisOpenGLImageTextures::~KisOpenGLImageTextures()
     if (m_checkerTexture) {
         m_glFuncs->glDeleteTextures(1, &(*m_checkerTexture));
     }
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    delete m_gpuPresenter;
+    m_gpuPresenter = nullptr;
+#endif
 }
 
 KisImageSP KisOpenGLImageTextures::image() const
@@ -200,6 +215,9 @@ void KisOpenGLImageTextures::recreateImageTextureTiles()
         m_initialized = true;
         dbgUI  << "OpenGL: creating texture tiles of size" << m_texturesInfo.height << "x" << m_texturesInfo.width;
 
+        m_tileMipmapLevels = config.numMipmapLevels();
+        setupGpuPresenter();
+
         QVector<QRectF> tileImageRect;
         QVector<QRectF> tileTextureRect;
 
@@ -217,8 +235,9 @@ void KisOpenGLImageTextures::recreateImageTextureTiles()
                                                           emptyTileData,
                                                           mode,
                                                           m_bufferStorage.isValid() ? &m_bufferStorage : 0,
-                                                          config.numMipmapLevels(),
-                                                          f);
+                                                          m_tileMipmapLevels,
+                                                          f,
+                                                          m_gpuPresentActive);
                 m_textureTiles.append(tile);
                 tileImageRect.append(tile->tileRectInImagePixels());
                 tileTextureRect.append(tile->tileRectInTexturePixels());
@@ -261,6 +280,13 @@ void KisOpenGLImageTextures::recreateImageTextureTiles()
 void KisOpenGLImageTextures::destroyImageTextureTiles()
 {
     if (m_textureTiles.isEmpty()) return;
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    // CUDA must let go of the textures before GL deletes them
+    if (m_gpuPresenter) {
+        m_gpuPresenter->releaseAllTextures();
+    }
+#endif
 
     Q_FOREACH (KisTextureTile *tile, m_textureTiles) {
         delete tile;
@@ -410,6 +436,15 @@ void KisOpenGLImageTextures::updateConfig(bool useBuffer, int NumMipmapLevels)
     if(m_textureTiles.isEmpty()) return;
 
     const bool effectiveUseBuffer = KisOpenGL::shouldUseTextureBuffers(useBuffer);
+
+    if (m_gpuPresentActive && NumMipmapLevels != m_tileMipmapLevels) {
+        // Immutable mip chains cannot grow/shrink: rebuild tiles and re-upload
+        recreateImageTextureTiles();
+        KisOpenGLUpdateInfoSP info = updateCache(m_image->bounds(), m_image);
+        recalculateCache(info, false);
+        return;
+    }
+
     initBufferStorage(effectiveUseBuffer);
 
     Q_FOREACH (KisTextureTile *tile, m_textureTiles) {
@@ -493,8 +528,10 @@ void KisOpenGLImageTextures::setChannelFlags(const QBitArray &channelFlags)
     // OCIO has its own channel swizzling
     if (allChannelsSelected || m_useOcio) {
         m_updateInfoBuilder.setChannelFlags(QBitArray(), false, -1);
+        m_channelFlagsActive = false;
     } else {
         m_updateInfoBuilder.setChannelFlags(targetChannelFlags, onlyOneChannelSelected, selectedChannelIndex);
+        m_channelFlagsActive = !targetChannelFlags.isEmpty();
     }
 }
 
@@ -850,3 +887,113 @@ void KisOpenGLImageTextures::updateTextureFormat()
                           m_conversionFlags));
 }
 
+
+void KisOpenGLImageTextures::setGpuPresentAllowed(bool value)
+{
+    m_gpuPresentAllowed = value;
+}
+
+bool KisOpenGLImageTextures::isGpuPresentActive() const
+{
+    return m_gpuPresentActive;
+}
+
+void KisOpenGLImageTextures::setupGpuPresenter()
+{
+    m_gpuPresentActive = false;
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (!m_gpuPresentAllowed || !m_image || KisOpenGL::hasOpenGLES()) return;
+    if (m_texturesInfo.width != m_texturesInfo.height) return;
+    if (!KisGpuCanvasPresenter::isAvailableForCurrentGLContext()) return;
+
+    if (!m_gpuPresenter) {
+        m_gpuPresenter = new KisGpuCanvasPresenter();
+    }
+    m_gpuPresentActive = m_gpuPresenter->configure(m_image->projection()->colorSpace(),
+                                                   m_updateInfoBuilder.destinationColorSpace(),
+                                                   m_renderingIntent,
+                                                   m_conversionFlags,
+                                                   m_texturesInfo.internalFormat,
+                                                   m_texturesInfo.width,
+                                                   m_texturesInfo.height,
+                                                   m_tileMipmapLevels);
+    dbgUI << "CUDA GPU canvas present path:" << (m_gpuPresentActive ? "active" : "unavailable")
+          << (m_gpuPresentActive && m_gpuPresenter->usesColorLut() ? "(3D LUT colour transform)" : "");
+#endif
+}
+
+bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &projection,
+                                                      const QRect &dirtyImageRect,
+                                                      const quint8 *defaultPixel)
+{
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (!m_initialized || !m_gpuPresentActive || !m_gpuPresenter || m_textureTiles.isEmpty()) return false;
+    if (m_channelFlagsActive) return false;
+
+    KisProofingConfigurationSP proofing = m_updateInfoBuilder.proofingConfig();
+    if (proofing && proofing->displayFlags.testFlag(KoColorConversionTransformation::SoftProofing)) return false;
+    if (m_image && m_image->currentLevelOfDetail() > 0) return false;
+
+    const QRect bounds = m_storedImageBounds;
+    const QRect dirty = dirtyImageRect & bounds;
+    if (dirty.isEmpty()) return true;
+
+    const int border = m_texturesInfo.border;
+
+    // Texels whose (edge-clamped) source pixel lies inside the dirty rect:
+    // extend across the border strip when touching an image edge.
+    QRect affected = dirty;
+    if (dirty.left() == bounds.left()) affected.setLeft(bounds.left() - border);
+    if (dirty.top() == bounds.top()) affected.setTop(bounds.top() - border);
+    if (dirty.right() == bounds.right()) affected.setRight(bounds.right() + border);
+    if (dirty.bottom() == bounds.bottom()) affected.setBottom(bounds.bottom() + border);
+
+    const int numRows = m_textureTiles.size() / qMax(1, m_numCols);
+    const int col0 = qBound(0, xToCol(qMax(bounds.left(), dirty.left() - border)), m_numCols - 1);
+    const int col1 = qBound(0, xToCol(qMin(bounds.right(), dirty.right() + border)), m_numCols - 1);
+    const int row0 = qBound(0, yToRow(qMax(bounds.top(), dirty.top() - border)), numRows - 1);
+    const int row1 = qBound(0, yToRow(qMin(bounds.bottom(), dirty.bottom() + border)), numRows - 1);
+
+    QVector<KisGpuGLTileTarget> targets;
+    QVector<KisTextureTile *> touched;
+    targets.reserve((col1 - col0 + 1) * (row1 - row0 + 1));
+    touched.reserve(targets.capacity());
+
+    for (int row = row0; row <= row1; ++row) {
+        for (int col = col0; col <= col1; ++col) {
+            KisTextureTile *tile = getTextureTileCR(col, row);
+            if (!tile || !tile->hasImmutableStorage()) return false;
+
+            // Match KisTextureTile::update() physical tile rect (edge tiles only fill tileRect + border)
+            const QRect texRect = tile->textureRectInImagePixels();
+            const QRect hit = texRect & affected;
+            if (hit.isEmpty()) continue;
+
+            if (hit != texRect) {
+                // If an earlier CPU update left mipmaps dirty, flush them before a partial GPU mip update
+                tile->bindToActiveTexture(false);
+            }
+
+            KisGpuGLTileTarget t;
+            t.textureId = tile->textureId();
+            t.textureRectInImagePixels = texRect;
+            t.texelRect = hit.translated(-texRect.topLeft());
+            targets.append(t);
+            touched.append(tile);
+        }
+    }
+
+    if (!m_gpuPresenter->present(projection, bounds, targets, defaultPixel)) {
+        return false;
+    }
+    Q_FOREACH (KisTextureTile *tile, touched) {
+        tile->markUpdatedExternally();
+    }
+    return true;
+#else
+    Q_UNUSED(projection);
+    Q_UNUSED(dirtyImageRect);
+    Q_UNUSED(defaultPixel);
+    return false;
+#endif
+}

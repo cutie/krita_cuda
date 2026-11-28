@@ -3,6 +3,8 @@
  */
 #include "KisCudaKernels.h"
 
+#include <cuda_fp16.h>
+
 #include <cmath>
 #include <cstring>
 
@@ -318,6 +320,228 @@ void launchBlitMacroTileBgra8ToGLSurfaceRgba8(const uint8_t *d_srcBgra8,
     blitBgra8ToGLSurfaceRgba8Kernel<<<grid, block, 0, stream>>>(
         reinterpret_cast<const uint32_t *>(d_srcBgra8),
         dstSurface, dstOffsetX, dstOffsetY, copyWidth, copyHeight);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy canvas display seam
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template<int SRC>
+__device__ __forceinline__ float4 loadSrcPixel(const uint8_t *tile, int idx)
+{
+    if constexpr (SRC == PresentSrcBGRA8) {
+        const uchar4 v = reinterpret_cast<const uchar4 *>(tile)[idx];
+        constexpr float k = 1.0f / 255.0f;
+        return make_float4(v.z * k, v.y * k, v.x * k, v.w * k);
+    } else if constexpr (SRC == PresentSrcBGRA16) {
+        const ushort4 v = reinterpret_cast<const ushort4 *>(tile)[idx];
+        constexpr float k = 1.0f / 65535.0f;
+        return make_float4(v.z * k, v.y * k, v.x * k, v.w * k);
+    } else if constexpr (SRC == PresentSrcRGBA16F) {
+        const ushort4 v = reinterpret_cast<const ushort4 *>(tile)[idx];
+        return make_float4(__half2float(__ushort_as_half(v.x)),
+                           __half2float(__ushort_as_half(v.y)),
+                           __half2float(__ushort_as_half(v.z)),
+                           __half2float(__ushort_as_half(v.w)));
+    } else {
+        return reinterpret_cast<const float4 *>(tile)[idx];
+    }
+}
+
+__device__ __forceinline__ unsigned int quantize(float v, float scale)
+{
+    return __float2uint_rn(fminf(fmaxf(v, 0.0f), 1.0f) * scale);
+}
+
+template<int DST>
+__device__ __forceinline__ void storeDstPixel(cudaSurfaceObject_t surf, int x, int y, float4 c)
+{
+    if constexpr (DST == PresentDstRGBA8) {
+        uchar4 o;
+        o.x = quantize(c.x, 255.0f);
+        o.y = quantize(c.y, 255.0f);
+        o.z = quantize(c.z, 255.0f);
+        o.w = quantize(c.w, 255.0f);
+        surf2Dwrite(o, surf, x * int(sizeof(uchar4)), y);
+    } else if constexpr (DST == PresentDstRGBA16) {
+        ushort4 o;
+        o.x = quantize(c.x, 65535.0f);
+        o.y = quantize(c.y, 65535.0f);
+        o.z = quantize(c.z, 65535.0f);
+        o.w = quantize(c.w, 65535.0f);
+        surf2Dwrite(o, surf, x * int(sizeof(ushort4)), y);
+    } else if constexpr (DST == PresentDstRGBA16F) {
+        ushort4 o;
+        o.x = __half_as_ushort(__float2half_rn(c.x));
+        o.y = __half_as_ushort(__float2half_rn(c.y));
+        o.z = __half_as_ushort(__float2half_rn(c.z));
+        o.w = __half_as_ushort(__float2half_rn(c.w));
+        surf2Dwrite(o, surf, x * int(sizeof(ushort4)), y);
+    } else {
+        surf2Dwrite(c, surf, x * int(sizeof(float4)), y);
+    }
+}
+
+template<int DST>
+__device__ __forceinline__ float4 loadDstPixel(cudaSurfaceObject_t surf, int x, int y)
+{
+    if constexpr (DST == PresentDstRGBA8) {
+        const uchar4 v = surf2Dread<uchar4>(surf, x * int(sizeof(uchar4)), y);
+        constexpr float k = 1.0f / 255.0f;
+        return make_float4(v.x * k, v.y * k, v.z * k, v.w * k);
+    } else if constexpr (DST == PresentDstRGBA16) {
+        const ushort4 v = surf2Dread<ushort4>(surf, x * int(sizeof(ushort4)), y);
+        constexpr float k = 1.0f / 65535.0f;
+        return make_float4(v.x * k, v.y * k, v.z * k, v.w * k);
+    } else if constexpr (DST == PresentDstRGBA16F) {
+        const ushort4 v = surf2Dread<ushort4>(surf, x * int(sizeof(ushort4)), y);
+        return make_float4(__half2float(__ushort_as_half(v.x)),
+                           __half2float(__ushort_as_half(v.y)),
+                           __half2float(__ushort_as_half(v.z)),
+                           __half2float(__ushort_as_half(v.w)));
+    } else {
+        return surf2Dread<float4>(surf, x * int(sizeof(float4)), y);
+    }
+}
+
+template<int SRC, int DST>
+__global__ void presentToGLSurfacesKernel(const PresentJob *jobs, PresentTileTable table, PresentParams p)
+{
+    const PresentJob job = jobs[blockIdx.z];
+    const int tx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ty = blockIdx.y * blockDim.y + threadIdx.y;
+    if (tx >= job.w || ty >= job.h) {
+        return;
+    }
+    const int texX = job.x0 + tx;
+    const int texY = job.y0 + ty;
+
+    // Match KisTextureTile::update() edge replication: replicate orthogonal border strips,
+    // while outer border-x-border corners remain transparent zero.
+    const int rawX = job.texOriginX + texX;
+    const int rawY = job.texOriginY + texY;
+    const bool outX = (rawX < p.clampX0 || rawX > p.clampX1);
+    const bool outY = (rawY < p.clampY0 || rawY > p.clampY1);
+    if (outX && outY) {
+        storeDstPixel<DST>(job.surface, texX, texY, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+        return;
+    }
+
+    const int imgX = min(max(rawX, p.clampX0), p.clampX1);
+    const int imgY = min(max(rawY, p.clampY0), p.clampY1);
+
+    const int col = (imgX >> 8) - table.originCol;
+    const int row = (imgY >> 8) - table.originRow;
+
+    float4 c = make_float4(p.defaultPixel[0], p.defaultPixel[1], p.defaultPixel[2], p.defaultPixel[3]);
+    if (col >= 0 && row >= 0 && col < table.cols && row < table.rows) {
+        const uint8_t *tile = table.d_tiles[row * table.cols + col];
+        if (tile) {
+            c = loadSrcPixel<SRC>(tile, (imgY & (MACRO_TILE_DIM - 1)) * MACRO_TILE_DIM + (imgX & (MACRO_TILE_DIM - 1)));
+        }
+    }
+
+    if (p.lut) {
+        // Unpremultiplied colour -> monitor profile through baked LittleCMS 3D LUT (alpha untouched)
+        const float n = float(p.lutSize);
+        const float s = (n - 1.0f) / n;
+        const float o = 0.5f / n;
+        const float4 m = tex3D<float4>(p.lut,
+                                       fminf(fmaxf(c.x, 0.0f), 1.0f) * s + o,
+                                       fminf(fmaxf(c.y, 0.0f), 1.0f) * s + o,
+                                       fminf(fmaxf(c.z, 0.0f), 1.0f) * s + o);
+        c.x = m.x;
+        c.y = m.y;
+        c.z = m.z;
+    }
+
+    storeDstPixel<DST>(job.surface, texX, texY, c);
+}
+
+template<int DST>
+__global__ void downsampleMipKernel(const MipJob *jobs)
+{
+    const MipJob job = jobs[blockIdx.z];
+    const int tx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ty = blockIdx.y * blockDim.y + threadIdx.y;
+    if (tx >= job.w || ty >= job.h) {
+        return;
+    }
+    const int dx = job.x0 + tx;
+    const int dy = job.y0 + ty;
+    const int sx0 = min(2 * dx, job.srcW - 1);
+    const int sy0 = min(2 * dy, job.srcH - 1);
+    const int sx1 = min(2 * dx + 1, job.srcW - 1);
+    const int sy1 = min(2 * dy + 1, job.srcH - 1);
+
+    const float4 a = loadDstPixel<DST>(job.src, sx0, sy0);
+    const float4 b = loadDstPixel<DST>(job.src, sx1, sy0);
+    const float4 c = loadDstPixel<DST>(job.src, sx0, sy1);
+    const float4 d = loadDstPixel<DST>(job.src, sx1, sy1);
+    const float4 avg = make_float4(0.25f * (a.x + b.x + c.x + d.x),
+                                   0.25f * (a.y + b.y + c.y + d.y),
+                                   0.25f * (a.z + b.z + c.z + d.z),
+                                   0.25f * (a.w + b.w + c.w + d.w));
+    storeDstPixel<DST>(job.dst, dx, dy, avg);
+}
+
+template<int SRC>
+void dispatchPresentDst(dim3 grid, dim3 block, cudaStream_t stream, const PresentJob *jobs, const PresentTileTable &t, const PresentParams &p)
+{
+    switch (p.dstFormat) {
+    case PresentDstRGBA8:   presentToGLSurfacesKernel<SRC, PresentDstRGBA8><<<grid, block, 0, stream>>>(jobs, t, p); break;
+    case PresentDstRGBA16:  presentToGLSurfacesKernel<SRC, PresentDstRGBA16><<<grid, block, 0, stream>>>(jobs, t, p); break;
+    case PresentDstRGBA16F: presentToGLSurfacesKernel<SRC, PresentDstRGBA16F><<<grid, block, 0, stream>>>(jobs, t, p); break;
+    case PresentDstRGBA32F: presentToGLSurfacesKernel<SRC, PresentDstRGBA32F><<<grid, block, 0, stream>>>(jobs, t, p); break;
+    default: break;
+    }
+}
+
+} // namespace
+
+void launchPresentToGLSurfaces(const PresentJob *d_jobs,
+                               int numJobs,
+                               int maxW,
+                               int maxH,
+                               const PresentTileTable &table,
+                               const PresentParams &params,
+                               cudaStream_t stream)
+{
+    if (numJobs <= 0 || maxW <= 0 || maxH <= 0) {
+        return;
+    }
+    const dim3 block(16, 16, 1);
+    const dim3 grid((maxW + 15) / 16, (maxH + 15) / 16, numJobs);
+    switch (params.srcFormat) {
+    case PresentSrcBGRA8:   dispatchPresentDst<PresentSrcBGRA8>(grid, block, stream, d_jobs, table, params); break;
+    case PresentSrcBGRA16:  dispatchPresentDst<PresentSrcBGRA16>(grid, block, stream, d_jobs, table, params); break;
+    case PresentSrcRGBA16F: dispatchPresentDst<PresentSrcRGBA16F>(grid, block, stream, d_jobs, table, params); break;
+    case PresentSrcRGBA32F: dispatchPresentDst<PresentSrcRGBA32F>(grid, block, stream, d_jobs, table, params); break;
+    default: break;
+    }
+}
+
+void launchDownsampleMipLevel(const MipJob *d_jobs,
+                              int numJobs,
+                              int maxW,
+                              int maxH,
+                              int dstFormat,
+                              cudaStream_t stream)
+{
+    if (numJobs <= 0 || maxW <= 0 || maxH <= 0) {
+        return;
+    }
+    const dim3 block(16, 16, 1);
+    const dim3 grid((maxW + 15) / 16, (maxH + 15) / 16, numJobs);
+    switch (dstFormat) {
+    case PresentDstRGBA8:   downsampleMipKernel<PresentDstRGBA8><<<grid, block, 0, stream>>>(d_jobs); break;
+    case PresentDstRGBA16:  downsampleMipKernel<PresentDstRGBA16><<<grid, block, 0, stream>>>(d_jobs); break;
+    case PresentDstRGBA16F: downsampleMipKernel<PresentDstRGBA16F><<<grid, block, 0, stream>>>(d_jobs); break;
+    case PresentDstRGBA32F: downsampleMipKernel<PresentDstRGBA32F><<<grid, block, 0, stream>>>(d_jobs); break;
+    default: break;
+    }
 }
 
 } // namespace KisCuda

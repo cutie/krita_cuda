@@ -71,6 +71,83 @@ void launchBlitMacroTileBgra8ToGLSurfaceRgba8(const uint8_t *d_srcBgra8,
                                               int copyHeight,
                                               cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// Zero-copy canvas display seam (Prerequisite 3)
+// ---------------------------------------------------------------------------
+
+enum PresentSrcFormat : int {
+    PresentSrcBGRA8 = 0,   // Krita RGBA U8  (memory B,G,R,A)
+    PresentSrcBGRA16 = 1,  // Krita RGBA U16 (memory B,G,R,A)
+    PresentSrcRGBA16F = 2, // Krita RGBA F16 (memory R,G,B,A)
+    PresentSrcRGBA32F = 3, // Krita RGBA F32 (memory R,G,B,A)
+};
+
+enum PresentDstFormat : int {
+    PresentDstRGBA8 = 0,   // GL_RGBA8
+    PresentDstRGBA16 = 1,  // GL_RGBA16
+    PresentDstRGBA16F = 2, // GL_RGBA16F
+    PresentDstRGBA32F = 3, // GL_RGBA32F
+};
+
+// Dense lookup table of 256x256 projection macro-tiles covering the region being presented.
+struct PresentTileTable {
+    const uint8_t *const *d_tiles; // [rows * cols], nullptr => defaultPixel
+    int originCol;
+    int originRow;
+    int cols;
+    int rows;
+};
+
+// One GL texture tile (level 0) to refresh.
+struct PresentJob {
+    cudaSurfaceObject_t surface;
+    int texOriginX; // image-space coordinate of texel (0,0) (includes Krita's texture border)
+    int texOriginY;
+    int x0; // texel rect to write (texture space)
+    int y0;
+    int w;
+    int h;
+};
+
+struct PresentParams {
+    int srcFormat;
+    int dstFormat;
+    int clampX0; // image bounds (inclusive) used for Krita's edge-replication border
+    int clampY0;
+    int clampX1;
+    int clampY1;
+    float defaultPixel[4];   // normalized R,G,B,A for absent macro-tiles
+    cudaTextureObject_t lut; // 3D float4 LUT (R,G,B) -> monitor RGB, 0 = identity
+    int lutSize;
+};
+
+void launchPresentToGLSurfaces(const PresentJob *d_jobs,
+                               int numJobs,
+                               int maxW,
+                               int maxH,
+                               const PresentTileTable &table,
+                               const PresentParams &params,
+                               cudaStream_t stream);
+
+// One mip level of one GL texture tile: 2x2 box downsample src level -> dst level.
+struct MipJob {
+    cudaSurfaceObject_t src;
+    cudaSurfaceObject_t dst;
+    int srcW; // src level dimensions
+    int srcH;
+    int x0;   // dst level texel rect
+    int y0;
+    int w;
+    int h;
+};
+
+void launchDownsampleMipLevel(const MipJob *d_jobs,
+                              int numJobs,
+                              int maxW,
+                              int maxH,
+                              int dstFormat,
+                              cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_CUDA_KERNELS_H

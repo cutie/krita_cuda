@@ -14,7 +14,21 @@ add_subdirectory( command )
 add_subdirectory( brush )
 add_subdirectory( psdutils )
 add_subdirectory( image )
-add_subdirectory( gpu )
+
+# Optional CUDA GPU canvas (VRAM-resident painting + zero-copy display seam).
+# Builds without CUDA fall back to the stock CPU pipeline transparently.
+option(KRITA_ENABLE_CUDA_CANVAS "Build the CUDA GPU canvas library (libkritagpu)" ON)
+if (KRITA_ENABLE_CUDA_CANVAS AND NOT ANDROID AND NOT APPLE)
+    include(CheckLanguage)
+    check_language(CUDA)
+    find_package(CUDAToolkit QUIET)
+    if (CMAKE_CUDA_COMPILER AND CUDAToolkit_FOUND)
+        add_subdirectory( gpu )
+    else()
+        message(STATUS "CUDA toolkit not found: GPU canvas disabled")
+    endif()
+endif()
+
 add_subdirectory( ui )
 add_subdirectory( impex )
 add_subdirectory( libkis )

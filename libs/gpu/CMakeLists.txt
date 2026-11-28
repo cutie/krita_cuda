@@ -8,6 +8,7 @@ set(kritagpu_LIB_SRCS
     KisCudaKernels.cu
     KisCudaContext.cpp
     KisGpuTileCache.cpp
+    KisGpuCanvasPresenter.cpp
 )
 
 kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})

@@ -199,3 +199,11 @@ if (${INSTALL_BENCHMARKS})
         data/DA_RGBA\ bluegreen_small1.png
         DESTINATION ${CMAKE_INSTALL_BINDIR}/data)
 endif()
+
+if (TARGET kritagpu)
+    find_package(OpenGL REQUIRED)
+    kis_add_test(KisGpuCanvasPresentTest.cpp
+        TEST_NAME KisGpuCanvasPresentTest
+        LINK_LIBRARIES kritaui kritagpu kritatestsdk OpenGL::GL
+        )
+endif()

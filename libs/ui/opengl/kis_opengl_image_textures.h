@@ -29,6 +29,9 @@ typedef QSharedPointer<KisTextureTileInfoPool> KisTextureTileInfoPoolSP;
 class KisProofingConfiguration;
 typedef QSharedPointer<KisProofingConfiguration> KisProofingConfigurationSP;
 
+class KisGpuLayerMirror;
+class KisGpuCanvasPresenter;
+
 
 /**
  * A set of OpenGL textures that contains the projection of a KisImage.
@@ -162,6 +165,30 @@ public:
     KisOpenGLUpdateInfoBuilder& updateInfoBuilder();
     const KoColorProfile* monitorProfile();
 
+    /**
+     * Allow/forbid the CUDA zero-copy display seam (default: kritarc
+     * "useCudaGpuCanvas", true). Takes effect on the next texture recreation.
+     */
+    void setGpuPresentAllowed(bool value);
+
+    /// The texture tiles are CUDA-registrable and the colour pipeline is GPU-presentable.
+    bool isGpuPresentActive() const;
+
+    /**
+     * Zero-copy fast path: refresh every texture tile affected by @p dirtyImageRect
+     * straight from a VRAM-resident projection (no CPU readback, no lcms2 on the
+     * CPU, no glTexSubImage2D, no glGenerateMipmap).
+     *
+     * Returns false when the fast path cannot reproduce the CPU path exactly
+     * (channel flags, soft-proofing, LoD planes, unsupported formats); the caller
+     * must then fall back to updateCache() + recalculateCache().
+     *
+     * Must be called with the canvas GL context current.
+     */
+    bool presentFromGpuProjection(const KisGpuLayerMirror &projection,
+                                  const QRect &dirtyImageRect,
+                                  const quint8 *defaultPixel = nullptr);
+
 Q_SIGNALS:
     void sigShowFloatingMessage(const QString &message, int timeout, bool priority);
 
@@ -182,6 +209,7 @@ private:
     void getTextureSize(KisGLTexturesInfo *texturesInfo);
 
     void updateTextureFormat();
+    void setupGpuPresenter();
     KisOpenGLUpdateInfoSP updateCacheImpl(const QRect& rect, KisImageSP srcImage, bool convertColorSpace);
 
 private:
@@ -216,6 +244,12 @@ private:
     bool m_initialized {false};
 
     KisOpenGLUpdateInfoBuilder m_updateInfoBuilder;
+
+    KisGpuCanvasPresenter *m_gpuPresenter {nullptr};
+    bool m_gpuPresentAllowed {true};
+    bool m_gpuPresentActive {false};
+    bool m_channelFlagsActive {false};
+    int m_tileMipmapLevels {0};
 };
 
 #endif // KIS_OPENGL_IMAGE_TEXTURES_H_

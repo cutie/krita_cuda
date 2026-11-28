@@ -809,6 +809,12 @@ if(OpenEXR_FOUND)
   target_link_libraries(kritaui PUBLIC ${LINK_OPENEXR_LIB})
 endif()
 
+if (TARGET kritagpu)
+    # Optional CUDA zero-copy canvas display seam (see libs/gpu)
+    target_link_libraries(kritaui PRIVATE kritagpu)
+    target_compile_definitions(kritaui PRIVATE HAVE_KRITA_CUDA_CANVAS)
+endif()
+
 target_include_directories(kritaui
     PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/canvas>
