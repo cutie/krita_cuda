@@ -302,6 +302,26 @@ struct GpuImageResidency {
     QHash<const KisPaintDevice *, std::shared_ptr<KisGpuLayerMirror>> deviceMirrors;
     std::weak_ptr<KisGpuStrokeSession> activeSession;
     QRect validGpuProjectionRect;
+    std::future<void> pendingProjFlush;
+
+    void waitPendingProjFlush()
+    {
+        std::future<void> f;
+        {
+            QMutexLocker l(&mutex);
+            if (pendingProjFlush.valid()) {
+                f = std::move(pendingProjFlush);
+            }
+        }
+        if (f.valid()) {
+            f.wait();
+        }
+    }
+
+    ~GpuImageResidency()
+    {
+        waitPendingProjFlush();
+    }
 
     std::shared_ptr<KisGpuLayerMirror> mirrorForDevice(KisPaintDeviceSP dev)
     {
@@ -393,6 +413,7 @@ public:
             }
         }
         if (!res) return;
+        res->waitPendingProjFlush();
         QMutexLocker rl(&res->mutex);
         if (!res->validGpuProjectionRect.isEmpty() && res->projectionMirror) {
             res->projectionMirror->flushToCpu(image->projection(), res->validGpuProjectionRect & image->bounds());
@@ -1407,6 +1428,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
 
     GpuSessionRegistry *reg = GpuSessionRegistry::instance();
     std::shared_ptr<GpuImageResidency> imgRes = reg->getOrCreateImage(image.data());
+    imgRes->waitPendingProjFlush();
 
     QVector<LayerStackEntry> below;
     QVector<LayerStackEntry> above;
@@ -2059,12 +2081,16 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         }
     }
 
-    // Also flush dirty projection tiles to image->projection() while activeSession is still registered
-    // (holding strokeMutex), so any in-flight KisAsyncMerger worker from the final dab cannot fall back
-    // to CPU and clobber image->projection() with pre-flush pixels!
+    // Launch asynchronous background flush of image->projection() so pen-up doesn't block on both
+    // activeLayer and image->projection() sequentially; waitPendingProjFlush() guarantees full
+    // CPU coherency before any barrierLock / .kra save / color picker / next stroke!
     KisPaintDeviceSP imgProj = m_d->image->projection();
     if (imgProj && imgProj.data() != m_d->paintLayer->paintDevice().data()) {
-        m_d->imgRes->projectionMirror->flushToCpu(imgProj, dirty);
+        std::future<void> f = m_d->imgRes->projectionMirror->flushToCpuAsync(imgProj, dirty);
+        if (f.valid()) {
+            QMutexLocker rl(&m_d->imgRes->mutex);
+            m_d->imgRes->pendingProjFlush = std::move(f);
+        }
     } else if (imgProj) {
         m_d->imgRes->projectionMirror->recordSequenceNumber(imgProj);
     }

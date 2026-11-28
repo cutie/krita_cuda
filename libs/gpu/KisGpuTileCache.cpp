@@ -576,6 +576,106 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
     return true;
 }
 
+std::future<void> KisGpuLayerMirror::flushToCpuAsync(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream)
+{
+    if (!isSupported() || !dev || rect.isEmpty()) {
+        return std::future<void>();
+    }
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaStream_t st = stream ? stream : ctx->readbackStream();
+
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+
+    struct PendingReadback {
+        int col;
+        int row;
+        uint8_t *d_ptr;
+    };
+    QVector<PendingReadback> dirty;
+    {
+        QWriteLocker l(&m_d->rwLock);
+        for (int r = r0; r <= r1; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                auto it = m_d->tiles.find(packCoord(c, r));
+                if (it != m_d->tiles.end() && it.value().d_ptr && it.value().state == KisGpuTileState::GpuValid) {
+                    const QRect tileRect(c * KisCuda::MACRO_TILE_DIM, r * KisCuda::MACRO_TILE_DIM,
+                                         KisCuda::MACRO_TILE_DIM, KisCuda::MACRO_TILE_DIM);
+                    dirty.append({c, r, it.value().d_ptr});
+                    if (rect.contains(tileRect)) {
+                        it.value().state = KisGpuTileState::Synced;
+                    }
+                }
+            }
+        }
+    }
+    if (dirty.isEmpty()) {
+        return std::future<void>();
+    }
+
+    const int bpp = m_d->bpp;
+    const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * size_t(bpp);
+    const size_t totalBytes = tileBytes * size_t(dirty.size());
+    uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
+    if (!staging) {
+        return std::future<void>();
+    }
+
+    cudaSetDevice(ctx->primaryDevice());
+    if (st != ctx->computeStream()) {
+        ctx->synchronizeCompute();
+    }
+    for (int i = 0; i < dirty.size(); ++i) {
+        cudaMemcpyAsync(staging + size_t(i) * tileBytes,
+                        dirty[i].d_ptr,
+                        tileBytes,
+                        cudaMemcpyDeviceToHost,
+                        st);
+    }
+    cudaStreamSynchronize(st);
+
+    // Copy out of shared pinned staging buffer so caller can immediately reuse it (e.g. for activeMirror flush)
+    auto hostCopy = std::make_shared<std::vector<uint8_t>>(totalBytes);
+    std::memcpy(hostCopy->data(), staging, totalBytes);
+
+    return std::async(std::launch::async, [dev, dirty, rect, bpp, tileBytes, hostCopy]() mutable {
+        const uint8_t *base = hostCopy->data();
+        auto writeTileFn = [&](int i) {
+            const uint8_t *srcTile = base + size_t(i) * tileBytes;
+            const QRect tileRect(dirty[i].col * KisCuda::MACRO_TILE_DIM,
+                                 dirty[i].row * KisCuda::MACRO_TILE_DIM,
+                                 KisCuda::MACRO_TILE_DIM,
+                                 KisCuda::MACRO_TILE_DIM);
+            const QRect sub = tileRect & rect;
+            if (sub == tileRect) {
+                dev->writeBytes(srcTile, tileRect.x(), tileRect.y(),
+                                KisCuda::MACRO_TILE_DIM, KisCuda::MACRO_TILE_DIM);
+            } else if (!sub.isEmpty()) {
+                std::vector<uint8_t> subBuf(size_t(sub.width()) * size_t(sub.height()) * size_t(bpp));
+                const int offX = sub.x() - tileRect.x();
+                const int offY = sub.y() - tileRect.y();
+                const size_t dstRowBytes = size_t(sub.width()) * size_t(bpp);
+                const size_t srcRowBytes = size_t(KisCuda::MACRO_TILE_DIM) * size_t(bpp);
+                for (int y = 0; y < sub.height(); ++y) {
+                    std::memcpy(subBuf.data() + size_t(y) * dstRowBytes,
+                                srcTile + size_t(offY + y) * srcRowBytes + size_t(offX) * size_t(bpp),
+                                dstRowBytes);
+                }
+                dev->writeBytes(subBuf.data(), sub.x(), sub.y(), sub.width(), sub.height());
+            }
+        };
+        if (dirty.size() >= 8) {
+            QVector<int> indices(dirty.size());
+            for (int i = 0; i < dirty.size(); ++i) indices[i] = i;
+            QtConcurrent::blockingMap(indices, writeTileFn);
+        } else {
+            for (int i = 0; i < dirty.size(); ++i) writeTileFn(i);
+        }
+    });
+}
+
 // -- KisGpuStrokeDispatcher --------------------------------------------------
 
 bool KisGpuStrokeDispatcher::stampCircleDabAndComposite(KisGpuLayerMirror &activeLayer,

@@ -1960,6 +1960,7 @@ void KisImage::waitForDone()
     requestStrokeEnd();
     KisBusyWaitBroker::instance()->notifyWaitOnImageStarted(this);
     m_d->scheduler.waitForDone();
+    KisGpuMergeHook::flushImageBarrier(this);
     KisBusyWaitBroker::instance()->notifyWaitOnImageEnded(this);
 }
 

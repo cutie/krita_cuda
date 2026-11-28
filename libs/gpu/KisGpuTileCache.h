@@ -9,6 +9,7 @@
 
 #include <QPointF>
 #include <QRect>
+#include <future>
 #include <kis_types.h>
 
 class KoColor;
@@ -98,6 +99,9 @@ public:
 
     // Flush all GpuValid macro-tiles intersecting rect back into KisPaintDevice (clipped to rect).
     bool flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream = nullptr);
+
+    // Snapshot dirty VRAM macro-tiles synchronously via DMA (~5 ms), then write them into KisPaintDevice asynchronously.
+    std::future<void> flushToCpuAsync(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream = nullptr);
 
     // Direct lookup of a resident 256x256 VRAM macro-tile by macro-grid coordinates (col = x >> 8, row = y >> 8).
     uint8_t *tileDevicePtr(int macroCol, int macroRow) const;
