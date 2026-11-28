@@ -7,6 +7,7 @@
  */
 
 #include "kis_fill_painter.h"
+#include "KisGpuMergeHook.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -261,6 +262,31 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
         addDirtyRect(gc.fillExtent());
 
     } else {
+        if (m_sizemod == 0 && m_feather == 0 && m_closeGap == 0 && !selection() &&
+            (compositeOpId() == COMPOSITE_OVER || compositeOpId() == COMPOSITE_COPY) &&
+            (m_regionFillingMode == RegionFillingMode_FloodFill || m_regionFillingMode == RegionFillingMode_BoundaryFill)) {
+            const QRect fillBoundsRect(0, 0, m_width, m_height);
+            const QPoint startPoint(startX, startY);
+            if (fillBoundsRect.contains(startPoint) && sourceDevice && device()) {
+                const bool untilColor = (m_regionFillingMode == RegionFillingMode_BoundaryFill);
+                const KoColor refCol = untilColor ? m_regionFillingBoundaryColor : sourceDevice->pixel(startPoint);
+                const QColor rqc = refCol.toQColor();
+                const QColor fqc = paintColor().toQColor();
+                const float refRgba[4] = { float(rqc.redF()), float(rqc.greenF()), float(rqc.blueF()), float(rqc.alphaF()) };
+                const float fillRgba[4] = { float(fqc.redF()), float(fqc.greenF()), float(fqc.blueF()), float(fqc.alphaF()) };
+                QRect fillExt;
+                if (KisGpuMergeHook::tryFloodFill(sourceDevice.data(), nullptr, device().data(),
+                                                  startPoint, fillBoundsRect,
+                                                  m_threshold, 100 - m_opacitySpread, untilColor,
+                                                  refRgba, fillRgba, opacityF(),
+                                                  compositeOpId() == COMPOSITE_COPY, &fillExt)) {
+                    if (!fillExt.isEmpty()) {
+                        addDirtyRect(fillExt);
+                    }
+                    return;
+                }
+            }
+        }
         genericFillStart(startX, startY, sourceDevice);
 
         // Now create a layer and fill it

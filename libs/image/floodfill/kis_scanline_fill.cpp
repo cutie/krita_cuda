@@ -19,6 +19,7 @@
 #include "kis_fill_sanity_checks.h"
 #include <KisColorSelectionPolicies.h>
 #include "kis_gap_map.h"
+#include "KisGpuMergeHook.h"
 #include <queue>
 
 #define MEASURE_FILL_TIME 0
@@ -865,6 +866,19 @@ void KisScanlineFill::fillSelection(KisPixelSelectionSP pixelSelection)
 
     const int softness = 100 - m_d->opacitySpread;
 
+    if (m_d->closeGap == 0 && pixelSelection && m_d->boundingRect.contains(m_d->startPoint)) {
+        const QColor qc = srcColor.toQColor();
+        const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
+        QRect ext;
+        if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
+                                          m_d->startPoint, m_d->boundingRect,
+                                          m_d->threshold, softness, false,
+                                          refRgba, nullptr, 1.0f, false, &ext)) {
+            m_d->fillExtent = ext;
+            return;
+        }
+    }
+
     using namespace KisColorSelectionPolicies;
     
     CopyToSelectionPixelAccessPolicy pap(m_d->device, pixelSelection);
@@ -918,6 +932,19 @@ void KisScanlineFill::fillSelectionUntilColor(KisPixelSelectionSP pixelSelection
     srcColor.convertTo(m_d->device->colorSpace());
 
     const int softness = 100 - m_d->opacitySpread;
+
+    if (m_d->closeGap == 0 && pixelSelection && m_d->boundingRect.contains(m_d->startPoint)) {
+        const QColor qc = srcColor.toQColor();
+        const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
+        QRect ext;
+        if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
+                                          m_d->startPoint, m_d->boundingRect,
+                                          m_d->threshold, softness, true,
+                                          refRgba, nullptr, 1.0f, false, &ext)) {
+            m_d->fillExtent = ext;
+            return;
+        }
+    }
 
     using namespace KisColorSelectionPolicies;
     

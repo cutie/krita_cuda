@@ -1588,6 +1588,37 @@ void KisPainter::Private::fillPainterPathImpl(const QPainterPath& path, const QR
         fillRect &= requestedRect;
     }
 
+    if ((fillStyle == FillStyleForegroundColor || fillStyle == FillStyleBackgroundColor) &&
+        KisGpuMergeHook::isGpuTargetDevice(device.data())) {
+        const QRect bltRect = !requestedRect.isEmpty() ? requestedRect : fillRect;
+        if (!bltRect.isEmpty()) {
+            QImage maskImg(bltRect.size(), QImage::Format_Grayscale8);
+            maskImg.fill(0);
+            {
+                QPainter mp(&maskImg);
+                mp.setRenderHint(QPainter::Antialiasing, q->antiAliasPolygonFill());
+                mp.translate(-bltRect.topLeft());
+                mp.fillPath(path, QBrush(Qt::white));
+            }
+            const KoColor &fc = (fillStyle == FillStyleForegroundColor) ? q->paintColor() : q->backgroundColor();
+            const float avgOp = paramInfo.lastOpacity ? *paramInfo.lastOpacity : paramInfo.opacity;
+            if (KisGpuMergeHook::tryStampDab(device.data(),
+                                             fc.colorSpace(),
+                                             fc.data(),
+                                             0,
+                                             maskImg.constBits(),
+                                             maskImg.bytesPerLine(),
+                                             bltRect,
+                                             paramInfo.opacity,
+                                             paramInfo.flow,
+                                             avgOp,
+                                             q->compositeOpId())) {
+                q->addDirtyRect(bltRect);
+                return;
+            }
+        }
+    }
+
     switch (fillStyle) {
     default:
         Q_FALLTHROUGH();

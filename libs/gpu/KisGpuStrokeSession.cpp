@@ -32,6 +32,7 @@
 #include <kis_dab_shape.h>
 #include <kis_group_layer.h>
 #include <kis_image.h>
+#include <kis_image_animation_interface.h>
 #include <kis_imagepipe_brush.h>
 #include <kis_layer.h>
 #include <kis_node.h>
@@ -369,6 +370,7 @@ public:
         cb.tryApplyWave = &GpuSessionRegistry::hookTryApplyWave;
         cb.tryApplyOilPaint = &GpuSessionRegistry::hookTryApplyOilPaint;
         cb.tryComputeHistogram = &GpuSessionRegistry::hookTryComputeHistogram;
+        cb.tryFloodFill = &GpuSessionRegistry::hookTryFloodFill;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -403,6 +405,7 @@ public:
         if (reg->forceDisabled.load(std::memory_order_relaxed)) return false;
         if (!KisCudaContext::instance()->isAvailable() || !image || !startNode || !image->rootLayer()) return false;
         if (image->isolationRootNode() || image->wrapAroundModePermitted()) return false;
+        if (image->animationInterface() && image->animationInterface()->hasAnimation()) return false;
         if (!image->projection() || image->projection()->defaultPixel().opacityU8() != 0) return false;
 
         const QRect clipped = changeRect & image->bounds();
@@ -800,6 +803,28 @@ public:
         return KisGpuImageOps::computeHistogram(KisPaintDeviceSP(device), bounds, mode, skipTransparent,
                                                 viewFrom, viewWidth, outBins, outLeft, outRight, outTotalCount);
     }
+
+    static bool hookTryFloodFill(KisPaintDevice *srcDevice,
+                                 KisPaintDevice *outSelection,
+                                 KisPaintDevice *dstFillDevice,
+                                 const QPoint &startPoint,
+                                 const QRect &boundingRect,
+                                 int threshold,
+                                 int softness,
+                                 bool untilColor,
+                                 const float refRgba4[4],
+                                 const float fillRgba4[4],
+                                 float opacity,
+                                 bool copyMode,
+                                 QRect *outFillExtent)
+    {
+        if (!srcDevice) return false;
+        return KisGpuImageOps::floodFill(KisPaintDeviceSP(srcDevice),
+                                         outSelection ? KisPaintDeviceSP(outSelection) : KisPaintDeviceSP(),
+                                         dstFillDevice ? KisPaintDeviceSP(dstFillDevice) : KisPaintDeviceSP(),
+                                         startPoint, boundingRect, threshold, softness, untilColor,
+                                         refRgba4, fillRgba4, opacity, copyMode, outFillExtent);
+    }
 };
 
 struct GpuHookAutoRegistrar {
@@ -836,6 +861,7 @@ struct KisGpuStrokeSession::Private {
     bool creamyAlphaDarken = true;
 
     bool hasIndirect = false;
+    bool hasActiveLayerStyle = false;
     KisCuda::GpuBlendMode indirectBlendMode = KisCuda::BlendAlphaDarken;
     KisCuda::GpuBlendMode strokeBlendMode = KisCuda::BlendOver;
     float strokeOpacity = 1.0f;
@@ -1542,7 +1568,8 @@ static bool isGpuSupportedPaintOp(const QString &paintOpId)
     return paintOpId == QLatin1String("paintbrush") ||
            paintOpId == QLatin1String("colorsmudge") ||
            paintOpId == QLatin1String("roundmarker") ||
-           paintOpId == QLatin1String("tangentnormal");
+           paintOpId == QLatin1String("tangentnormal") ||
+           paintOpId == QLatin1String("experimentbrush");
 }
 
 bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId)
@@ -1557,8 +1584,7 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
         return false;
     }
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones() ||
-        (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled())) {
+    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones()) {
         return false;
     }
     if (*paintLayer->colorSpace() != *image->colorSpace()) {
@@ -1763,7 +1789,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     if (!paintLayer) return reject("not_paint_layer");
     if (!paintLayer->visible()) return reject("layer_hidden");
     if (paintLayer->hasClones()) return reject("layer_has_clones");
-    if (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled()) return reject("layer_has_style");
+    const bool activeLayerStyle = (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled());
     const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
     if (image->isolationRootNode() && !isolatedSelf) return reject("isolation_other_node");
     if (*paintLayer->colorSpace() != *image->colorSpace()) return reject("layer_cs_mismatch");
@@ -1900,6 +1926,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     d->creamyAlphaDarken = useCreamyAlphaDarken();
 
     d->hasIndirect = hasIndirectPainting;
+    d->hasActiveLayerStyle = activeLayerStyle;
     d->indirectBlendMode = indMode;
     d->strokeBlendMode = strMode;
     d->strokeOpacity = float(strokeOpacity);
@@ -2250,28 +2277,74 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
 
     const KoColorSpace *dstCs = m_d->paintLayer->colorSpace();
     const int srcBpp = int(srcColorSpace->pixelSize());
-    const uint8_t *srcStart = hostPixels + size_t(offY) * size_t(rowStrideBytes) + size_t(offX) * size_t(srcBpp);
+    const bool solidColorBroadcast = (rowStrideBytes == 0);
+    const bool copyWithModulatedAlpha = solidColorBroadcast && hostMaskU8 && (overrideMode == KisCuda::BlendCopy);
 
-    if (*srcColorSpace == *dstCs) {
-        if (rowStrideBytes == int(pixRowBytes)) {
-            std::memcpy(staging, srcStart, pixRowBytes * size_t(h));
+    if (solidColorBroadcast) {
+        uint8_t solidPx[16] = {0};
+        if (*srcColorSpace == *dstCs) {
+            std::memcpy(solidPx, hostPixels, size_t(m_d->bpp));
         } else {
-            for (int y = 0; y < h; ++y) {
-                std::memcpy(staging + size_t(y) * pixRowBytes, srcStart + size_t(y) * size_t(rowStrideBytes), pixRowBytes);
-            }
-        }
-    } else {
-        for (int y = 0; y < h; ++y) {
-            srcColorSpace->convertPixelsTo(srcStart + size_t(y) * size_t(rowStrideBytes),
-                                           staging + size_t(y) * pixRowBytes,
-                                           dstCs,
-                                           quint32(w),
+            srcColorSpace->convertPixelsTo(hostPixels, solidPx, dstCs, 1,
                                            KoColorConversionTransformation::internalRenderingIntent(),
                                            KoColorConversionTransformation::internalConversionFlags());
         }
+        if (copyWithModulatedAlpha && m_d->bpp == 4) {
+            uint32_t basePx = 0;
+            std::memcpy(&basePx, solidPx, 4);
+            const uint32_t rgbMask = basePx & 0x00FFFFFFu;
+            const uint32_t baseA = (basePx >> 24) & 0xFFu;
+            for (int y = 0; y < h; ++y) {
+                uint32_t *dstRow = reinterpret_cast<uint32_t *>(staging + size_t(y) * pixRowBytes);
+                const uint8_t *mRow = hostMaskU8 + size_t(offY + y) * size_t(maskRowStrideBytes) + size_t(offX);
+                for (int x = 0; x < w; ++x) {
+                    const uint32_t a = (baseA * uint32_t(mRow[x]) + 127u) / 255u;
+                    dstRow[x] = rgbMask | (a << 24);
+                }
+            }
+        } else if (copyWithModulatedAlpha) {
+            for (int y = 0; y < h; ++y) {
+                uint8_t *dstRow = staging + size_t(y) * pixRowBytes;
+                const uint8_t *mRow = hostMaskU8 + size_t(offY + y) * size_t(maskRowStrideBytes) + size_t(offX);
+                for (int x = 0; x < w; ++x) {
+                    uint8_t *px = dstRow + size_t(x) * size_t(m_d->bpp);
+                    std::memcpy(px, solidPx, size_t(m_d->bpp));
+                    dstCs->applyAlphaU8Mask(px, &mRow[x], 1);
+                }
+            }
+        } else {
+            for (int y = 0; y < h; ++y) {
+                uint8_t *dstRow = staging + size_t(y) * pixRowBytes;
+                for (int x = 0; x < w; ++x) {
+                    std::memcpy(dstRow + size_t(x) * size_t(m_d->bpp), solidPx, size_t(m_d->bpp));
+                }
+            }
+        }
+    } else {
+        const uint8_t *srcStart = hostPixels + size_t(offY) * size_t(rowStrideBytes) + size_t(offX) * size_t(srcBpp);
+
+        if (*srcColorSpace == *dstCs) {
+            if (rowStrideBytes == int(pixRowBytes)) {
+                std::memcpy(staging, srcStart, pixRowBytes * size_t(h));
+            } else {
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(staging + size_t(y) * pixRowBytes, srcStart + size_t(y) * size_t(rowStrideBytes), pixRowBytes);
+                }
+            }
+        } else {
+            for (int y = 0; y < h; ++y) {
+                srcColorSpace->convertPixelsTo(srcStart + size_t(y) * size_t(rowStrideBytes),
+                                               staging + size_t(y) * pixRowBytes,
+                                               dstCs,
+                                               quint32(w),
+                                               KoColorConversionTransformation::internalRenderingIntent(),
+                                               KoColorConversionTransformation::internalConversionFlags());
+            }
+        }
     }
 
-    if (hostMaskU8) {
+    const bool passMaskToKernel = hostMaskU8 && !copyWithModulatedAlpha;
+    if (passMaskToKernel) {
         uint8_t *maskDst = staging + pixTotal;
         const uint8_t *maskStart = hostMaskU8 + size_t(offY) * size_t(maskRowStrideBytes) + size_t(offX);
         if (maskRowStrideBytes == w) {
@@ -2283,7 +2356,7 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
         }
     }
 
-    cudaMemcpyAsync(d_buf, staging, pixTotal + maskTotal, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(d_buf, staging, pixTotal + (passMaskToKernel ? maskTotal : 0u), cudaMemcpyHostToDevice, st);
 
     KisCuda::GpuDabParams dp{};
     KoColor dummy(dstCs);
@@ -2300,7 +2373,7 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
     }
     dp.dabKind = KisCuda::DabUploadedBuffer;
     dp.d_uploadedDab = d_buf;
-    dp.d_uploadedMaskU8 = hostMaskU8 ? (d_buf + pixTotal) : nullptr;
+    dp.d_uploadedMaskU8 = passMaskToKernel ? (d_buf + pixTotal) : nullptr;
     dp.uploadedX = clipped.x();
     dp.uploadedY = clipped.y();
     dp.uploadedW = w;
@@ -2469,6 +2542,19 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     // activeLayer and image->projection() sequentially; waitPendingProjFlush() guarantees full
     // CPU coherency before any barrierLock / .kra save / color picker / next stroke!
     KisPaintDeviceSP imgProj = m_d->image->projection();
+    if (m_d->hasActiveLayerStyle) {
+        // Active Layer Style: GPU painted the stroke at 180 FPS; now let Krita's Layer Style
+        // projection plane (whose Gaussian Blur & Dilate already run on CUDA) render the exact style.
+        m_d->active = false;
+        unregisterSession();
+        {
+            QMutexLocker rl(&m_d->imgRes->mutex);
+            m_d->imgRes->validGpuProjectionRect = QRect();
+        }
+        const QRect styleDirty = m_d->paintLayer->projectionPlane()->changeRect(dirty, KisNode::N_FILTHY) & m_d->imageBounds;
+        m_d->image->refreshGraphAsync(m_d->paintLayer, styleDirty);
+        return;
+    }
     if (imgProj && imgProj.data() != m_d->paintLayer->paintDevice().data()) {
         std::future<void> f = m_d->imgRes->projectionMirror->flushToCpuAsync(imgProj, dirty);
         if (f.valid()) {

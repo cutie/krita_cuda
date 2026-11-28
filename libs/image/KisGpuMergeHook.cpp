@@ -259,4 +259,26 @@ bool tryComputeHistogram(KisPaintDevice *device,
                                    outBins, outLeft, outRight, outTotalCount);
 }
 
+bool tryFloodFill(KisPaintDevice *srcDevice,
+                  KisPaintDevice *outSelection,
+                  KisPaintDevice *dstFillDevice,
+                  const QPoint &startPoint,
+                  const QRect &boundingRect,
+                  int threshold,
+                  int softness,
+                  bool untilColor,
+                  const float refRgba4[4],
+                  const float fillRgba4[4],
+                  float opacity,
+                  bool copyMode,
+                  QRect *outFillExtent)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryFloodFill || !srcDevice || (!outSelection && !dstFillDevice) || boundingRect.isEmpty() || !refRgba4) {
+        return false;
+    }
+    return cb->tryFloodFill(srcDevice, outSelection, dstFillDevice, startPoint, boundingRect,
+                            threshold, softness, untilColor, refRgba4, fillRgba4, opacity, copyMode, outFillExtent);
+}
+
 } // namespace KisGpuMergeHook

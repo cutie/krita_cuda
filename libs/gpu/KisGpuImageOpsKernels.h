@@ -286,6 +286,48 @@ void launchHistogram(const uint8_t *d_pixels,
                      const GpuHistogramParams &params,
                      cudaStream_t stream);
 
+struct GpuFloodFillParams {
+    int colorFmt;        // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
+    int width;
+    int height;
+    int seedX;           // relative to boundingRect
+    int seedY;
+    int threshold;       // 0..255
+    int softness;        // 0..100 (100 - opacitySpread)
+    int untilColor;      // 0 = match refColor, 1 = fill until refColor (boundary)
+    float refRgba[4];    // reference color (normalized 0..1)
+};
+
+void launchFloodFillMatchMask(const uint8_t *d_src,
+                              uint8_t *d_match,
+                              uint8_t *d_reach,
+                              const GpuFloodFillParams &params,
+                              cudaStream_t stream);
+
+void launchFloodFillBlockStep(const uint8_t *d_match,
+                              uint8_t *d_reach,
+                              int width,
+                              int height,
+                              int *d_changed,
+                              cudaStream_t stream);
+
+void launchFloodFillFinalizeMask(const uint8_t *d_match,
+                                 const uint8_t *d_reach,
+                                 uint8_t *d_outMask,
+                                 int width,
+                                 int height,
+                                 int *d_bbox4, // [minX, minY, maxX, maxY]
+                                 cudaStream_t stream);
+
+void launchFloodFillCompositeColor(uint8_t *d_dst,
+                                   const uint8_t *d_mask,
+                                   int count,
+                                   int colorFmt,
+                                   const float fillRgba[4],
+                                   float opacity,
+                                   int copyMode,
+                                   cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

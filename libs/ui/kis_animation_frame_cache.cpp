@@ -457,24 +457,9 @@ KisOpenGLUpdateInfoSP KisAnimationFrameCache::fetchFrameData(int time, KisImageS
     const int lod = m_d->effectiveLevelOfDetail(requestedRegion.boundingRect());
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
-    if (lod == 0 && !m_d->useOnDiskSwap && m_d->textures->isGpuPresentActive() &&
-        image && image->projection() &&
-        kisGpuFormatFromColorSpace(image->projection()->colorSpace()) != KisGpuPixelFormat::Unsupported) {
-        const QRect reqRect = requestedRegion.boundingRect() & image->bounds();
-        if (!reqRect.isEmpty()) {
-            KisGpuMergeHook::flushImageBarrier(image.data());
-            auto mirror = std::make_shared<KisGpuLayerMirror>(image->projection()->colorSpace());
-            if (mirror->ensureGpuValid(image->projection(), reqRect)) {
-                KisGpuFrameUpdateInfo *gpuInfo = new KisGpuFrameUpdateInfo();
-                gpuInfo->gpuMirror = std::move(mirror);
-                const KoColor defCol = image->projection()->defaultPixel();
-                gpuInfo->defaultPixel = QByteArray(reinterpret_cast<const char *>(defCol.data()),
-                                                   int(defCol.colorSpace()->pixelSize()));
-                gpuInfo->assignDirtyImageRect(reqRect);
-                gpuInfo->assignLevelOfDetail(0);
-                return KisOpenGLUpdateInfoSP(gpuInfo);
-            }
-        }
+    // Ensure any pending async GPU projection flush completes before caching frame data into OpenGL tiles.
+    if (image) {
+        KisGpuMergeHook::flushImageBarrier(image.data());
     }
 #endif
 

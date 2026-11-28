@@ -348,6 +348,28 @@ private Q_SLOTS:
                                                  hBins, hOutL, hOutR, &hCount));
         QVERIFY(hCount > 24000000 && hCount <= 5000 * 5000);
         qInfo() << "[GPU Histogram CIE Lab 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 GPU Flood Fill (open canvas with border frame)
+        KisPaintDeviceSP ffDev = new KisPaintDevice(cs);
+        ffDev->fill(0, 0, 5000, 5000, KoColor(QColor(255, 255, 255, 255), cs).data());
+        ffDev->fill(1000, 1000, 3000, 30, KoColor(QColor(0, 0, 0, 255), cs).data());
+        ffDev->fill(1000, 3970, 3000, 30, KoColor(QColor(0, 0, 0, 255), cs).data());
+        ffDev->fill(1000, 1000, 30, 3000, KoColor(QColor(0, 0, 0, 255), cs).data());
+        ffDev->fill(3970, 1000, 30, 3000, KoColor(QColor(0, 0, 0, 255), cs).data());
+        const float ffRef[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        const float ffFill[4] = { 0.2f, 0.6f, 0.9f, 1.0f };
+        QRect ffExt;
+        t.restart();
+        QVERIFY(KisGpuImageOps::floodFill(ffDev, nullptr, ffDev, QPoint(2500, 2500),
+                                          QRect(0, 0, 5000, 5000), 15, 0, false,
+                                          ffRef, ffFill, 1.0f, false, &ffExt));
+        QCOMPARE(ffExt, QRect(1030, 1030, 2940, 2940));
+        QColor ffInside, ffOutside;
+        ffDev->pixel(2500, 2500, &ffInside);
+        ffDev->pixel(500, 500, &ffOutside);
+        QVERIFY(qAbs(ffInside.red() - 51) <= 1 && qAbs(ffInside.blue() - 230) <= 1);
+        QCOMPARE(ffOutside.red(), 255);
+        qInfo() << "[GPU Flood Fill 5000x5000 direct composite]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 
     void testGeneralLayerStackGpuMerge()

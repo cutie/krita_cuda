@@ -109,6 +109,19 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                 uint32_t *outLeft,
                                 uint32_t *outRight,
                                 int32_t *outTotalCount) = nullptr;
+    bool (*tryFloodFill)(KisPaintDevice *srcDevice,
+                         KisPaintDevice *outSelection,
+                         KisPaintDevice *dstFillDevice,
+                         const QPoint &startPoint,
+                         const QRect &boundingRect,
+                         int threshold,
+                         int softness,
+                         bool untilColor,
+                         const float refRgba4[4],
+                         const float fillRgba4[4],
+                         float opacity,
+                         bool copyMode,
+                         QRect *outFillExtent) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -206,6 +219,19 @@ KRITAIMAGE_EXPORT bool tryComputeHistogram(KisPaintDevice *device,
                                            uint32_t *outLeft,
                                            uint32_t *outRight,
                                            int32_t *outTotalCount);
+KRITAIMAGE_EXPORT bool tryFloodFill(KisPaintDevice *srcDevice,
+                                    KisPaintDevice *outSelection,
+                                    KisPaintDevice *dstFillDevice,
+                                    const QPoint &startPoint,
+                                    const QRect &boundingRect,
+                                    int threshold,
+                                    int softness,
+                                    bool untilColor,
+                                    const float refRgba4[4],
+                                    const float fillRgba4[4],
+                                    float opacity,
+                                    bool copyMode,
+                                    QRect *outFillExtent);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

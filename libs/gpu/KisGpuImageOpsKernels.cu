@@ -1204,6 +1204,191 @@ __global__ void histogramKernel(const uint8_t *pixels, int count, uint32_t *outB
     }
 }
 
+__device__ __forceinline__ int colorDiffA(float4 a, float4 b)
+{
+    // Matches KoColorSpaceMaths differenceA: max channel difference including alpha,
+    // treating two fully transparent pixels as identical.
+    const int aa = min(255, max(0, int(a.w * 255.0f + 0.5f)));
+    const int ba = min(255, max(0, int(b.w * 255.0f + 0.5f)));
+    if (aa == 0 && ba == 0) return 0;
+    const int da = abs(aa - ba);
+    if (aa == 0 || ba == 0) return da;
+    const int dr = abs(int(a.x * 255.0f + 0.5f) - int(b.x * 255.0f + 0.5f));
+    const int dg = abs(int(a.y * 255.0f + 0.5f) - int(b.y * 255.0f + 0.5f));
+    const int db = abs(int(a.z * 255.0f + 0.5f) - int(b.z * 255.0f + 0.5f));
+    return max(max(dr, dg), max(db, da));
+}
+
+template <int FMT>
+__global__ void floodFillMatchMaskKernel(const uint8_t *src,
+                                         uint8_t *match,
+                                         uint8_t *reach,
+                                         GpuFloodFillParams p)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) return;
+
+    const int idx = y * p.width + x;
+    const float4 px = loadRawPx<FMT>(src, idx);
+    const float4 ref = make_float4(p.refRgba[0], p.refRgba[1], p.refRgba[2], p.refRgba[3]);
+    const int diff = colorDiffA(px, ref);
+
+    uint8_t op = 0;
+    if (!p.untilColor) {
+        if (p.softness == 0) {
+            op = (diff <= p.threshold) ? 255 : 0;
+        } else if (p.threshold > 0 && diff < p.threshold) {
+            const int v = (p.threshold - diff) * 255 * 100 / (p.threshold * p.softness);
+            op = uint8_t(min(255, max(0, v)));
+        }
+    } else {
+        if (p.softness == 0) {
+            op = (diff > p.threshold) ? 255 : 0;
+        } else if (p.threshold == 0) {
+            op = 255;
+        } else if (diff > p.threshold) {
+            op = 255;
+        } else {
+            const int v = diff * 255 * 100 / (p.threshold * p.softness);
+            op = uint8_t(min(255, max(0, v)));
+        }
+    }
+
+    match[idx] = op;
+    reach[idx] = (x == p.seedX && y == p.seedY && op > 0) ? 1 : 0;
+}
+
+__global__ void floodFillBlockStepKernel(const uint8_t *match,
+                                         uint8_t *reach,
+                                         int width,
+                                         int height,
+                                         int *d_changed)
+{
+    __shared__ uint8_t s_match[34 * 34];
+    __shared__ uint8_t s_reach[34 * 34];
+    __shared__ int s_blockChanged;
+
+    const int bx = blockIdx.x * 32;
+    const int by = blockIdx.y * 32;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+
+    if (tid == 0) s_blockChanged = 0;
+
+    // Cooperatively load 34x34 tile (32x32 + 1px halo)
+    for (int i = tid; i < 34 * 34; i += 1024) {
+        const int ly = i / 34;
+        const int lx = i - ly * 34;
+        const int gx = bx + lx - 1;
+        const int gy = by + ly - 1;
+        if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
+            const int gi = gy * width + gx;
+            s_match[i] = match[gi];
+            s_reach[i] = reach[gi];
+        } else {
+            s_match[i] = 0;
+            s_reach[i] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int gx = bx + tx;
+    const int gy = by + ty;
+    const int si = (ty + 1) * 34 + (tx + 1);
+    const bool valid = (gx < width && gy < height);
+    const bool canFill = valid && (s_match[si] > 0);
+    bool wasReach = valid && (s_reach[si] != 0);
+    bool nowReach = wasReach;
+
+    // Local shared-memory convergence loop (propagates across entire 32x32 block in one pass!)
+    for (int iter = 0; iter < 64; ++iter) {
+        int localNew = 0;
+        if (canFill && !nowReach) {
+            if (s_reach[si - 1] | s_reach[si + 1] | s_reach[si - 34] | s_reach[si + 34]) {
+                nowReach = true;
+                s_reach[si] = 1;
+                localNew = 1;
+            }
+        }
+        if (!__syncthreads_or(localNew)) break;
+    }
+
+    if (valid && nowReach && !wasReach) {
+        reach[gy * width + gx] = 1;
+        s_blockChanged = 1;
+    }
+    __syncthreads();
+    if (tid == 0 && s_blockChanged) {
+        *d_changed = 1;
+    }
+}
+
+__global__ void floodFillFinalizeMaskKernel(const uint8_t *match,
+                                            const uint8_t *reach,
+                                            uint8_t *outMask,
+                                            int width,
+                                            int height,
+                                            int *d_bbox4)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+
+    const int idx = y * width + x;
+    const uint8_t v = reach[idx] ? match[idx] : 0;
+    outMask[idx] = v;
+    if (v > 0) {
+        atomicMin(&d_bbox4[0], x);
+        atomicMin(&d_bbox4[1], y);
+        atomicMax(&d_bbox4[2], x);
+        atomicMax(&d_bbox4[3], y);
+    }
+}
+
+template <int FMT>
+__global__ void floodFillCompositeColorKernel(uint8_t *dst,
+                                              const uint8_t *mask,
+                                              int count,
+                                              float4 fillC,
+                                              float opacity,
+                                              int copyMode)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const uint8_t m = mask[idx];
+    if (m == 0) return;
+
+    const float w = (float(m) * (1.0f / 255.0f)) * opacity;
+    if (copyMode) {
+        if (w >= 0.9999f) {
+            storeRawPx<FMT>(dst, idx, fillC);
+        } else {
+            const float4 d = loadRawPx<FMT>(dst, idx);
+            storeRawPx<FMT>(dst, idx, make_float4(d.x + (fillC.x - d.x) * w,
+                                                  d.y + (fillC.y - d.y) * w,
+                                                  d.z + (fillC.z - d.z) * w,
+                                                  d.w + (fillC.w - d.w) * w));
+        }
+    } else {
+        const float sa = clamp01f(fillC.w * w);
+        if (sa <= 0.0f) return;
+        const float4 d = loadRawPx<FMT>(dst, idx);
+        const float da = clamp01f(d.w);
+        const float outA = sa + da * (1.0f - sa);
+        float4 out = make_float4(0.0f, 0.0f, 0.0f, outA);
+        if (outA > 1e-6f) {
+            const float invOutA = 1.0f / outA;
+            const float dKeep = da * (1.0f - sa);
+            out.x = (fillC.x * sa + d.x * dKeep) * invOutA;
+            out.y = (fillC.y * sa + d.y * dKeep) * invOutA;
+            out.z = (fillC.z * sa + d.z * dKeep) * invOutA;
+        }
+        storeRawPx<FMT>(dst, idx, out);
+    }
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -1526,6 +1711,73 @@ void launchHistogram(const uint8_t *d_pixels,
     case FmtBGRA16:  histogramKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
     case FmtRGBA16F: histogramKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
     case FmtRGBA32F: histogramKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
+    default: break;
+    }
+}
+
+void launchFloodFillMatchMask(const uint8_t *d_src,
+                              uint8_t *d_match,
+                              uint8_t *d_reach,
+                              const GpuFloodFillParams &params,
+                              cudaStream_t stream)
+{
+    if (params.width <= 0 || params.height <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.width + 15) / 16, (params.height + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   floodFillMatchMaskKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_src, d_match, d_reach, params); break;
+    case FmtBGRA16:  floodFillMatchMaskKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_src, d_match, d_reach, params); break;
+    case FmtRGBA16F: floodFillMatchMaskKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_src, d_match, d_reach, params); break;
+    case FmtRGBA32F: floodFillMatchMaskKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_src, d_match, d_reach, params); break;
+    default: break;
+    }
+}
+
+void launchFloodFillBlockStep(const uint8_t *d_match,
+                              uint8_t *d_reach,
+                              int width,
+                              int height,
+                              int *d_changed,
+                              cudaStream_t stream)
+{
+    if (width <= 0 || height <= 0) return;
+    const dim3 block(32, 32, 1);
+    const dim3 grid((width + 31) / 32, (height + 31) / 32, 1);
+    floodFillBlockStepKernel<<<grid, block, 0, stream>>>(d_match, d_reach, width, height, d_changed);
+}
+
+void launchFloodFillFinalizeMask(const uint8_t *d_match,
+                                 const uint8_t *d_reach,
+                                 uint8_t *d_outMask,
+                                 int width,
+                                 int height,
+                                 int *d_bbox4,
+                                 cudaStream_t stream)
+{
+    if (width <= 0 || height <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((width + 15) / 16, (height + 15) / 16, 1);
+    floodFillFinalizeMaskKernel<<<grid, block, 0, stream>>>(d_match, d_reach, d_outMask, width, height, d_bbox4);
+}
+
+void launchFloodFillCompositeColor(uint8_t *d_dst,
+                                   const uint8_t *d_mask,
+                                   int count,
+                                   int colorFmt,
+                                   const float fillRgba[4],
+                                   float opacity,
+                                   int copyMode,
+                                   cudaStream_t stream)
+{
+    if (count <= 0) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    const float4 fc = make_float4(fillRgba[0], fillRgba[1], fillRgba[2], fillRgba[3]);
+    switch (colorFmt) {
+    case FmtBGRA8:   floodFillCompositeColorKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
+    case FmtBGRA16:  floodFillCompositeColorKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
+    case FmtRGBA16F: floodFillCompositeColorKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
+    case FmtRGBA32F: floodFillCompositeColorKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
     default: break;
     }
 }

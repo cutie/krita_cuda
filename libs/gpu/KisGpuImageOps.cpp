@@ -1546,3 +1546,152 @@ bool KisGpuImageOps::computeHistogram(KisPaintDeviceSP device,
     }
     return true;
 }
+
+bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
+                               KisPaintDeviceSP outSelection,
+                               KisPaintDeviceSP dstFillDevice,
+                               const QPoint &startPoint,
+                               const QRect &boundingRect,
+                               int threshold,
+                               int softness,
+                               bool untilColor,
+                               const float refRgba4[4],
+                               const float fillRgba4[4],
+                               float opacity,
+                               bool copyMode,
+                               QRect *outFillExtent)
+{
+    if (!srcDevice || (!outSelection && !dstFillDevice) || boundingRect.isEmpty() || !refRgba4) return false;
+    if (!boundingRect.contains(startPoint) || !KisCudaContext::instance()->isAvailable()) return false;
+    const int w = boundingRect.width();
+    const int h = boundingRect.height();
+    const int64_t nPixels = int64_t(w) * int64_t(h);
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat srcFmt = kisGpuFormatFromColorSpace(srcDevice->colorSpace());
+    const int srcCudaFmt = toCudaFmt(srcFmt);
+    if (srcCudaFmt < 0 || srcCudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    int dstCudaFmt = -1;
+    int dstBpp = 0;
+    if (dstFillDevice) {
+        const KisGpuPixelFormat dstFmt = kisGpuFormatFromColorSpace(dstFillDevice->colorSpace());
+        dstCudaFmt = toCudaFmt(dstFmt);
+        if (dstCudaFmt < 0 || dstCudaFmt == KisCuda::FmtAlpha8Op) return false;
+        dstBpp = kisGpuBytesPerPixel(dstFmt);
+    }
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int srcBpp = kisGpuBytesPerPixel(srcFmt);
+    const size_t srcBytes = size_t(nPixels) * size_t(srcBpp);
+    const size_t dstBytes = dstFillDevice ? (size_t(nPixels) * size_t(dstBpp)) : 0;
+    const size_t maskBytes = size_t(nPixels);
+
+    uint8_t *staging = ctx->acquireStagingBuffer(std::max({srcBytes, dstBytes, maskBytes}));
+    uint8_t *d_src = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    // Pack d_match (nPixels) + d_reach (nPixels) + d_outMask (nPixels) into pool->bufA
+    const size_t maskPoolBytes = (maskBytes * 3 + 63) & ~size_t(63);
+    uint8_t *d_masks = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufA, pool->capA, maskPoolBytes));
+    int *d_meta = reinterpret_cast<int *>(GpuScratchPool::ensure(pool->wH, pool->capWH, 8 * sizeof(int)));
+    if (!staging || !d_src || !d_masks || !d_meta) return false;
+
+    uint8_t *d_match = d_masks;
+    uint8_t *d_reach = d_masks + maskBytes;
+    uint8_t *d_outMask = d_masks + maskBytes * 2;
+    int *d_changed = d_meta;
+    int *d_bbox = d_meta + 1;
+
+    parallelReadBytes(srcDevice, staging, boundingRect, srcBpp);
+    cudaMemcpyAsync(d_src, staging, srcBytes, cudaMemcpyHostToDevice, st);
+
+    KisCuda::GpuFloodFillParams p{};
+    p.colorFmt = srcCudaFmt;
+    p.width = w;
+    p.height = h;
+    p.seedX = startPoint.x() - boundingRect.x();
+    p.seedY = startPoint.y() - boundingRect.y();
+    p.threshold = threshold;
+    p.softness = softness;
+    p.untilColor = untilColor ? 1 : 0;
+    for (int i = 0; i < 4; ++i) p.refRgba[i] = refRgba4[i];
+
+    KisCuda::launchFloodFillMatchMask(d_src, d_match, d_reach, p, st);
+
+    // Run 32x32 shared-memory block propagation in batches of 16 passes (1 sync per 16 passes)
+    int hostChanged = 1;
+    int totalPasses = 0;
+    constexpr int MAX_GPU_PASSES = 256;
+    while (hostChanged && totalPasses < MAX_GPU_PASSES) {
+        cudaMemsetAsync(d_changed, 0, sizeof(int), st);
+        for (int k = 0; k < 16; ++k) {
+            KisCuda::launchFloodFillBlockStep(d_match, d_reach, w, h, d_changed, st);
+        }
+        totalPasses += 16;
+        cudaMemcpyAsync(&hostChanged, d_changed, sizeof(int), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+    }
+
+    if (hostChanged) {
+        // Pathological maze/spiral exceeding 256 block-waves: fall back cleanly to CPU scanline
+        return false;
+    }
+
+    int initBbox[4] = { w, h, -1, -1 };
+    cudaMemcpyAsync(d_bbox, initBbox, 4 * sizeof(int), cudaMemcpyHostToDevice, st);
+    KisCuda::launchFloodFillFinalizeMask(d_match, d_reach, d_outMask, w, h, d_bbox, st);
+
+    int hostBbox[4] = { w, h, -1, -1 };
+    cudaMemcpyAsync(hostBbox, d_bbox, 4 * sizeof(int), cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+
+    QRect fillExt;
+    if (hostBbox[2] >= hostBbox[0] && hostBbox[3] >= hostBbox[1]) {
+        fillExt = QRect(boundingRect.x() + hostBbox[0],
+                        boundingRect.y() + hostBbox[1],
+                        hostBbox[2] - hostBbox[0] + 1,
+                        hostBbox[3] - hostBbox[1] + 1);
+    }
+    if (outFillExtent) {
+        *outFillExtent = fillExt;
+    }
+    if (fillExt.isEmpty()) {
+        return true;
+    }
+
+    if (dstFillDevice && fillRgba4) {
+        uint8_t *d_dst = d_src;
+        if (dstFillDevice.data() != srcDevice.data()) {
+            d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufB, pool->capB, dstBytes));
+            if (!d_dst) return false;
+            parallelReadBytes(dstFillDevice, staging, boundingRect, dstBpp);
+            cudaMemcpyAsync(d_dst, staging, dstBytes, cudaMemcpyHostToDevice, st);
+        }
+        KisCuda::launchFloodFillCompositeColor(d_dst, d_outMask, int(nPixels), dstCudaFmt,
+                                               fillRgba4, opacity, copyMode ? 1 : 0, st);
+        cudaMemcpyAsync(staging, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        parallelWriteBytes(dstFillDevice, staging, boundingRect, dstBpp);
+    }
+
+    if (outSelection) {
+        cudaMemcpyAsync(staging, d_outMask, maskBytes, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        parallelWriteBytes(outSelection, staging, boundingRect, 1);
+    }
+
+    if (prof) {
+        KisGpuProfiler::log("FLOOD_FILL_GPU rect=%dx%d passes=%d ext=%dx%d direct=%d ms=%.2fms",
+                            w, h, totalPasses, fillExt.width(), fillExt.height(),
+                            dstFillDevice ? 1 : 0, tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}

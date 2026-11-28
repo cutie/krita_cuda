@@ -162,6 +162,25 @@ public:
                                  uint32_t *outLeft,
                                  uint32_t *outRight,
                                  int32_t *outTotalCount);
+
+    /**
+     * CUDA-accelerated Flood Fill into an Alpha8 selection device (and optional direct color composite).
+     * If @p dstFillDevice is non-null, composites @p fillRgba4 directly into @p dstFillDevice on GPU
+     * (skipping CPU temporary fill device & bitBlt). Otherwise writes the Alpha8 mask into @p outSelection.
+     */
+    static bool floodFill(KisPaintDeviceSP srcDevice,
+                          KisPaintDeviceSP outSelection,
+                          KisPaintDeviceSP dstFillDevice,
+                          const QPoint &startPoint,
+                          const QRect &boundingRect,
+                          int threshold,
+                          int softness,
+                          bool untilColor,
+                          const float refRgba4[4],
+                          const float fillRgba4[4],
+                          float opacity,
+                          bool copyMode,
+                          QRect *outFillExtent);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H
