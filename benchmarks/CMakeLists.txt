@@ -91,3 +91,6 @@ foreach(_obj IN LISTS __per_arch_composition_objects)
 endforeach()
 
 target_link_libraries(KisThumbnailBenchmark  kritaimage  kritatestsdk)
+
+krita_add_benchmark(KisGiantBrushBenchmark TESTNAME krita-benchmarks-KisGiantBrush kis_giant_brush_benchmark.cpp)
+target_link_libraries(KisGiantBrushBenchmark kritaimage kritalibbrush kritatestsdk)
