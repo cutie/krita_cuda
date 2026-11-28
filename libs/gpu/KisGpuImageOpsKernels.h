@@ -64,27 +64,45 @@ void launchPackFromPremulFloat4(const float4 *d_srcPremul,
                                 cudaStream_t stream);
 
 enum GpuColorFilterOp : int {
-    ColorFilterHsv = 0,       // HSV / HSL / HSI / HSY relative adjustment
-    ColorFilterInvert = 1,    // RGB Invert
-    ColorFilterDesaturate = 2 // 6 desaturation modes
+    ColorFilterHsv = 0,          // HSV / HSL / HSI / HSY relative adjustment
+    ColorFilterInvert = 1,       // RGB Invert
+    ColorFilterDesaturate = 2,   // 6 desaturation modes
+    ColorFilterColorBalance = 3, // Shadows / Midtones / Highlights + preserve luminosity
+    ColorFilterThreshold = 4     // Binary luma threshold
 };
 
 struct GpuColorFilterParams {
     int op;        // GpuColorFilterOp
     int colorFmt;  // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
-    int subType;   // HSV: 0=HSV,1=HSL,2=HSI,3=HSY; Desaturate: 0..5
-    float p0;      // HSV: dh [-1,1]
+    int subType;   // HSV: 0..3; Desat: 0..5; ColorBalance: preserveLuma (0/1)
+    float p0;      // HSV: dh [-1,1]; Threshold: cutoff [0,1]
     float p1;      // HSV: ds [-1,1]
     float p2;      // HSV: dv [-1,1]
     float lumaR;
     float lumaG;
     float lumaB;
+    float cbShadows[3];    // R(cyan-red), G(magenta-green), B(yellow-blue)
+    float cbMidtones[3];
+    float cbHighlights[3];
 };
 
 void launchColorFilter(uint8_t *d_pixels,
                        int count,
                        const GpuColorFilterParams &params,
                        cudaStream_t stream);
+
+void launchMotionBlur(const float4 *d_srcPremul,
+                      float4 *d_dstPremul,
+                      int srcW,
+                      int srcH,
+                      int dstW,
+                      int dstH,
+                      int offX,
+                      int offY,
+                      float dxStep,
+                      float dyStep,
+                      int numSamples,
+                      cudaStream_t stream);
 
 } // namespace KisCuda
 

@@ -36,13 +36,22 @@ public:
                                   const QBitArray &channelFlags);
 
     /**
-     * CUDA-accelerated color adjustment filters (HSV/HSL/HSI/HSY, Invert, Desaturate).
+     * CUDA-accelerated color adjustment filters (HSV/HSL/HSI/HSY, Invert, Desaturate, Color Balance, Threshold).
      * Accelerates both Filter dialogs and live Filter Layers/Masks.
      */
     static bool applyColorFilter(KisPaintDeviceSP device,
                                  const QRect &rect,
                                  const QString &filterId,
                                  const KisFilterConfigurationSP config);
+
+    /**
+     * CUDA-accelerated 1D directional Motion Blur (O(L) line integral instead of O(L^2) 2D convolution).
+     */
+    static bool applyMotionBlur(KisPaintDeviceSP device,
+                                const QRect &rect,
+                                qreal angleDegrees,
+                                qreal lengthPx,
+                                const QBitArray &channelFlags);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

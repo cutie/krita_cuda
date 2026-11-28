@@ -108,4 +108,17 @@ bool tryApplyColorFilter(KisPaintDevice *device,
     return cb->tryApplyColorFilter(device, rect, filterId, config);
 }
 
+bool tryApplyMotionBlur(KisPaintDevice *device,
+                        const QRect &rect,
+                        qreal angleDegrees,
+                        qreal lengthPx,
+                        const QBitArray &channelFlags)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyMotionBlur || !device || rect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyMotionBlur(device, rect, angleDegrees, lengthPx, channelFlags);
+}
+
 } // namespace KisGpuMergeHook

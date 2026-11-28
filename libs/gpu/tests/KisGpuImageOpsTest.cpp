@@ -223,6 +223,20 @@ private Q_SLOTS:
         QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("hsvadjustment"), hsvCfg));
         const double hsvMs = t.nsecsElapsed() * 1e-6;
         qInfo() << "[GPU HSL Adjustment 5000x5000]" << hsvMs << "ms";
+
+        // Benchmark 5000x5000 Color Balance
+        KisFilterConfigurationSP cbCfg = new KisFilterConfiguration(QStringLiteral("colorbalance"), 1, nullptr);
+        cbCfg->setProperty("cyan_red_midtones", 35);
+        cbCfg->setProperty("yellow_blue_shadows", -25);
+        cbCfg->setProperty("preserve_luminosity", true);
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("colorbalance"), cbCfg));
+        qInfo() << "[GPU Color Balance 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Motion Blur (length=60px, angle=35 deg)
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyMotionBlur(bigDev, QRect(0, 0, 5000, 5000), 35.0, 60.0, QBitArray()));
+        qInfo() << "[GPU Motion Blur 5000x5000 len=60px]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 };
 

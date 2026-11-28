@@ -80,6 +80,7 @@ public:
 
     bool isActive() const;
     KisImageSP image() const;
+    bool matchesTargetNode(const KisNode *node) const;
 
     struct GpuPatternTextureInput {
         KisPaintDeviceSP maskDev;

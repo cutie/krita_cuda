@@ -358,6 +358,7 @@ public:
         cb.tryStampDab = &GpuSessionRegistry::hookTryStampDab;
         cb.tryApplyGaussianBlur = &GpuSessionRegistry::hookTryApplyGaussianBlur;
         cb.tryApplyColorFilter = &GpuSessionRegistry::hookTryApplyColorFilter;
+        cb.tryApplyMotionBlur = &GpuSessionRegistry::hookTryApplyMotionBlur;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -400,8 +401,7 @@ public:
                 session = (*it)->activeSession.lock();
             }
         }
-        if (!session) return false;
-        Q_UNUSED(startNode);
+        if (!session || !session->matchesTargetNode(startNode)) return false;
         return session->ensureProjectionComposited(changeRect);
     }
 
@@ -488,6 +488,16 @@ public:
             rect,
             filterId,
             KisFilterConfigurationSP(const_cast<KisFilterConfiguration *>(config)));
+    }
+
+    static bool hookTryApplyMotionBlur(KisPaintDevice *device,
+                                       const QRect &rect,
+                                       qreal angleDegrees,
+                                       qreal lengthPx,
+                                       const QBitArray &channelFlags)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP(device), rect, angleDegrees, lengthPx, channelFlags);
     }
 };
 
@@ -1215,6 +1225,14 @@ static bool canFlattenAncestorGroup(KisGroupLayer *group, const KoColorSpace *im
     return true;
 }
 
+static bool isGpuSupportedPaintOp(const QString &paintOpId)
+{
+    return paintOpId == QLatin1String("paintbrush") ||
+           paintOpId == QLatin1String("colorsmudge") ||
+           paintOpId == QLatin1String("roundmarker") ||
+           paintOpId == QLatin1String("tangentnormal");
+}
+
 bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId)
 {
     if (isForceDisabledForTesting() || !KisCudaContext::instance()->isAvailable() || !image || !targetNode) {
@@ -1223,11 +1241,7 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
     if (image->wrapAroundModePermitted()) {
         return false;
     }
-    if (paintOpId == QLatin1String("duplicate") ||
-        paintOpId == QLatin1String("deformBrush") ||
-        paintOpId == QLatin1String("filter") ||
-        paintOpId == QLatin1String("mypaintbrush") ||
-        paintOpId == QLatin1String("experimentBrush")) {
+    if (!isGpuSupportedPaintOp(paintOpId)) {
         return false;
     }
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
@@ -1423,12 +1437,9 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
         return reject("wrap_around_mode");
     }
 
-    // PaintOps that read back or QPainter-rasterize CPU KisPaintDevice directly during paintAt
-    if (paintOpId == QLatin1String("duplicate") ||
-        paintOpId == QLatin1String("deformBrush") ||
-        paintOpId == QLatin1String("filter") ||
-        paintOpId == QLatin1String("mypaintbrush") ||
-        paintOpId == QLatin1String("experimentBrush")) {
+    // Explicit allowlist: only brush engines whose dabs route through GPU kernels
+    // (excludes experimentbrush/Shape Fill, deformbrush, duplicate, filter, mypaintbrush, etc.)
+    if (!isGpuSupportedPaintOp(paintOpId)) {
         return reject("unsupported_paintop");
     }
 
@@ -1600,6 +1611,9 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     if (activeSelection) {
         d->selectionDev = activeSelection->projection();
         d->selectionMirror = imgRes->mirrorForDevice(d->selectionDev);
+        if (!d->selectionMirror) {
+            return reject("selection_mirror_failed");
+        }
     }
     if (activeTM && activeTM->selection()) {
         d->activeTransMaskDev = activeTM->selection()->projection();
@@ -1641,6 +1655,11 @@ bool KisGpuStrokeSession::isActive() const
 KisImageSP KisGpuStrokeSession::image() const
 {
     return m_d->image;
+}
+
+bool KisGpuStrokeSession::matchesTargetNode(const KisNode *node) const
+{
+    return m_d->active && node != nullptr && m_d->paintLayer.data() == node;
 }
 
 bool KisGpuStrokeSession::stampBrushDab(const KisBrushSP &brush,

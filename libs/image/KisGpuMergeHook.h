@@ -38,6 +38,11 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                 const QRect &rect,
                                 const QString &filterId,
                                 const KisFilterConfiguration *config) = nullptr;
+    bool (*tryApplyMotionBlur)(KisPaintDevice *device,
+                               const QRect &rect,
+                               qreal angleDegrees,
+                               qreal lengthPx,
+                               const QBitArray &channelFlags) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -67,6 +72,11 @@ KRITAIMAGE_EXPORT bool tryApplyColorFilter(KisPaintDevice *device,
                                            const QRect &rect,
                                            const QString &filterId,
                                            const KisFilterConfiguration *config);
+KRITAIMAGE_EXPORT bool tryApplyMotionBlur(KisPaintDevice *device,
+                                          const QRect &rect,
+                                          qreal angleDegrees,
+                                          qreal lengthPx,
+                                          const QBitArray &channelFlags);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

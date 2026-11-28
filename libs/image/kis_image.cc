@@ -782,6 +782,7 @@ bool KisImage::tryBarrierLock(bool readOnly)
     }
 
     if (result) {
+        KisGpuMergeHook::flushImageBarrier(this);
         m_d->lockCount++;
         m_d->lockedForReadOnly &= readOnly;
     }
@@ -1977,6 +1978,7 @@ KisStrokeId KisImage::startStroke(KisStrokeStrategy *strokeStrategy)
         requestStrokeEnd();
     }
 
+    KisGpuMergeHook::flushImageBarrier(this);
     return m_d->scheduler.startStroke(strokeStrategy);
 }
 
@@ -2480,6 +2482,7 @@ void KisImage::requestProjectionUpdate(KisNode *node, const QVector<QRect> &rect
                 return;
             }
         }
+        KisGpuMergeHook::flushImageBarrier(this);
         m_d->requestProjectionUpdateImpl(node, rects, bounds(), flags);
     }
 

@@ -320,6 +320,58 @@ __device__ __forceinline__ void applyHsvTransformDev(float &r, float &g, float &
     }
 }
 
+__device__ __forceinline__ void rgbToHslDev(float r, float g, float b, float &h, float &s, float &l)
+{
+    const float M = fmaxf(r, fmaxf(g, b));
+    const float m = fminf(r, fminf(g, b));
+    l = 0.5f * (M + m);
+    const float d = M - m;
+    if (d <= 1e-7f) {
+        h = 0.0f;
+        s = 0.0f;
+        return;
+    }
+    s = (l <= 0.5f) ? (d / (M + m)) : (d / fmaxf(1e-7f, 2.0f - M - m));
+    if (r == M) h = (g - b) / d + (g < b ? 6.0f : 0.0f);
+    else if (g == M) h = (b - r) / d + 2.0f;
+    else h = (r - g) / d + 4.0f;
+    h *= (1.0f / 6.0f);
+}
+
+__device__ __forceinline__ float hue2rgbDev(float p, float q, float t)
+{
+    if (t < 0.0f) t += 1.0f;
+    if (t > 1.0f) t -= 1.0f;
+    if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
+    if (t < 0.5f) return q;
+    if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+    return p;
+}
+
+__device__ __forceinline__ void hslToRgbDev(float h, float s, float l, float &r, float &g, float &b)
+{
+    if (s <= 1e-7f) {
+        r = g = b = l;
+        return;
+    }
+    const float q = (l < 0.5f) ? (l * (1.0f + s)) : (l + s - l * s);
+    const float p = 2.0f * l - q;
+    r = hue2rgbDev(p, q, h + 1.0f / 3.0f);
+    g = hue2rgbDev(p, q, h);
+    b = hue2rgbDev(p, q, h - 1.0f / 3.0f);
+}
+
+__device__ __forceinline__ float cbChannelDev(float value, float lightness, float shadows, float midtones, float highlights)
+{
+    constexpr float a = 0.25f;
+    constexpr float b = 0.333f;
+    constexpr float scale = 0.7f;
+    const float s = shadows * clamp01f((lightness - b) / -a + 0.5f) * scale;
+    const float m = midtones * clamp01f((lightness - b) / a + 0.5f) * clamp01f((lightness + b - 1.0f) / -a + 0.5f) * scale;
+    const float h = highlights * clamp01f((lightness + b - 1.0f) / a + 0.5f) * scale;
+    return clamp01f(value + s + m + h);
+}
+
 template<int FMT>
 __global__ void colorFilterKernel(uint8_t *pixels, int count, GpuColorFilterParams p)
 {
@@ -344,8 +396,78 @@ __global__ void colorFilterKernel(uint8_t *pixels, int count, GpuColorFilterPara
         c.x = c.y = c.z = g;
     } else if (p.op == ColorFilterHsv) {
         applyHsvTransformDev(c.x, c.y, c.z, p);
+    } else if (p.op == ColorFilterColorBalance) {
+        float h, s, l;
+        rgbToHslDev(c.x, c.y, c.z, h, s, l);
+        float vr = cbChannelDev(c.x, l, p.cbShadows[0], p.cbMidtones[0], p.cbHighlights[0]);
+        float vg = cbChannelDev(c.y, l, p.cbShadows[1], p.cbMidtones[1], p.cbHighlights[1]);
+        float vb = cbChannelDev(c.z, l, p.cbShadows[2], p.cbMidtones[2], p.cbHighlights[2]);
+        if (p.subType != 0) {
+            float h2, s2, l2;
+            rgbToHslDev(vr, vg, vb, h2, s2, l2);
+            hslToRgbDev(h2, s2, l, vr, vg, vb);
+        }
+        c.x = vr;
+        c.y = vg;
+        c.z = vb;
+    } else if (p.op == ColorFilterThreshold) {
+        const float luma = p.lumaR * c.x + p.lumaG * c.y + p.lumaB * c.z;
+        const float v = (luma >= p.p0) ? 1.0f : 0.0f;
+        c.x = c.y = c.z = v;
     }
     storeRawPx<FMT>(pixels, i, c);
+}
+
+__global__ void motionBlurKernel(const float4 *src,
+                                 float4 *dst,
+                                 int srcW,
+                                 int srcH,
+                                 int dstW,
+                                 int dstH,
+                                 int offX,
+                                 int offY,
+                                 float dxStep,
+                                 float dyStep,
+                                 int numSamples)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dstW || y >= dstH) return;
+
+    const float cx = float(x + offX);
+    const float cy = float(y + offY);
+    const float halfN = 0.5f * float(numSamples - 1);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    for (int i = 0; i < numSamples; ++i) {
+        const float t = float(i) - halfN;
+        const float fx = cx + t * dxStep;
+        const float fy = cy + t * dyStep;
+        const int x0 = max(0, min(srcW - 1, int(floorf(fx))));
+        const int y0 = max(0, min(srcH - 1, int(floorf(fy))));
+        const int x1 = min(srcW - 1, x0 + 1);
+        const int y1 = min(srcH - 1, y0 + 1);
+        const float wx = fx - floorf(fx);
+        const float wy = fy - floorf(fy);
+
+        const float4 p00 = src[size_t(y0) * size_t(srcW) + size_t(x0)];
+        const float4 p10 = src[size_t(y0) * size_t(srcW) + size_t(x1)];
+        const float4 p01 = src[size_t(y1) * size_t(srcW) + size_t(x0)];
+        const float4 p11 = src[size_t(y1) * size_t(srcW) + size_t(x1)];
+
+        const float w00 = (1.0f - wx) * (1.0f - wy);
+        const float w10 = wx * (1.0f - wy);
+        const float w01 = (1.0f - wx) * wy;
+        const float w11 = wx * wy;
+
+        acc.x += p00.x * w00 + p10.x * w10 + p01.x * w01 + p11.x * w11;
+        acc.y += p00.y * w00 + p10.y * w10 + p01.y * w01 + p11.y * w11;
+        acc.z += p00.z * w00 + p10.z * w10 + p01.z * w01 + p11.z * w11;
+        acc.w += p00.w * w00 + p10.w * w10 + p01.w * w01 + p11.w * w11;
+    }
+
+    const float invN = 1.0f / float(numSamples);
+    dst[size_t(y) * size_t(dstW) + size_t(x)] = make_float4(acc.x * invN, acc.y * invN, acc.z * invN, acc.w * invN);
 }
 
 } // namespace
@@ -443,6 +565,26 @@ void launchColorFilter(uint8_t *d_pixels,
     case FmtRGBA32F: colorFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
     default: break;
     }
+}
+
+void launchMotionBlur(const float4 *d_srcPremul,
+                      float4 *d_dstPremul,
+                      int srcW,
+                      int srcH,
+                      int dstW,
+                      int dstH,
+                      int offX,
+                      int offY,
+                      float dxStep,
+                      float dyStep,
+                      int numSamples,
+                      cudaStream_t stream)
+{
+    if (dstW <= 0 || dstH <= 0 || numSamples <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((dstW + 15) / 16, (dstH + 15) / 16, 1);
+    motionBlurKernel<<<grid, block, 0, stream>>>(
+        d_srcPremul, d_dstPremul, srcW, srcH, dstW, dstH, offX, offY, dxStep, dyStep, numSamples);
 }
 
 } // namespace KisCuda

@@ -11,6 +11,7 @@
 #include "kis_wdg_motion_blur.h"
 
 #include <KoCompositeOp.h>
+#include <KisGpuMergeHook.h>
 
 #include <kis_convolution_kernel.h>
 #include <kis_convolution_painter.h>
@@ -111,6 +112,15 @@ void KisMotionBlurFilter::processImpl(KisPaintDeviceSP device,
 
     if (channelFlags.isEmpty() || !config) {
         channelFlags = QBitArray(device->colorSpace()->channelCount(), true);
+    }
+
+    const qreal scaledLen = t.scale(props.blurLength);
+    if (KisGpuMergeHook::tryApplyMotionBlur(device.data(),
+                                            rect,
+                                            qreal(config->getInt("blurAngle", 0)),
+                                            scaledLen,
+                                            channelFlags)) {
+        return;
     }
 
     QImage kernelRepresentation(props.kernelSize, QImage::Format_RGB32);
