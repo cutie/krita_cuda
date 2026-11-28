@@ -476,8 +476,8 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
 {
     if (!device || rect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
     if (xRadius <= 0.0 && yRadius <= 0.0) return true;
-    // Only offload when rect is large enough to beat CPU overhead (>= 128x128 or large radius)
-    if (int64_t(rect.width()) * int64_t(rect.height()) < 16384 && xRadius < 5.0 && yRadius < 5.0) {
+    // Allow LoD filter previews (>= 64x64) to run pure CUDA
+    if (int64_t(rect.width()) * int64_t(rect.height()) < 4096 && xRadius < 3.0 && yRadius < 3.0) {
         return false;
     }
 
@@ -590,8 +590,8 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
 {
     if (!device || rect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
     const int64_t nPixels = int64_t(rect.width()) * int64_t(rect.height());
-    // Offload when chunk is large enough to beat H2D+D2H overhead (>= 256x256)
-    if (nPixels < 65536 || nPixels > 256LL * 1024LL * 1024LL) return false;
+    // Allow even small LoD filter previews (>= 64x64) to execute pure CUDA
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
 
     const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
     const int cudaFmt = toCudaFmt(fmt);
@@ -860,7 +860,7 @@ bool KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP device,
 {
     if (!device || rect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
     if (lengthPx <= 0.5) return true;
-    if (int64_t(rect.width()) * int64_t(rect.height()) < 16384 && lengthPx < 8.0) return false;
+    if (int64_t(rect.width()) * int64_t(rect.height()) < 4096 && lengthPx < 4.0) return false;
 
     const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
     const int cudaFmt = toCudaFmt(fmt);
@@ -952,7 +952,7 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
     if (kW <= 0 || kH <= 0 || (kW & 1) == 0 || (kH & 1) == 0 || kW * kH > 225) return false;
 
     const int64_t nPixels = int64_t(areaSize.width()) * int64_t(areaSize.height());
-    if (nPixels < 16384) return false;
+    if (nPixels < 4096) return false;
 
     const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(src->colorSpace());
     const int cudaFmt = toCudaFmt(fmt);
@@ -1035,13 +1035,44 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
     return true;
 }
 
+bool KisGpuImageOps::isGpuAcceleratedFilter(const QString &filterId)
+{
+    if (!KisCudaContext::instance()->isAvailable()) return false;
+    return filterId == QLatin1String("levels") ||
+           filterId == QLatin1String("perchannel") ||
+           filterId == QLatin1String("hsvadjustment") ||
+           filterId == QLatin1String("colorbalance") ||
+           filterId == QLatin1String("invert") ||
+           filterId == QLatin1String("desaturate") ||
+           filterId == QLatin1String("threshold") ||
+           filterId == QLatin1String("posterize") ||
+           filterId == QLatin1String("asc-cdl") ||
+           filterId == QLatin1String("normalize") ||
+           filterId == QLatin1String("colortoalpha") ||
+           filterId == QLatin1String("gaussian blur") ||
+           filterId == QLatin1String("motion blur") ||
+           filterId == QLatin1String("blur") ||
+           filterId == QLatin1String("sharpen") ||
+           filterId == QLatin1String("mean removal") ||
+           filterId == QLatin1String("emboss") ||
+           filterId == QLatin1String("emboss all directions") ||
+           filterId == QLatin1String("emboss horizontal and vertical") ||
+           filterId == QLatin1String("emboss horizontal only") ||
+           filterId == QLatin1String("emboss vertical only") ||
+           filterId == QLatin1String("emboss laplascian") ||
+           filterId == QLatin1String("edge detection") ||
+           filterId == QLatin1String("pixelize") ||
+           filterId == QLatin1String("unsharp") ||
+           filterId == QLatin1String("gaussianhighpass");
+}
+
 bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
                                    const QRect &applyRect,
                                    int cellW,
                                    int cellH)
 {
     if (!device || applyRect.isEmpty() || cellW <= 0 || cellH <= 0 || !KisCudaContext::instance()->isAvailable()) return false;
-    if (int64_t(applyRect.width()) * int64_t(applyRect.height()) < 16384) return false;
+    if (int64_t(applyRect.width()) * int64_t(applyRect.height()) < 4096) return false;
     if (cellW > 256 || cellH > 256) return false;
 
     const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());

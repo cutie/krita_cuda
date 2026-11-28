@@ -21,6 +21,9 @@
 #include "kis_painter.h"
 #include "KisAnimAutoKey.h"
 #include <commands_new/KisDisableDirtyRequestsCommand.h>
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuImageOps.h>
+#endif
 
 
 struct KisFilterStrokeStrategy::Private {
@@ -246,7 +249,11 @@ void KisFilterStrokeStrategy::doStrokeCallback(KisStrokeJobData *data)
 
             QVector<KisRunnableStrokeJobData*> processJobs;
 
-            if (shared->filter()->supportsThreading()) {
+            bool useSinglePassGpu = false;
+#ifdef HAVE_KRITA_CUDA_CANVAS
+            useSinglePassGpu = KisGpuImageOps::isGpuAcceleratedFilter(shared->filter()->id());
+#endif
+            if (shared->filter()->supportsThreading() && !useSinglePassGpu) {
                 // Split stroke into patches...
                 QSize size = KritaUtils::optimalPatchSize();
                 QVector<QRect> patches = KritaUtils::splitRectIntoPatches(shared->processRect, size);

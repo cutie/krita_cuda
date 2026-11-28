@@ -78,6 +78,12 @@ public:
                                    const QBitArray &channelFlags);
 
     /**
+     * Returns true if @p filterId has a CUDA GPU implementation so KisFilterStrokeStrategy
+     * dispatches a single full-rect GPU pass instead of splitting into dozens of tiny CPU patches.
+     */
+    static bool isGpuAcceleratedFilter(const QString &filterId);
+
+    /**
      * CUDA-accelerated Pixelize block-averaging filter.
      */
     static bool applyPixelize(KisPaintDeviceSP device,
