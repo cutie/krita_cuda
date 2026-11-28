@@ -599,6 +599,7 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
 
     const cudaError_t launchErr = cudaGetLastError();
     cudaGraphicsUnmapResources(int(resources.size()), resources.data(), stream);
+    cudaStreamSynchronize(stream);
     if (prof) {
         const double unmapMs = tStage.nsecsElapsed() * 1e-6;
         const double totalMs = tTotal.nsecsElapsed() * 1e-6;

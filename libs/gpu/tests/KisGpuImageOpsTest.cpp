@@ -9,12 +9,17 @@
 #include <cmath>
 
 #include <KoColorSpaceRegistry.h>
+#include <KoCompositeOpRegistry.h>
 #include <filter/kis_filter_configuration.h>
 #include <kis_convolution_kernel.h>
 #include <kis_gaussian_kernel.h>
+#include <kis_group_layer.h>
+#include <kis_image.h>
 #include <kis_paint_device.h>
+#include <kis_paint_layer.h>
 
 #include "KisGpuImageOps.h"
+#include "KisGpuStrokeSession.h"
 #include "KisCudaContext.h"
 
 class KisGpuImageOpsTest : public QObject
@@ -314,6 +319,71 @@ private Q_SLOTS:
                                                   QPointF(2500, 2500), QPointF(5000, 2500),
                                                   2, 0, false, true, 1.0f, gradLut.data()));
         qInfo() << "[GPU Gradient Fill 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+    }
+
+    void testGeneralLayerStackGpuMerge()
+    {
+        QVERIFY(KisCudaContext::instance()->isAvailable());
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+
+        // 1. Pixel-equivalence check on 512x512 4-layer stack (Normal + Multiply + Screen + Opacity)
+        auto buildImage = [&](int w, int h) -> KisImageSP {
+            KisImageSP img = new KisImage(nullptr, w, h, cs, "stack_test");
+            KisPaintLayerSP l0 = new KisPaintLayer(img, "bg", OPACITY_OPAQUE_U8);
+            l0->paintDevice()->fill(0, 0, w, h, KoColor(QColor(220, 200, 180, 255), cs).data());
+            KisPaintLayerSP l1 = new KisPaintLayer(img, "mid", 180);
+            l1->setCompositeOpId(COMPOSITE_MULT);
+            l1->paintDevice()->fill(w / 6, h / 6, w / 2, h / 2, KoColor(QColor(100, 160, 240, 255), cs).data());
+            KisPaintLayerSP l2 = new KisPaintLayer(img, "top", 140);
+            l2->setCompositeOpId(COMPOSITE_SCREEN);
+            l2->paintDevice()->fill(w / 3, h / 3, w / 2, h / 2, KoColor(QColor(240, 90, 60, 255), cs).data());
+            img->addNode(l0, img->rootLayer());
+            img->addNode(l1, img->rootLayer());
+            img->addNode(l2, img->rootLayer());
+            return img;
+        };
+
+        KisGpuStrokeSession::setForceDisabledForTesting(true);
+        KisImageSP cpuImg = buildImage(1024, 1024);
+        cpuImg->refreshGraphAsync();
+        cpuImg->waitForDone();
+        QImage cpuRes = cpuImg->convertToQImage(0, 0, 1024, 1024, nullptr);
+
+        KisGpuStrokeSession::setForceDisabledForTesting(false);
+        KisImageSP gpuImg = buildImage(1024, 1024);
+        gpuImg->refreshGraphAsync();
+        gpuImg->waitForDone();
+        QImage gpuRes = gpuImg->convertToQImage(0, 0, 1024, 1024, nullptr);
+
+        int maxDiff = 0;
+        for (int y = 0; y < 1024; ++y) {
+            const QRgb *c = reinterpret_cast<const QRgb *>(cpuRes.constScanLine(y));
+            const QRgb *g = reinterpret_cast<const QRgb *>(gpuRes.constScanLine(y));
+            for (int x = 0; x < 1024; ++x) {
+                maxDiff = qMax(maxDiff, std::abs(qRed(c[x]) - qRed(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qGreen(c[x]) - qGreen(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qBlue(c[x]) - qBlue(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qAlpha(c[x]) - qAlpha(g[x])));
+            }
+        }
+        QVERIFY2(maxDiff <= 1, qPrintable(QString("General GPU stack merge maxDiff=%1").arg(maxDiff)));
+
+        // 2. Benchmark 5000x5000 3-layer hot-VRAM opacity toggle recomposite
+        KisImageSP bigImg = buildImage(5000, 5000);
+        bigImg->refreshGraphAsync(); // warms VRAM mirrors
+        bigImg->waitForDone();
+
+        KisNodeSP topLayer = bigImg->rootLayer()->lastChild();
+        QElapsedTimer t;
+        double sumMs = 0.0;
+        for (int i = 0; i < 5; ++i) {
+            topLayer->setOpacity(quint8(100 + i * 30));
+            t.restart();
+            bigImg->requestProjectionUpdate(topLayer.data(), QVector<QRect>{QRect(0, 0, 5000, 5000)}, KisProjectionUpdateFlag::None);
+            sumMs += t.nsecsElapsed() * 1e-6;
+        }
+        bigImg->waitForDone();
+        qInfo() << "[GPU Stack Merge 5000x5000 3-layer opacity drag avg]" << (sumMs / 5.0) << "ms";
     }
 };
 

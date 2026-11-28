@@ -27,9 +27,11 @@
 #include "opengl/kis_opengl_image_textures.h"
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuMergeHook.h>
 #include <KisGpuProfiler.h>
 #include <KisGpuTileCache.h>
 #include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <memory>
 #endif
 
@@ -261,6 +263,7 @@ bool KisAnimationFrameCache::uploadFrame(int time)
                     ? nullptr
                     : reinterpret_cast<const quint8 *>(gpuInfo->defaultPixel.constData());
                 if (m_d->textures->presentFromGpuProjection(*gpuInfo->gpuMirror, gpuInfo->dirtyImageRect(), defPx, true)) {
+                    QOpenGLContext::currentContext()->functions()->glFlush();
                     if (prof) {
                         KisGpuProfiler::log("ANIM_GPU_UPLOAD frame=%d rect=%dx%d ms=%.2fms",
                                             time, gpuInfo->dirtyImageRect().width(), gpuInfo->dirtyImageRect().height(),
@@ -459,6 +462,7 @@ KisOpenGLUpdateInfoSP KisAnimationFrameCache::fetchFrameData(int time, KisImageS
         kisGpuFormatFromColorSpace(image->projection()->colorSpace()) != KisGpuPixelFormat::Unsupported) {
         const QRect reqRect = requestedRegion.boundingRect() & image->bounds();
         if (!reqRect.isEmpty()) {
+            KisGpuMergeHook::flushImageBarrier(image.data());
             auto mirror = std::make_shared<KisGpuLayerMirror>(image->projection()->colorSpace());
             if (mirror->ensureGpuValid(image->projection(), reqRect)) {
                 KisGpuFrameUpdateInfo *gpuInfo = new KisGpuFrameUpdateInfo();

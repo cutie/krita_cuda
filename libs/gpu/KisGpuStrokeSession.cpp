@@ -392,22 +392,192 @@ public:
         return *it;
     }
 
+    static bool tryFastStackMerge(KisImage *image, KisNode *startNode, const QRect &changeRect)
+    {
+        GpuSessionRegistry *reg = instance();
+        if (reg->forceDisabled.load(std::memory_order_relaxed)) return false;
+        if (!KisCudaContext::instance()->isAvailable() || !image || !startNode || !image->rootLayer()) return false;
+        if (image->isolationRootNode() || image->wrapAroundModePermitted()) return false;
+        if (!image->projection() || image->projection()->defaultPixel().opacityU8() != 0) return false;
+
+        const QRect clipped = changeRect & image->bounds();
+        if (clipped.isEmpty() || int64_t(clipped.width()) * int64_t(clipped.height()) < 1048576) return false;
+
+        const int cudaFmt = toCudaColorFmt(kisGpuFormatFromColorSpace(image->colorSpace()));
+        if (cudaFmt < 0) return false;
+
+        KisGroupLayer *root = image->rootLayer().data();
+        if (startNode != root && startNode->parent().data() != root) return false;
+
+        std::shared_ptr<GpuImageResidency> imgRes = reg->getOrCreateImage(image);
+        imgRes->waitPendingProjFlush();
+
+        struct StackItem {
+            KisPaintDeviceSP device;
+            std::shared_ptr<KisGpuLayerMirror> mirror;
+            KisPaintDeviceSP transMaskDev;
+            std::shared_ptr<KisGpuLayerMirror> transMaskMirror;
+            KisCuda::GpuBlendMode blendMode = KisCuda::BlendOver;
+            float opacity = 1.0f;
+            uint8_t channelMask = KisCuda::CHANNEL_MASK_ALL;
+            QRect extent;
+        };
+        QVector<StackItem> stack;
+
+        for (KisNodeSP node = root->firstChild(); node; node = node->nextSibling()) {
+            KisLayer *layer = qobject_cast<KisLayer *>(node.data());
+            if (!layer || !layer->visible() || layer->isFakeNode()) continue;
+            if (layer->projectionLeaf()->dependsOnLowerNodes()) return false;
+            if (layer->layerStyle() || layer->hasClones()) return false;
+
+            bool badMask = false;
+            KisTransparencyMaskSP tm = findSingleTransparencyMask(layer, &badMask);
+            if (badMask) return false;
+
+            // If this layer is the dirty startNode, only fast-merge if its projection() is directly up-to-date
+            if (layer == startNode) {
+                KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(layer);
+                if (!pl || tm || (pl->isAnimated() && pl->onionSkinEnabled())) {
+                    return false;
+                }
+            }
+
+            KisPaintDeviceSP ldev = layer->projection();
+            if (!ldev || *ldev->colorSpace() != *image->colorSpace()) return false;
+
+            const KisCuda::GpuBlendMode bm = KisGpuStrokeSession::mapBlendMode(layer->compositeOpId());
+            if (bm == KisCuda::BlendUnsupported) return false;
+
+            StackItem item;
+            item.device = ldev;
+            item.mirror = imgRes->mirrorForDevice(ldev);
+            if (!item.mirror) return false;
+            if (tm && tm->selection()) {
+                item.transMaskDev = tm->selection()->projection();
+                item.transMaskMirror = imgRes->mirrorForDevice(item.transMaskDev);
+                if (!item.transMaskMirror) return false;
+            }
+            item.blendMode = bm;
+            item.opacity = layer->projectionLeaf()->opacity() / 255.0f;
+            item.channelMask = channelMaskFromFlags(layer->projectionLeaf()->channelFlags(), cudaFmt, false);
+            item.extent = ldev->extent();
+            stack.append(std::move(item));
+        }
+
+        if (stack.size() < 2) return false;
+
+        const bool prof = KisGpuProfiler::enabled();
+        QElapsedTimer tMerge;
+        if (prof) tMerge.start();
+
+        QMutexLocker rl(&imgRes->mutex);
+        KisCudaContext *ctx = KisCudaContext::instance();
+        cudaSetDevice(ctx->primaryDevice());
+        cudaStream_t st = ctx->computeStream();
+
+        const int c0 = KisGpuLayerMirror::pixelToMacroCoord(clipped.left());
+        const int c1 = KisGpuLayerMirror::pixelToMacroCoord(clipped.right());
+        const int r0 = KisGpuLayerMirror::pixelToMacroCoord(clipped.top());
+        const int r1 = KisGpuLayerMirror::pixelToMacroCoord(clipped.bottom());
+        const int cols = c1 - c0 + 1;
+        const int rows = r1 - r0 + 1;
+        const int gridCount = cols * rows;
+        const QRect macroUnion(c0 * KisCuda::MACRO_TILE_DIM,
+                               r0 * KisCuda::MACRO_TILE_DIM,
+                               cols * KisCuda::MACRO_TILE_DIM,
+                               rows * KisCuda::MACRO_TILE_DIM);
+
+        imgRes->projectionMirror->ensureAllocated(macroUnion, nullptr, st);
+        std::vector<uint8_t *> projGrid(static_cast<size_t>(gridCount), nullptr);
+        imgRes->projectionMirror->fillTilePtrGrid(c0, r0, cols, rows, projGrid.data());
+        const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * size_t(imgRes->projectionMirror->bytesPerPixel());
+        for (int i = 0; i < gridCount; ++i) {
+            if (projGrid[size_t(i)]) {
+                cudaMemsetAsync(projGrid[size_t(i)], 0, tileBytes, st);
+            }
+        }
+
+        QVector<KisCuda::GpuBackdropComposeJob> jobs;
+        jobs.reserve(gridCount);
+        std::vector<uint8_t *> srcGrid(static_cast<size_t>(gridCount), nullptr);
+        std::vector<uint8_t *> tmGrid(static_cast<size_t>(gridCount), nullptr);
+
+        for (StackItem &item : stack) {
+            if (!item.mirror->ensureGpuValid(item.device, macroUnion, st)) return false;
+            item.mirror->fillTilePtrGrid(c0, r0, cols, rows, srcGrid.data());
+            if (item.transMaskDev && item.transMaskMirror) {
+                if (!item.transMaskMirror->ensureGpuValid(item.transMaskDev, macroUnion, st)) return false;
+                item.transMaskMirror->fillTilePtrGrid(c0, r0, cols, rows, tmGrid.data());
+            }
+            jobs.clear();
+            for (int gr = 0; gr < rows; ++gr) {
+                for (int gc = 0; gc < cols; ++gc) {
+                    const size_t gi = size_t(gr * cols + gc);
+                    const QRect tileRect((c0 + gc) * KisCuda::MACRO_TILE_DIM,
+                                         (r0 + gr) * KisCuda::MACRO_TILE_DIM,
+                                         KisCuda::MACRO_TILE_DIM,
+                                         KisCuda::MACRO_TILE_DIM);
+                    if (!item.extent.isEmpty() && !item.extent.intersects(tileRect) &&
+                        item.blendMode != KisCuda::BlendCopy) {
+                        continue;
+                    }
+                    if (projGrid[gi] && srcGrid[gi]) {
+                        KisCuda::GpuBackdropComposeJob j{};
+                        j.dstTile = projGrid[gi];
+                        j.srcTile = srcGrid[gi];
+                        j.srcTransMask = item.transMaskMirror ? tmGrid[gi] : nullptr;
+                        jobs.append(j);
+                    }
+                }
+            }
+            if (!jobs.isEmpty()) {
+                const size_t jb = size_t(jobs.size()) * sizeof(KisCuda::GpuBackdropComposeJob);
+                void *d_jobs = ctx->acquireDeviceScratch(jb);
+                cudaMemcpyAsync(d_jobs, jobs.constData(), jb, cudaMemcpyHostToDevice, st);
+                KisCuda::launchComposeLayerIntoBackdrop(
+                    reinterpret_cast<const KisCuda::GpuBackdropComposeJob *>(d_jobs),
+                    jobs.size(), cudaFmt, item.blendMode, item.opacity, item.channelMask, st);
+            }
+        }
+
+        imgRes->projectionMirror->markGpuDirty(clipped);
+        imgRes->validGpuProjectionRect |= clipped;
+
+        // Kick off background CPU flush so projection() stays coherent without stalling the UI
+        KisPaintDeviceSP imgProj = image->projection();
+        if (imgProj) {
+            std::future<void> f = imgRes->projectionMirror->flushToCpuAsync(imgProj, clipped);
+            if (f.valid()) {
+                imgRes->pendingProjFlush = std::move(f);
+            }
+        }
+
+        if (prof) {
+            KisGpuProfiler::log("STACK_MERGE_GPU layers=%d rect=%dx%d ms=%.2fms",
+                                stack.size(), clipped.width(), clipped.height(),
+                                tMerge.nsecsElapsed() * 1e-6);
+        }
+        return true;
+    }
+
     static bool hookTryFastMerge(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod)
     {
         if (lod != 0) return false;
         GpuSessionRegistry *reg = instance();
-        if (reg->activeCount.load(std::memory_order_acquire) <= 0) return false;
 
         std::shared_ptr<KisGpuStrokeSession> session;
-        {
+        if (reg->activeCount.load(std::memory_order_acquire) > 0) {
             QMutexLocker l(&reg->mutex);
             auto it = reg->images.find(image);
             if (it != reg->images.end()) {
                 session = (*it)->activeSession.lock();
             }
         }
-        if (!session || !session->matchesTargetNode(startNode)) return false;
-        return session->ensureProjectionComposited(changeRect);
+        if (session) {
+            if (!session->matchesTargetNode(startNode)) return false;
+            return session->ensureProjectionComposited(changeRect);
+        }
+        return tryFastStackMerge(image, startNode, changeRect);
     }
 
     static void hookFlushBarrier(KisImage *image)
@@ -433,8 +603,14 @@ public:
     static void hookImageDestroyed(KisImage *image)
     {
         GpuSessionRegistry *reg = instance();
-        QMutexLocker l(&reg->mutex);
-        reg->images.remove(image);
+        std::shared_ptr<GpuImageResidency> res;
+        {
+            QMutexLocker l(&reg->mutex);
+            res = reg->images.take(image);
+        }
+        if (res) {
+            res->waitPendingProjFlush();
+        }
     }
 
     static bool hookIsGpuTargetDevice(const KisPaintDevice *targetDevice)
@@ -1569,7 +1745,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
             if (!ldev || *ldev->colorSpace() != *image->colorSpace()) {
                 return "other_layer_cs_mismatch";
             }
-            const KisCuda::GpuBlendMode bm = mapBlendMode(layer->compositeOpId());
+            const KisCuda::GpuBlendMode bm = KisGpuStrokeSession::mapBlendMode(layer->compositeOpId());
             if (bm == KisCuda::BlendUnsupported) {
                 return "other_layer_unsupported_blend";
             }
