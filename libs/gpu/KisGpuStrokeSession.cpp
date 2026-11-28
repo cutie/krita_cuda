@@ -361,6 +361,7 @@ public:
         cb.tryApplyMotionBlur = &GpuSessionRegistry::hookTryApplyMotionBlur;
         cb.tryApplyConvolution2D = &GpuSessionRegistry::hookTryApplyConvolution2D;
         cb.tryApplyPixelize = &GpuSessionRegistry::hookTryApplyPixelize;
+        cb.tryApplyGradientMap = &GpuSessionRegistry::hookTryApplyGradientMap;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -522,6 +523,15 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyPixelize(KisPaintDeviceSP(device), applyRect, cellW, cellH);
+    }
+
+    static bool hookTryApplyGradientMap(KisPaintDevice *device,
+                                        const QRect &applyRect,
+                                        const float *rgbaLut256x4,
+                                        bool nearest)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyGradientMap(KisPaintDeviceSP(device), applyRect, rgbaLut256x4, nearest);
     }
 };
 

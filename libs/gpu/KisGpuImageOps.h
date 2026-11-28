@@ -90,6 +90,14 @@ public:
                               const QRect &applyRect,
                               int cellW,
                               int cellH);
+
+    /**
+     * CUDA-accelerated Gradient Map filter (256-entry float4 RGBA LUT).
+     */
+    static bool applyGradientMap(KisPaintDeviceSP device,
+                                 const QRect &applyRect,
+                                 const float *rgbaLut256x4,
+                                 bool nearest);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

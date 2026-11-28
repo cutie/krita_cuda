@@ -21,6 +21,7 @@
 #include <KisSequentialIteratorProgress.h>
 #include <KoUpdater.h>
 #include <KoCachedGradient.h>
+#include <KisGpuMergeHook.h>
 
 #include "KisGradientMapFilter.h"
 #include "KisGradientMapFilterConfigWidget.h"
@@ -124,6 +125,26 @@ void KisGradientMapFilter::processImpl(KisPaintDeviceSP device,
     const int colorMode = filterConfig->colorMode();
     const KoColorSpace *colorSpace = device->colorSpace();
     const int cachedGradientSize = device->extent().width() + device->extent().height();
+
+    if (colorMode == KisGradientMapFilterConfiguration::ColorMode_Blend ||
+        colorMode == KisGradientMapFilterConfiguration::ColorMode_Nearest) {
+        if (gradient) {
+            float lut[256 * 4];
+            KoColor c(colorSpace);
+            for (int i = 0; i < 256; ++i) {
+                gradient->colorAt(c, qreal(i) / 255.0);
+                const QColor qc = c.toQColor();
+                lut[i * 4 + 0] = float(qc.redF());
+                lut[i * 4 + 1] = float(qc.greenF());
+                lut[i * 4 + 2] = float(qc.blueF());
+                lut[i * 4 + 3] = float(qc.alphaF());
+            }
+            if (KisGpuMergeHook::tryApplyGradientMap(device.data(), applyRect, lut,
+                                                     colorMode == KisGradientMapFilterConfiguration::ColorMode_Nearest)) {
+                return;
+            }
+        }
+    }
 
     if (colorMode == KisGradientMapFilterConfiguration::ColorMode_Blend) {
         KoCachedGradient cachedGradient(gradient, cachedGradientSize, colorSpace);

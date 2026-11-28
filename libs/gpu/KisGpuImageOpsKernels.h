@@ -72,7 +72,8 @@ enum GpuColorFilterOp : int {
     ColorFilterPosterize = 5,    // Steps quantization
     ColorFilterAscCdl = 6,       // Slope, Offset, Power
     ColorFilterNormalize = 7,    // Normal map unit-vector normalize
-    ColorFilterColorToAlpha = 8  // Color to Alpha (lineart extraction)
+    ColorFilterColorToAlpha = 8, // Color to Alpha (lineart extraction)
+    ColorFilterDodgeBurn = 9     // Dodge (subType 0..2) / Burn (subType 3..5)
 };
 
 struct GpuColorFilterParams {
@@ -174,6 +175,16 @@ void launchLightnessLutFilter(uint8_t *d_pixels,
                               int colorFmt,
                               const float *d_lut256,
                               cudaStream_t stream);
+
+void launchGradientMap(uint8_t *d_pixels,
+                       int count,
+                       int colorFmt,
+                       const float4 *d_gradLut256,
+                       float lumaR,
+                       float lumaG,
+                       float lumaB,
+                       int nearest,
+                       cudaStream_t stream);
 
 } // namespace KisCuda
 

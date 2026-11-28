@@ -818,6 +818,12 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
         p.cbShadows[1] = float(target.greenF());
         p.cbShadows[2] = float(target.blueF());
         p.p0 = float(std::clamp(config->getInt("threshold", 100), 1, 255)) / 255.0f;
+    } else if (filterId == QLatin1String("dodge") || filterId == QLatin1String("burn")) {
+        if (!config) return false;
+        p.op = KisCuda::ColorFilterDodgeBurn;
+        const int t = std::clamp(config->getInt("type", 0), 0, 2); // 0=midtones,1=highlights,2=shadows
+        p.subType = (filterId == QLatin1String("dodge")) ? t : (t + 3);
+        p.p0 = float(config->getDouble("exposure", 0.5));
     } else {
         return false;
     }
@@ -949,7 +955,7 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
 
     const int kW = int(kernel->width());
     const int kH = int(kernel->height());
-    if (kW <= 0 || kH <= 0 || (kW & 1) == 0 || (kH & 1) == 0 || kW * kH > 225) return false;
+    if (kW <= 0 || kH <= 0 || (kW & 1) == 0 || (kH & 1) == 0 || kW * kH > 4225) return false;
 
     const int64_t nPixels = int64_t(areaSize.width()) * int64_t(areaSize.height());
     if (nPixels < 4096) return false;
@@ -1063,7 +1069,11 @@ bool KisGpuImageOps::isGpuAcceleratedFilter(const QString &filterId)
            filterId == QLatin1String("edge detection") ||
            filterId == QLatin1String("pixelize") ||
            filterId == QLatin1String("unsharp") ||
-           filterId == QLatin1String("gaussianhighpass");
+           filterId == QLatin1String("gaussianhighpass") ||
+           filterId == QLatin1String("lens blur") ||
+           filterId == QLatin1String("gradientmap") ||
+           filterId == QLatin1String("dodge") ||
+           filterId == QLatin1String("burn");
 }
 
 bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
@@ -1120,6 +1130,55 @@ bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
     if (prof) {
         KisGpuProfiler::log("PIXELIZE_GPU cell=%dx%d rect=%dx%d ms=%.2fms",
                             cellW, cellH, applyRect.width(), applyRect.height(), tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}
+
+bool KisGpuImageOps::applyGradientMap(KisPaintDeviceSP device,
+                                      const QRect &applyRect,
+                                      const float *rgbaLut256x4,
+                                      bool nearest)
+{
+    if (!device || applyRect.isEmpty() || !rgbaLut256x4 || !KisCudaContext::instance()->isAvailable()) return false;
+    const int64_t nPixels = int64_t(applyRect.width()) * int64_t(applyRect.height());
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    const auto luma = device->colorSpace()->lumaCoefficients();
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t rawBytes = size_t(nPixels) * size_t(bpp);
+    const size_t lutBytes = 256 * sizeof(float4);
+    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    float4 *d_lut = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->wH, pool->capWH, lutBytes));
+    if (!staging || !d_px || !d_lut) return false;
+
+    parallelReadBytes(device, staging, applyRect, bpp);
+    cudaMemcpyAsync(d_px, staging, rawBytes, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(d_lut, rgbaLut256x4, lutBytes, cudaMemcpyHostToDevice, st);
+    KisCuda::launchGradientMap(d_px, int(nPixels), cudaFmt, d_lut,
+                               float(luma[0]), float(luma[1]), float(luma[2]),
+                               nearest ? 1 : 0, st);
+    cudaMemcpyAsync(staging, d_px, rawBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, applyRect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("GRADIENT_MAP_GPU rect=%dx%d ms=%.2fms",
+                            applyRect.width(), applyRect.height(), tOp.nsecsElapsed() * 1e-6);
     }
     return true;
 }

@@ -453,6 +453,22 @@ __global__ void colorFilterKernel(uint8_t *pixels, int count, GpuColorFilterPara
             c.y = clamp01f((c.y - bg) * invA + bg);
             c.z = clamp01f((c.z - bb) * invA + bb);
         }
+    } else if (p.op == ColorFilterDodgeBurn) {
+        const float e = clamp01f(p.p0);
+        auto adj = [e](float v, int mode) -> float {
+            v = clamp01f(v);
+            switch (mode) {
+            case 0: return powf(v, 1.0f / (1.0f + e));             // Dodge Midtones
+            case 1: return clamp01f(v * (1.0f + e));               // Dodge Highlights
+            case 2: return clamp01f(v + e * (1.0f - v) * 0.5f);    // Dodge Shadows
+            case 3: return powf(v, 1.0f + e);                      // Burn Midtones
+            case 4: return clamp01f(1.0f - (1.0f - v) * (1.0f + e)); // Burn Highlights
+            default: return clamp01f(v * (1.0f - e * 0.5f));       // Burn Shadows
+            }
+        };
+        c.x = adj(c.x, p.subType);
+        c.y = adj(c.y, p.subType);
+        c.z = adj(c.z, p.subType);
     }
     storeRawPx<FMT>(pixels, i, c);
 }
@@ -763,6 +779,40 @@ __global__ void lightnessLutFilterKernel(uint8_t *pixels, int count, const float
     storeRawPx<FMT>(pixels, i, c);
 }
 
+template<int FMT>
+__global__ void gradientMapKernel(uint8_t *pixels,
+                                  int count,
+                                  const float4 *gradLut256,
+                                  float lumaR,
+                                  float lumaG,
+                                  float lumaB,
+                                  int nearest)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float4 c = loadRawPx<FMT>(pixels, i);
+    const float t = clamp01f(lumaR * c.x + lumaG * c.y + lumaB * c.z);
+    float4 g;
+    if (nearest) {
+        const int idx = min(255, max(0, int(__float2uint_rn(t * 255.0f))));
+        g = gradLut256[idx];
+    } else {
+        const float f = t * 255.0f;
+        const int i0 = min(255, max(0, int(floorf(f))));
+        const int i1 = min(255, i0 + 1);
+        const float frac = f - float(i0);
+        const float4 g0 = gradLut256[i0];
+        const float4 g1 = gradLut256[i1];
+        g = make_float4(g0.x + (g1.x - g0.x) * frac,
+                        g0.y + (g1.y - g0.y) * frac,
+                        g0.z + (g1.z - g0.z) * frac,
+                        g0.w + (g1.w - g0.w) * frac);
+    }
+    g.w = fminf(c.w, g.w);
+    storeRawPx<FMT>(pixels, i, g);
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -977,6 +1027,28 @@ void launchLightnessLutFilter(uint8_t *d_pixels,
     case FmtBGRA16:  lightnessLutFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
     case FmtRGBA16F: lightnessLutFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
     case FmtRGBA32F: lightnessLutFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
+    default: break;
+    }
+}
+
+void launchGradientMap(uint8_t *d_pixels,
+                       int count,
+                       int colorFmt,
+                       const float4 *d_gradLut256,
+                       float lumaR,
+                       float lumaG,
+                       float lumaB,
+                       int nearest,
+                       cudaStream_t stream)
+{
+    if (count <= 0) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    switch (colorFmt) {
+    case FmtBGRA8:   gradientMapKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
+    case FmtBGRA16:  gradientMapKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
+    case FmtRGBA16F: gradientMapKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
+    case FmtRGBA32F: gradientMapKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
     default: break;
     }
 }

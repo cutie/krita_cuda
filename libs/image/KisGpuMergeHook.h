@@ -55,6 +55,10 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                              const QRect &applyRect,
                              int cellW,
                              int cellH) = nullptr;
+    bool (*tryApplyGradientMap)(KisPaintDevice *device,
+                                const QRect &applyRect,
+                                const float *rgbaLut256x4,
+                                bool nearest) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -100,6 +104,10 @@ KRITAIMAGE_EXPORT bool tryApplyPixelize(KisPaintDevice *device,
                                         const QRect &applyRect,
                                         int cellW,
                                         int cellH);
+KRITAIMAGE_EXPORT bool tryApplyGradientMap(KisPaintDevice *device,
+                                           const QRect &applyRect,
+                                           const float *rgbaLut256x4,
+                                           bool nearest);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

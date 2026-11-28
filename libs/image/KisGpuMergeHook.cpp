@@ -148,4 +148,16 @@ bool tryApplyPixelize(KisPaintDevice *device,
     return cb->tryApplyPixelize(device, applyRect, cellW, cellH);
 }
 
+bool tryApplyGradientMap(KisPaintDevice *device,
+                         const QRect &applyRect,
+                         const float *rgbaLut256x4,
+                         bool nearest)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyGradientMap || !device || applyRect.isEmpty() || !rgbaLut256x4) {
+        return false;
+    }
+    return cb->tryApplyGradientMap(device, applyRect, rgbaLut256x4, nearest);
+}
+
 } // namespace KisGpuMergeHook
