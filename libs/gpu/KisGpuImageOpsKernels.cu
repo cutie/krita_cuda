@@ -52,6 +52,13 @@ __device__ __forceinline__ float4 loadRawPx<FmtRGBA32F>(const uint8_t *buf, int 
     return reinterpret_cast<const float4 *>(buf)[idx];
 }
 
+template<>
+__device__ __forceinline__ float4 loadRawPx<FmtAlpha8Op>(const uint8_t *buf, int idx)
+{
+    const float a = float(buf[idx]) * (1.0f / 255.0f);
+    return make_float4(1.0f, 1.0f, 1.0f, a);
+}
+
 template<int FMT>
 __device__ __forceinline__ void storeRawPx(uint8_t *buf, int idx, float4 c);
 
@@ -92,6 +99,12 @@ template<>
 __device__ __forceinline__ void storeRawPx<FmtRGBA32F>(uint8_t *buf, int idx, float4 c)
 {
     reinterpret_cast<float4 *>(buf)[idx] = c;
+}
+
+template<>
+__device__ __forceinline__ void storeRawPx<FmtAlpha8Op>(uint8_t *buf, int idx, float4 c)
+{
+    buf[idx] = static_cast<uint8_t>(__float2uint_rn(clamp01f(c.w) * 255.0f));
 }
 
 template<int FMT>
@@ -208,6 +221,133 @@ __global__ void gaussianBlurPassKernel(const float4 *src,
     dst[size_t(y) * size_t(dstW) + size_t(x)] = acc;
 }
 
+__device__ __forceinline__ void writeRGBSimpleDev(float &r, float &g, float &b, int sextant, float x, float m, float M)
+{
+    switch (sextant) {
+    case 0: r = M;     g = x + m; b = m;     break;
+    case 1: r = x + m; g = M;     b = m;     break;
+    case 2: r = m;     g = M;     b = x + m; break;
+    case 3: r = m;     g = x + m; b = M;     break;
+    case 4: r = x + m; g = m;     b = M;     break;
+    default: r = M;    g = m;     b = x + m; break;
+    }
+}
+
+__device__ __forceinline__ void applyHsvTransformDev(float &r, float &g, float &b, const GpuColorFilterParams &p)
+{
+    constexpr float EPSILON = 1e-9f;
+    const float M = fmaxf(r, fmaxf(g, b));
+    const float m = fminf(r, fminf(g, b));
+    float chroma = M - m;
+    float v = M;
+    if (p.subType == 1) {
+        v = 0.5f * (M + m);
+    } else if (p.subType == 2) {
+        v = (r + g + b) * (1.0f / 3.0f);
+    } else if (p.subType == 3) {
+        v = p.lumaR * r + p.lumaG * g + p.lumaB * b;
+    }
+
+    const bool hasChroma = (p.subType == 0) ? (v > EPSILON) : (v > EPSILON && v < 1.0f - EPSILON);
+    float h = 0.0f;
+    if (!hasChroma) {
+        chroma = 0.0f;
+        if (p.p2 < 0.0f) {
+            v *= p.p2 + 1.0f;
+        } else {
+            v += p.p2 * (1.0f - v);
+        }
+    } else {
+        if (chroma > EPSILON) {
+            if (r == M) h = (g - b) / chroma;
+            else if (g == M) h = 2.0f + (b - r) / chroma;
+            else h = 4.0f + (r - g) / chroma;
+
+            h = h * 60.0f + p.p0 * 180.0f;
+            h = fmodf(h, 360.0f);
+            if (h < 0.0f) h += 360.0f;
+
+            if (p.p1 > 0.0f) {
+                chroma = fminf(1.0f, chroma * (1.0f + p.p1 + 2.0f * p.p1 * p.p1));
+            } else {
+                chroma *= p.p1 + 1.0f;
+            }
+        }
+        const float dstV = p.p2 > 0.0f ? 1.0f : 0.0f;
+        const float movement = fabsf(p.p2);
+        v += movement * (dstV - v);
+        chroma += movement * (-chroma);
+        v = clamp01f(v);
+
+        if (p.subType == 0) {
+            chroma = fminf(v, chroma);
+        } else if (p.subType == 1) {
+            chroma = fminf(chroma, v >= 0.5f ? (2.0f - 2.0f * v) : (2.0f * v));
+        } else if (p.subType == 2) {
+            constexpr float oneThird = 1.0f / 3.0f;
+            chroma = fminf(chroma, v >= oneThird ? (1.5f * (1.0f - v)) : (3.0f * v));
+        }
+    }
+
+    if (v <= EPSILON) {
+        r = g = b = 0.0f;
+        return;
+    }
+
+    const float h60 = h * (1.0f / 60.0f);
+    const int sextant = min(5, max(0, static_cast<int>(h60)));
+    const float fract = h60 - float(sextant);
+    const float x = (sextant & 1) ? (chroma - chroma * fract) : (chroma * fract);
+
+    if (p.subType == 0) {
+        writeRGBSimpleDev(r, g, b, sextant, x, v - chroma, v);
+    } else if (p.subType == 1) {
+        writeRGBSimpleDev(r, g, b, sextant, x, v - 0.5f * chroma, v + 0.5f * chroma);
+    } else if (p.subType == 2) {
+        const float mv = v - (1.0f / 3.0f) * (chroma + x);
+        writeRGBSimpleDev(r, g, b, sextant, x, mv, chroma + mv);
+    } else {
+        switch (sextant) {
+        case 0: r = chroma; g = x;      b = 0.0f;   break;
+        case 1: r = x;      g = chroma; b = 0.0f;   break;
+        case 2: r = 0.0f;   g = chroma; b = x;      break;
+        case 3: r = 0.0f;   g = x;      b = chroma; break;
+        case 4: r = x;      g = 0.0f;   b = chroma; break;
+        default: r = chroma; g = 0.0f;  b = x;      break;
+        }
+        const float mv = v - r * p.lumaR - g * p.lumaG - b * p.lumaB;
+        r += mv; g += mv; b += mv;
+    }
+}
+
+template<int FMT>
+__global__ void colorFilterKernel(uint8_t *pixels, int count, GpuColorFilterParams p)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float4 c = loadRawPx<FMT>(pixels, i);
+    if (p.op == ColorFilterInvert) {
+        c.x = 1.0f - c.x;
+        c.y = 1.0f - c.y;
+        c.z = 1.0f - c.z;
+    } else if (p.op == ColorFilterDesaturate) {
+        float g = 0.0f;
+        switch (p.subType) {
+        case 0: g = 0.5f * (fmaxf(c.x, fmaxf(c.y, c.z)) + fminf(c.x, fminf(c.y, c.z))); break;
+        case 1: g = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; break;
+        case 2: g = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z; break;
+        case 3: g = (c.x + c.y + c.z) * (1.0f / 3.0f); break;
+        case 4: g = fminf(c.x, fminf(c.y, c.z)); break;
+        default: g = fmaxf(c.x, fmaxf(c.y, c.z)); break;
+        }
+        c.x = c.y = c.z = g;
+    } else if (p.op == ColorFilterHsv) {
+        applyHsvTransformDev(c.x, c.y, c.z, p);
+    }
+    storeRawPx<FMT>(pixels, i, c);
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -223,6 +363,7 @@ void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
     case FmtBGRA16:  projectiveTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtRGBA16F: projectiveTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtRGBA32F: projectiveTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtAlpha8Op: projectiveTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     default: break;
     }
 }
@@ -257,10 +398,11 @@ void launchUnpackToPremulFloat4(const uint8_t *d_src,
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     switch (colorFmt) {
-    case FmtBGRA8:   unpackToPremulKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
-    case FmtBGRA16:  unpackToPremulKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
-    case FmtRGBA16F: unpackToPremulKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
-    case FmtRGBA32F: unpackToPremulKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
+    case FmtBGRA8:    unpackToPremulKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
+    case FmtBGRA16:   unpackToPremulKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
+    case FmtRGBA16F:  unpackToPremulKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
+    case FmtRGBA32F:  unpackToPremulKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
+    case FmtAlpha8Op: unpackToPremulKernel<FmtAlpha8Op><<<blocks, threads, 0, stream>>>(d_src, d_dstPremul, count); break;
     default: break;
     }
 }
@@ -277,10 +419,28 @@ void launchPackFromPremulFloat4(const float4 *d_srcPremul,
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     switch (colorFmt) {
-    case FmtBGRA8:   packFromPremulKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
-    case FmtBGRA16:  packFromPremulKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
-    case FmtRGBA16F: packFromPremulKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
-    case FmtRGBA32F: packFromPremulKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    case FmtBGRA8:    packFromPremulKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    case FmtBGRA16:   packFromPremulKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    case FmtRGBA16F:  packFromPremulKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    case FmtRGBA32F:  packFromPremulKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    case FmtAlpha8Op: packFromPremulKernel<FmtAlpha8Op><<<blocks, threads, 0, stream>>>(d_srcPremul, d_origDst, d_dst, count, channelMask); break;
+    default: break;
+    }
+}
+
+void launchColorFilter(uint8_t *d_pixels,
+                       int count,
+                       const GpuColorFilterParams &params,
+                       cudaStream_t stream)
+{
+    if (count <= 0) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    switch (params.colorFmt) {
+    case FmtBGRA8:   colorFilterKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtBGRA16:  colorFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtRGBA16F: colorFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtRGBA32F: colorFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
     default: break;
     }
 }

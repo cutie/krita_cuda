@@ -26,14 +26,23 @@ public:
                                           bool nearestNeighbor);
 
     /**
-     * CUDA-accelerated 2-pass separable Gaussian blur for RGBA8/16/16F/32F devices.
-     * Accelerates Gaussian Blur filter, Filter Layers/Masks, Unsharp Mask, and Layer Styles.
+     * CUDA-accelerated 2-pass separable Gaussian blur for RGBA8/16/16F/32F and Alpha8 devices.
+     * Accelerates Gaussian Blur filter, Filter Layers/Masks, Unsharp Mask, Selection Feather, and Layer Styles.
      */
     static bool applyGaussianBlur(KisPaintDeviceSP device,
                                   const QRect &rect,
                                   qreal xRadius,
                                   qreal yRadius,
                                   const QBitArray &channelFlags);
+
+    /**
+     * CUDA-accelerated color adjustment filters (HSV/HSL/HSI/HSY, Invert, Desaturate).
+     * Accelerates both Filter dialogs and live Filter Layers/Masks.
+     */
+    static bool applyColorFilter(KisPaintDeviceSP device,
+                                 const QRect &rect,
+                                 const QString &filterId,
+                                 const KisFilterConfigurationSP config);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

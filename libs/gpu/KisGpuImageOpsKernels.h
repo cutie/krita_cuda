@@ -11,6 +11,8 @@
 namespace KisCuda
 {
 
+constexpr int FmtAlpha8Op = 4; // 1 B/px Alpha8 mask/selection
+
 struct ProjectiveTransformParams {
     int colorFmt;      // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
     int srcOriginX;
@@ -60,6 +62,29 @@ void launchPackFromPremulFloat4(const float4 *d_srcPremul,
                                 int colorFmt,
                                 uint8_t channelMask,
                                 cudaStream_t stream);
+
+enum GpuColorFilterOp : int {
+    ColorFilterHsv = 0,       // HSV / HSL / HSI / HSY relative adjustment
+    ColorFilterInvert = 1,    // RGB Invert
+    ColorFilterDesaturate = 2 // 6 desaturation modes
+};
+
+struct GpuColorFilterParams {
+    int op;        // GpuColorFilterOp
+    int colorFmt;  // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
+    int subType;   // HSV: 0=HSV,1=HSL,2=HSI,3=HSY; Desaturate: 0..5
+    float p0;      // HSV: dh [-1,1]
+    float p1;      // HSV: ds [-1,1]
+    float p2;      // HSV: dv [-1,1]
+    float lumaR;
+    float lumaG;
+    float lumaB;
+};
+
+void launchColorFilter(uint8_t *d_pixels,
+                       int count,
+                       const GpuColorFilterParams &params,
+                       cudaStream_t stream);
 
 } // namespace KisCuda
 

@@ -11,8 +11,10 @@
 #include <QHash>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QtConcurrent>
 
 #include <KoColorSpace.h>
+#include <filter/kis_filter_configuration.h>
 #include <kis_paint_device.h>
 
 #include <algorithm>
@@ -23,6 +25,117 @@
 namespace
 {
 
+QMutex s_opsMutex;
+
+struct StripJob {
+    int y;
+    int h;
+    size_t byteOffset;
+};
+
+void parallelReadBytes(KisPaintDeviceSP dev, uint8_t *dst, const QRect &rect, int bpp)
+{
+    const int w = rect.width();
+    const int h = rect.height();
+    if (w <= 0 || h <= 0) return;
+    if (h < 256 || int64_t(w) * int64_t(h) < 262144) {
+        dev->readBytes(dst, rect.x(), rect.y(), w, h);
+        return;
+    }
+    const size_t rowBytes = size_t(w) * size_t(bpp);
+    const int stripH = std::max(64, ((h + 15) / 16 + 63) & ~63);
+    QVector<StripJob> strips;
+    strips.reserve((h + stripH - 1) / stripH);
+    for (int ly = 0; ly < h; ly += stripH) {
+        const int sh = std::min(stripH, h - ly);
+        strips.push_back({rect.y() + ly, sh, size_t(ly) * rowBytes});
+    }
+    const int rx = rect.x();
+    QtConcurrent::blockingMap(strips, [dev, dst, rx, w](const StripJob &s) {
+        dev->readBytes(dst + s.byteOffset, rx, s.y, w, s.h);
+    });
+}
+
+void parallelWriteBytes(KisPaintDeviceSP dev, const uint8_t *src, const QRect &rect, int bpp)
+{
+    const int w = rect.width();
+    const int h = rect.height();
+    if (w <= 0 || h <= 0) return;
+    if (h < 256 || int64_t(w) * int64_t(h) < 262144) {
+        dev->writeBytes(src, rect.x(), rect.y(), w, h);
+        return;
+    }
+    // Align strips to 64px tile rows so concurrent threads touch strictly disjoint tiles
+    const size_t rowBytes = size_t(w) * size_t(bpp);
+    const int y0 = rect.y();
+    const int yEnd = rect.y() + h;
+    const int targetStrip = std::max(64, ((h + 15) / 16 + 63) & ~63);
+    QVector<StripJob> strips;
+    int curY = y0;
+    while (curY < yEnd) {
+        int nextY = curY + targetStrip;
+        // Snap nextY up to a 64px tile boundary
+        if (nextY < yEnd) {
+            const int rem = ((nextY % 64) + 64) % 64;
+            if (rem != 0) nextY += (64 - rem);
+            if (nextY > yEnd) nextY = yEnd;
+        } else {
+            nextY = yEnd;
+        }
+        strips.push_back({curY, nextY - curY, size_t(curY - y0) * rowBytes});
+        curY = nextY;
+    }
+    const int rx = rect.x();
+    KisPaintDevice *rawDev = dev.data();
+    QtConcurrent::blockingMap(strips, [rawDev, src, rx, w](const StripJob &s) {
+        rawDev->writeBytes(src + s.byteOffset, rx, s.y, w, s.h);
+    });
+}
+
+struct GpuScratchPool {
+    void *bufA = nullptr;
+    size_t capA = 0;
+    void *bufB = nullptr;
+    size_t capB = 0;
+    void *bufOrig = nullptr;
+    size_t capOrig = 0;
+    float *wH = nullptr;
+    size_t capWH = 0;
+    float *wV = nullptr;
+    size_t capWV = 0;
+
+    static GpuScratchPool *instance()
+    {
+        static GpuScratchPool s_pool;
+        return &s_pool;
+    }
+
+    template<typename T>
+    static T *ensure(T *&ptr, size_t &cap, size_t needBytes)
+    {
+        if (needBytes <= cap && ptr) return ptr;
+        if (ptr) cudaFree(ptr);
+        ptr = nullptr;
+        cap = 0;
+        const size_t allocBytes = std::max<size_t>(needBytes, 4096);
+        if (cudaMalloc(reinterpret_cast<void **>(&ptr), allocBytes) == cudaSuccess) {
+            cap = allocBytes;
+        }
+        return ptr;
+    }
+
+    ~GpuScratchPool()
+    {
+        if (KisCudaContext::instance()->isAvailable()) {
+            if (bufA) cudaFree(bufA);
+            if (bufB) cudaFree(bufB);
+            if (bufOrig) cudaFree(bufOrig);
+            if (wH) cudaFree(wH);
+            if (wV) cudaFree(wV);
+        }
+    }
+};
+
 int toCudaFmt(KisGpuPixelFormat f)
 {
     switch (f) {
@@ -30,6 +143,7 @@ int toCudaFmt(KisGpuPixelFormat f)
     case KisGpuPixelFormat::RGBA16:  return KisCuda::FmtBGRA16;
     case KisGpuPixelFormat::RGBA16F: return KisCuda::FmtRGBA16F;
     case KisGpuPixelFormat::RGBA32F: return KisCuda::FmtRGBA32F;
+    case KisGpuPixelFormat::Alpha8:  return KisCuda::FmtAlpha8Op;
     default: return -1;
     }
 }
@@ -103,30 +217,23 @@ public:
 
         uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
         if (!staging) return 0;
-        srcDevice->readBytes(staging, srcBounds.x(), srcBounds.y(), w, h);
+        parallelReadBytes(srcDevice, staging, srcBounds, bpp);
 
-        uint8_t *d_raw = nullptr;
-        float4 *d_f4 = nullptr;
-        if (cudaMalloc(&d_raw, rawBytes) != cudaSuccess || cudaMalloc(&d_f4, f4Bytes) != cudaSuccess) {
-            if (d_raw) cudaFree(d_raw);
-            if (d_f4) cudaFree(d_f4);
-            return 0;
-        }
+        uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+        float4 *d_f4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(
+            GpuScratchPool::instance()->bufA, GpuScratchPool::instance()->capA, f4Bytes));
+        if (!d_raw || !d_f4) return 0;
         cudaMemcpyAsync(d_raw, staging, rawBytes, cudaMemcpyHostToDevice, st);
         KisCuda::launchUnpackToPremulFloat4(d_raw, d_f4, w * h, cudaFmt, st);
 
         const cudaChannelFormatDesc desc = cudaCreateChannelDesc<float4>();
         cudaArray_t arr = nullptr;
         if (cudaMallocArray(&arr, &desc, size_t(w), size_t(h)) != cudaSuccess) {
-            cudaFree(d_raw);
-            cudaFree(d_f4);
             return 0;
         }
         cudaMemcpy2DToArrayAsync(arr, 0, 0, d_f4, size_t(w) * sizeof(float4),
                                  size_t(w) * sizeof(float4), size_t(h), cudaMemcpyDeviceToDevice, st);
         cudaStreamSynchronize(st);
-        cudaFree(d_raw);
-        cudaFree(d_f4);
 
         cudaResourceDesc res{};
         res.resType = cudaResourceTypeArray;
@@ -209,6 +316,8 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     QElapsedTimer tOp;
     if (prof) tOp.start();
 
+    QMutexLocker opsLock(&s_opsMutex);
+
     cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(srcDevice, srcBounds, cudaFmt);
     if (!srcTex) return false;
 
@@ -243,7 +352,7 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     cudaStreamSynchronize(st);
 
     dstDevice->clear();
-    dstDevice->writeBytes(h_dst, dstBounds.x(), dstBounds.y(), dstBounds.width(), dstBounds.height());
+    parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
 
     if (prof) {
         KisGpuProfiler::log("TRANSFORM_GPU src=%dx%d dst=%dx%d ms=%.2fms",
@@ -312,38 +421,31 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
     QElapsedTimer tBlur;
     if (prof) tBlur.start();
 
+    QMutexLocker opsLock(&s_opsMutex);
+
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
 
     uint8_t *staging = ctx->acquireStagingBuffer(std::max(srcRawBytes, dstRawBytes));
     if (!staging) return false;
 
-    device->readBytes(staging, srcRect.x(), srcRect.y(), srcW, srcH);
+    parallelReadBytes(device, staging, srcRect, bpp);
 
-    uint8_t *d_raw = nullptr;
-    uint8_t *d_origDst = nullptr;
-    float4 *d_bufA = nullptr;
-    float4 *d_bufB = nullptr;
-    float *d_wH = nullptr;
-    float *d_wV = nullptr;
-
-    const uint8_t chMask = channelMaskFor(channelFlags, cudaFmt);
+    const uint8_t chMask = (cudaFmt == KisCuda::FmtAlpha8Op) ? KisCuda::CHANNEL_MASK_ALL : channelMaskFor(channelFlags, cudaFmt);
     const bool needOrigDst = (chMask != KisCuda::CHANNEL_MASK_ALL);
 
-    bool ok = (cudaMalloc(&d_raw, std::max(srcRawBytes, dstRawBytes)) == cudaSuccess &&
-               cudaMalloc(&d_bufA, std::max(srcF4Bytes, dstF4Bytes)) == cudaSuccess &&
-               cudaMalloc(&d_bufB, midF4Bytes) == cudaSuccess &&
-               cudaMalloc(&d_wH, wH.size() * sizeof(float)) == cudaSuccess &&
-               cudaMalloc(&d_wV, wV.size() * sizeof(float)) == cudaSuccess &&
-               (!needOrigDst || cudaMalloc(&d_origDst, dstRawBytes) == cudaSuccess));
-    if (!ok) {
-        if (d_raw) cudaFree(d_raw);
-        if (d_origDst) cudaFree(d_origDst);
-        if (d_bufA) cudaFree(d_bufA);
-        if (d_bufB) cudaFree(d_bufB);
-        if (d_wH) cudaFree(d_wH);
-        if (d_wV) cudaFree(d_wV);
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(std::max(srcRawBytes, dstRawBytes)));
+    float4 *d_bufA = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, std::max(srcF4Bytes, dstF4Bytes)));
+    float4 *d_bufB = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufB, pool->capB, midF4Bytes));
+    float *d_wH = GpuScratchPool::ensure(pool->wH, pool->capWH, wH.size() * sizeof(float));
+    float *d_wV = GpuScratchPool::ensure(pool->wV, pool->capWV, wV.size() * sizeof(float));
+    uint8_t *d_origDst = needOrigDst
+        ? reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufOrig, pool->capOrig, dstRawBytes))
+        : nullptr;
+
+    if (!d_raw || !d_bufA || !d_bufB || !d_wH || !d_wV || (needOrigDst && !d_origDst)) {
         return false;
     }
 
@@ -354,7 +456,7 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
 
     if (needOrigDst) {
         cudaStreamSynchronize(st);
-        device->readBytes(staging, rect.x(), rect.y(), dstW, dstH);
+        parallelReadBytes(device, staging, rect, bpp);
         cudaMemcpyAsync(d_origDst, staging, dstRawBytes, cudaMemcpyHostToDevice, st);
     }
 
@@ -367,18 +469,83 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
     cudaMemcpyAsync(staging, d_raw, dstRawBytes, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
 
-    device->writeBytes(staging, rect.x(), rect.y(), dstW, dstH);
-
-    cudaFree(d_raw);
-    if (d_origDst) cudaFree(d_origDst);
-    cudaFree(d_bufA);
-    cudaFree(d_bufB);
-    cudaFree(d_wH);
-    cudaFree(d_wV);
+    parallelWriteBytes(device, staging, rect, bpp);
 
     if (prof) {
         KisGpuProfiler::log("GAUSS_BLUR_GPU rect=%dx%d r=%.1fx%.1f ms=%.2fms",
                             dstW, dstH, xRadius, yRadius, tBlur.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}
+
+bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
+                                      const QRect &rect,
+                                      const QString &filterId,
+                                      const KisFilterConfigurationSP config)
+{
+    if (!device || rect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
+    const int64_t nPixels = int64_t(rect.width()) * int64_t(rect.height());
+    // Offload when chunk is large enough to beat H2D+D2H overhead (>= 256x256)
+    if (nPixels < 65536 || nPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    KisCuda::GpuColorFilterParams p{};
+    p.colorFmt = cudaFmt;
+
+    if (filterId == QLatin1String("invert")) {
+        p.op = KisCuda::ColorFilterInvert;
+    } else if (filterId == QLatin1String("desaturate")) {
+        p.op = KisCuda::ColorFilterDesaturate;
+        p.subType = config ? config->getInt("type", 0) : 0;
+    } else if (filterId == QLatin1String("hsvadjustment")) {
+        if (!config) return false;
+        const int type = config->getInt("type", 1);
+        const bool colorize = config->getBool("colorize", false);
+        const bool compat = config->getBool("compatibilityMode", true);
+        // Handle modern non-colorize HSV(0), HSL(1), HSI(2), HSY(3) on GPU
+        if (colorize || compat || type < 0 || type > 3) return false;
+        p.op = KisCuda::ColorFilterHsv;
+        p.subType = type;
+        p.p0 = float(config->getInt("h", 0)) / 180.0f;
+        p.p1 = float(config->getInt("s", 0)) / 100.0f;
+        p.p2 = float(config->getInt("v", 0)) / 100.0f;
+        const auto luma = device->colorSpace()->lumaCoefficients();
+        p.lumaR = float(luma[0]);
+        p.lumaG = float(luma[1]);
+        p.lumaB = float(luma[2]);
+    } else {
+        return false;
+    }
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t rawBytes = size_t(nPixels) * size_t(bpp);
+    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    if (!staging || !d_px) return false;
+
+    parallelReadBytes(device, staging, rect, bpp);
+    cudaMemcpyAsync(d_px, staging, rawBytes, cudaMemcpyHostToDevice, st);
+    KisCuda::launchColorFilter(d_px, int(nPixels), p, st);
+    cudaMemcpyAsync(staging, d_px, rawBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, rect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("COLOR_FILTER_GPU id=%s rect=%dx%d ms=%.2fms",
+                            filterId.toUtf8().constData(), rect.width(), rect.height(),
+                            tOp.nsecsElapsed() * 1e-6);
     }
     return true;
 }

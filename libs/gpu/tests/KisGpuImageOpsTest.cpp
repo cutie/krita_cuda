@@ -9,6 +9,7 @@
 #include <cmath>
 
 #include <KoColorSpaceRegistry.h>
+#include <filter/kis_filter_configuration.h>
 #include <kis_gaussian_kernel.h>
 #include <kis_paint_device.h>
 
@@ -166,6 +167,62 @@ private Q_SLOTS:
         QVERIFY(KisGpuImageOps::applyGaussianBlur(bigDev, QRect(0, 0, 5000, 5000), 30.0, 30.0, QBitArray()));
         const double blurMs = t.nsecsElapsed() * 1e-6;
         qInfo() << "[GPU Gaussian Blur 5000x5000 radius=30px]" << blurMs << "ms";
+    }
+
+    void testAlpha8BlurAndColorFilters()
+    {
+        QVERIFY(KisCudaContext::instance()->isAvailable());
+
+        // 1. Alpha8 mask blur (Selection Feather / Drop Shadow / Transparency Mask)
+        const KoColorSpace *alphaCs = KoColorSpaceRegistry::instance()->alpha8();
+        KisPaintDeviceSP mask = new KisPaintDevice(alphaCs);
+        const quint8 opaque = 255;
+        const quint8 zero = 0;
+        mask->fill(0, 0, 512, 512, &zero);
+        mask->fill(128, 128, 256, 256, &opaque);
+        QVERIFY(KisGpuImageOps::applyGaussianBlur(mask, QRect(0, 0, 512, 512), 10.0, 10.0, QBitArray()));
+        quint8 edgeVal = 0;
+        mask->readBytes(&edgeVal, 128, 256, 1, 1);
+        QVERIFY2(edgeVal > 80 && edgeVal < 180, qPrintable(QString("Alpha8 edgeVal=%1").arg(edgeVal)));
+
+        // 2. Color filters: Invert, Desaturate, HSV/HSL on 512x512 accuracy + 5000x5000 speed
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisPaintDeviceSP dev = new KisPaintDevice(cs);
+        dev->fill(0, 0, 512, 512, KoColor(QColor(200, 100, 50, 255), cs).data());
+
+        // Invert
+        QVERIFY(KisGpuImageOps::applyColorFilter(dev, QRect(0, 0, 512, 512), QStringLiteral("invert"), nullptr));
+        QColor invC;
+        dev->pixel(256, 256, &invC);
+        QCOMPARE(invC.red(), 55);
+        QCOMPARE(invC.green(), 155);
+        QCOMPARE(invC.blue(), 205);
+
+        // Desaturate (BT.601, type=2)
+        KisFilterConfigurationSP desatCfg = new KisFilterConfiguration(QStringLiteral("desaturate"), 1, nullptr);
+        desatCfg->setProperty("type", 2);
+        QVERIFY(KisGpuImageOps::applyColorFilter(dev, QRect(0, 0, 512, 512), QStringLiteral("desaturate"), desatCfg));
+        QColor grayC;
+        dev->pixel(256, 256, &grayC);
+        QCOMPARE(grayC.red(), grayC.green());
+        QCOMPARE(grayC.green(), grayC.blue());
+
+        // Benchmark 5000x5000 HSV Adjustment
+        KisPaintDeviceSP bigDev = new KisPaintDevice(cs);
+        bigDev->fill(0, 0, 5000, 5000, KoColor(QColor(200, 120, 60, 255), cs).data());
+        KisFilterConfigurationSP hsvCfg = new KisFilterConfiguration(QStringLiteral("hsvadjustment"), 1, nullptr);
+        hsvCfg->setProperty("type", 1); // HSL
+        hsvCfg->setProperty("h", 45);
+        hsvCfg->setProperty("s", 25);
+        hsvCfg->setProperty("v", -10);
+        hsvCfg->setProperty("colorize", false);
+        hsvCfg->setProperty("compatibilityMode", false);
+
+        QElapsedTimer t;
+        t.start();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("hsvadjustment"), hsvCfg));
+        const double hsvMs = t.nsecsElapsed() * 1e-6;
+        qInfo() << "[GPU HSL Adjustment 5000x5000]" << hsvMs << "ms";
     }
 };
 

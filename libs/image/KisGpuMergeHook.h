@@ -34,6 +34,10 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                  qreal xRadius,
                                  qreal yRadius,
                                  const QBitArray &channelFlags) = nullptr;
+    bool (*tryApplyColorFilter)(KisPaintDevice *device,
+                                const QRect &rect,
+                                const QString &filterId,
+                                const KisFilterConfiguration *config) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -59,6 +63,10 @@ KRITAIMAGE_EXPORT bool tryApplyGaussianBlur(KisPaintDevice *device,
                                             qreal xRadius,
                                             qreal yRadius,
                                             const QBitArray &channelFlags);
+KRITAIMAGE_EXPORT bool tryApplyColorFilter(KisPaintDevice *device,
+                                           const QRect &rect,
+                                           const QString &filterId,
+                                           const KisFilterConfiguration *config);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

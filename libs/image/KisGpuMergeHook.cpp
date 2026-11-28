@@ -96,4 +96,16 @@ bool tryApplyGaussianBlur(KisPaintDevice *device,
     return cb->tryApplyGaussianBlur(device, rect, xRadius, yRadius, channelFlags);
 }
 
+bool tryApplyColorFilter(KisPaintDevice *device,
+                         const QRect &rect,
+                         const QString &filterId,
+                         const KisFilterConfiguration *config)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyColorFilter || !device || rect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyColorFilter(device, rect, filterId, config);
+}
+
 } // namespace KisGpuMergeHook

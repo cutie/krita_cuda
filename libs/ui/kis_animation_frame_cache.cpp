@@ -29,6 +29,7 @@
 #ifdef HAVE_KRITA_CUDA_CANVAS
 #include <KisGpuProfiler.h>
 #include <KisGpuTileCache.h>
+#include <QOpenGLContext>
 #include <memory>
 #endif
 
@@ -252,7 +253,7 @@ bool KisAnimationFrameCache::uploadFrame(int time)
     } else {
 #ifdef HAVE_KRITA_CUDA_CANVAS
         if (KisGpuFrameUpdateInfo *gpuInfo = dynamic_cast<KisGpuFrameUpdateInfo *>(info.data())) {
-            if (gpuInfo->gpuMirror && m_d->textures->isGpuPresentActive()) {
+            if (gpuInfo->gpuMirror && m_d->textures->isGpuPresentActive() && QOpenGLContext::currentContext()) {
                 QElapsedTimer tAnim;
                 const bool prof = KisGpuProfiler::enabled();
                 if (prof) tAnim.start();
@@ -268,12 +269,7 @@ bool KisAnimationFrameCache::uploadFrame(int time)
                     return true;
                 }
             }
-            // Fallback if GL presenter became inactive (e.g. soft-proofing toggled): upload from CPU projection if available
-            if (m_d->image) {
-                KisOpenGLUpdateInfoSP fallback = m_d->textures->updateCache(gpuInfo->dirtyImageRect(), m_d->image);
-                m_d->textures->recalculateCache(fallback, false);
-            }
-            return true;
+            return false;
         }
 #endif
         m_d->textures->recalculateCache(info, false);

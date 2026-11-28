@@ -21,6 +21,7 @@
 
 #include <KisGpuMergeHook.h>
 #include <brushengine/kis_paint_information.h>
+#include <filter/kis_filter_configuration.h>
 #include <kis_abstract_projection_plane.h>
 #include <kis_auto_brush.h>
 #include <kis_base_mask_generator.h>
@@ -356,6 +357,7 @@ public:
         cb.isGpuTargetDevice = &GpuSessionRegistry::hookIsGpuTargetDevice;
         cb.tryStampDab = &GpuSessionRegistry::hookTryStampDab;
         cb.tryApplyGaussianBlur = &GpuSessionRegistry::hookTryApplyGaussianBlur;
+        cb.tryApplyColorFilter = &GpuSessionRegistry::hookTryApplyColorFilter;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -473,6 +475,19 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP(device), rect, xRadius, yRadius, channelFlags);
+    }
+
+    static bool hookTryApplyColorFilter(KisPaintDevice *device,
+                                        const QRect &rect,
+                                        const QString &filterId,
+                                        const KisFilterConfiguration *config)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyColorFilter(
+            KisPaintDeviceSP(device),
+            rect,
+            filterId,
+            KisFilterConfigurationSP(const_cast<KisFilterConfiguration *>(config)));
     }
 };
 

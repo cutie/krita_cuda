@@ -6,6 +6,7 @@
 
 #include "kis_color_transformation_filter.h"
 
+#include "KisGpuMergeHook.h"
 #include <KoColorTransformation.h>
 #include <KoUpdater.h>
 
@@ -35,6 +36,10 @@ void KisColorTransformationFilter::processImpl(KisPaintDeviceSP device,
                                                ) const
 {
     Q_ASSERT(!device.isNull());
+
+    if (KisGpuMergeHook::tryApplyColorFilter(device.data(), applyRect, id(), config.data())) {
+        return;
+    }
 
     const KoColorSpace * cs = device->colorSpace();
     KoColorTransformation * colorTransformation = 0;

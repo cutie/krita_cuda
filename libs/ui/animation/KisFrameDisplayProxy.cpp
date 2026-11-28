@@ -10,6 +10,8 @@
 #include "kis_canvas2.h"
 #include "kis_image_animation_interface.h"
 #include "KisCanvasAnimationState.h"
+#include "opengl/KisOpenGLContextSwitchLock.h"
+#include <QOpenGLWidget>
 
 struct Private {
     Private(KisCanvas2* c)
@@ -88,12 +90,20 @@ bool KisFrameDisplayProxy::displayFrame(int frame, bool forceReproject)
         ai->switchCurrentTimeAsync(frame, KisImageAnimationInterface::STAO_FORCE_REGENERATION);
         return true;
 
-    } else if ( shouldUploadFrame(cache, m_d->displayedFrame, frame) && cache->uploadFrame(frame) ) {
-        m_d->canvas->updateCanvas();
-        m_d->displayedFrame = frame;
-        Q_EMIT sigFrameDisplayRefreshed();
-        return true;
-
+    } else if (shouldUploadFrame(cache, m_d->displayedFrame, frame)) {
+        bool uploaded = false;
+        if (QOpenGLWidget *glWidget = qobject_cast<QOpenGLWidget *>(m_d->canvas->canvasWidget())) {
+            KisOpenGLContextSwitchLock contextLock(glWidget);
+            uploaded = cache->uploadFrame(frame);
+        } else {
+            uploaded = cache->uploadFrame(frame);
+        }
+        if (uploaded) {
+            m_d->canvas->updateCanvas();
+            m_d->displayedFrame = frame;
+            Q_EMIT sigFrameDisplayRefreshed();
+            return true;
+        }
     } else if (!cache && ai->hasAnimation() && ai->currentUITime() != frame){
         if (m_d->canvas->image()->tryBarrierLock(true)) {
             m_d->canvas->image()->unlock();
