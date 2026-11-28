@@ -103,6 +103,10 @@ struct GpuScratchPool {
     size_t capB = 0;
     void *bufOrig = nullptr;
     size_t capOrig = 0;
+    void *devRaw = nullptr;
+    size_t capRaw = 0;
+    uint8_t *hostStaging = nullptr;
+    size_t capHost = 0;
     float *wH = nullptr;
     size_t capWH = 0;
     float *wV = nullptr;
@@ -128,12 +132,32 @@ struct GpuScratchPool {
         return ptr;
     }
 
+    uint8_t *ensureHost(size_t needBytes)
+    {
+        if (needBytes <= capHost && hostStaging) return hostStaging;
+        if (hostStaging) cudaFreeHost(hostStaging);
+        hostStaging = nullptr;
+        capHost = 0;
+        const size_t allocBytes = std::max<size_t>(needBytes, 4ull * 1024 * 1024);
+        if (cudaHostAlloc(reinterpret_cast<void **>(&hostStaging), allocBytes, cudaHostAllocPortable) == cudaSuccess) {
+            capHost = allocBytes;
+        }
+        return hostStaging;
+    }
+
+    void *ensureRaw(size_t needBytes)
+    {
+        return ensure(devRaw, capRaw, needBytes);
+    }
+
     ~GpuScratchPool()
     {
         if (KisCudaContext::instance()->isAvailable()) {
             if (bufA) cudaFree(bufA);
             if (bufB) cudaFree(bufB);
             if (bufOrig) cudaFree(bufOrig);
+            if (devRaw) cudaFree(devRaw);
+            if (hostStaging) cudaFreeHost(hostStaging);
             if (wH) cudaFree(wH);
             if (wV) cudaFree(wV);
         }
@@ -187,13 +211,13 @@ public:
         return &s_cache;
     }
 
-    cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt)
+    cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt, bool allowCache = true)
     {
         QMutexLocker lock(&m_mutex);
         const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
         const int seq = srcDevice->sequenceNumber();
         auto it = m_entries.find(key);
-        if (it != m_entries.end() && it->seqNo == seq && it->bounds == srcBounds && it->cs == srcDevice->colorSpace()) {
+        if (allowCache && it != m_entries.end() && it->seqNo == seq && it->bounds == srcBounds && it->cs == srcDevice->colorSpace()) {
             return it->texObj;
         }
         if (it != m_entries.end()) {
@@ -218,14 +242,15 @@ public:
         KisCudaContext *ctx = KisCudaContext::instance();
         cudaSetDevice(ctx->primaryDevice());
         cudaStream_t st = ctx->computeStream();
+        GpuScratchPool *pool = GpuScratchPool::instance();
 
-        uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+        uint8_t *staging = pool->ensureHost(rawBytes);
         if (!staging) return 0;
         parallelReadBytes(srcDevice, staging, srcBounds, bpp);
 
-        uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+        uint8_t *d_raw = reinterpret_cast<uint8_t *>(pool->ensureRaw(rawBytes));
         float4 *d_f4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(
-            GpuScratchPool::instance()->bufA, GpuScratchPool::instance()->capA, f4Bytes));
+            pool->bufA, pool->capA, f4Bytes));
         if (!d_raw || !d_f4) return 0;
         cudaMemcpyAsync(d_raw, staging, rawBytes, cudaMemcpyHostToDevice, st);
         KisCuda::launchUnpackToPremulFloat4(d_raw, d_f4, w * h, cudaFmt, st);
@@ -322,17 +347,19 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
 
     QMutexLocker opsLock(&s_opsMutex);
 
-    cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(srcDevice, srcBounds, cudaFmt);
+    const bool allowCache = (srcDevice.data() != dstDevice.data());
+    cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(srcDevice, srcBounds, cudaFmt, allowCache);
     if (!srcTex) return false;
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
-    void *d_dst = ctx->acquireDeviceScratch(dstBytes);
-    uint8_t *h_dst = ctx->acquireStagingBuffer(dstBytes);
+    void *d_dst = pool->ensureRaw(dstBytes);
+    uint8_t *h_dst = pool->ensureHost(dstBytes);
     if (!d_dst || !h_dst) return false;
 
     KisCuda::ProjectiveTransformParams p{};
@@ -429,8 +456,8 @@ bool KisGpuImageOps::transformDeviceWarp(KisPaintDeviceSP srcDevice,
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
-    void *d_dst = ctx->acquireDeviceScratch(dstBytes);
-    uint8_t *h_dst = ctx->acquireStagingBuffer(dstBytes);
+    void *d_dst = GpuScratchPool::instance()->ensureRaw(dstBytes);
+    uint8_t *h_dst = GpuScratchPool::instance()->ensureHost(dstBytes);
     if (!d_dst || !h_dst) return false;
 
     KisCuda::GpuWarpParams p{};
@@ -533,7 +560,7 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
     cudaStream_t st = ctx->computeStream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
-    uint8_t *staging = ctx->acquireStagingBuffer(std::max(srcRawBytes, dstRawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
     if (!staging) return false;
 
     parallelReadBytes(device, staging, srcRect, bpp);
@@ -541,7 +568,7 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
     const uint8_t chMask = (cudaFmt == KisCuda::FmtAlpha8Op) ? KisCuda::CHANNEL_MASK_ALL : channelMaskFor(channelFlags, cudaFmt);
     const bool needOrigDst = (chMask != KisCuda::CHANNEL_MASK_ALL);
 
-    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(std::max(srcRawBytes, dstRawBytes)));
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(std::max(srcRawBytes, dstRawBytes)));
     float4 *d_bufA = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, std::max(srcF4Bytes, dstF4Bytes)));
     float4 *d_bufB = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufB, pool->capB, midF4Bytes));
     float *d_wH = GpuScratchPool::ensure(pool->wH, pool->capWH, wH.size() * sizeof(float));
@@ -640,8 +667,8 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
 
                 const int bpp = kisGpuBytesPerPixel(fmt);
                 const size_t rawBytes = size_t(nPixels) * size_t(bpp);
-                uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-                uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+                uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+                uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
                 float *d_lut = GpuScratchPool::ensure(pool->wH, pool->capWH, sizeof(lutL));
                 if (!staging || !d_px || !d_lut) return false;
 
@@ -722,8 +749,8 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
 
             const int bpp = kisGpuBytesPerPixel(fmt);
             const size_t rawBytes = size_t(nPixels) * size_t(bpp);
-            uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-            uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+            uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+            uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
             float *d_lut = GpuScratchPool::ensure(pool->wH, pool->capWH, sizeof(lutRGBA));
             if (!staging || !d_px || !d_lut) return false;
 
@@ -839,8 +866,8 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
-    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
     if (!staging || !d_px) return false;
 
     parallelReadBytes(device, staging, rect, bpp);
@@ -904,14 +931,14 @@ bool KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP device,
     cudaStream_t st = ctx->computeStream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
-    uint8_t *staging = ctx->acquireStagingBuffer(std::max(srcRawBytes, dstRawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
     if (!staging) return false;
     parallelReadBytes(device, staging, srcRect, bpp);
 
     const uint8_t chMask = (cudaFmt == KisCuda::FmtAlpha8Op) ? KisCuda::CHANNEL_MASK_ALL : channelMaskFor(channelFlags, cudaFmt);
     const bool needOrigDst = (chMask != KisCuda::CHANNEL_MASK_ALL);
 
-    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(std::max(srcRawBytes, dstRawBytes)));
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(std::max(srcRawBytes, dstRawBytes)));
     float4 *d_srcF4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, srcF4Bytes));
     float4 *d_dstF4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufB, pool->capB, dstF4Bytes));
     uint8_t *d_origDst = needOrigDst
@@ -1001,14 +1028,14 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
     cudaStream_t st = ctx->computeStream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
-    uint8_t *staging = ctx->acquireStagingBuffer(std::max(srcRawBytes, dstRawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
     if (!staging) return false;
     parallelReadBytes(src, staging, srcRect, bpp);
 
     const uint8_t chMask = (cudaFmt == KisCuda::FmtAlpha8Op) ? KisCuda::CHANNEL_MASK_ALL : channelMaskFor(channelFlags, cudaFmt);
     const bool needOrigDst = (chMask != KisCuda::CHANNEL_MASK_ALL);
 
-    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(std::max(srcRawBytes, dstRawBytes)));
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(std::max(srcRawBytes, dstRawBytes)));
     float4 *d_srcF4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, srcF4Bytes));
     float4 *d_dstF4 = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufB, pool->capB, dstF4Bytes));
     float *d_k = GpuScratchPool::ensure(pool->wH, pool->capWH, hKernel.size() * sizeof(float));
@@ -1115,8 +1142,8 @@ bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
     cudaStream_t st = ctx->computeStream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
-    uint8_t *staging = ctx->acquireStagingBuffer(std::max(srcBytes, dstBytes));
-    uint8_t *d_src = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcBytes, dstBytes));
+    uint8_t *d_src = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(srcBytes));
     uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufA, pool->capA, dstBytes));
     if (!staging || !d_src || !d_dst) return false;
 
@@ -1164,8 +1191,8 @@ bool KisGpuImageOps::applyGradientMap(KisPaintDeviceSP device,
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
     const size_t lutBytes = 256 * sizeof(float4);
-    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
     float4 *d_lut = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->wH, pool->capWH, lutBytes));
     if (!staging || !d_px || !d_lut) return false;
 
@@ -1219,8 +1246,8 @@ bool KisGpuImageOps::applyGradientFill(KisPaintDeviceSP device,
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
     const size_t lutBytes = 1024 * sizeof(float4);
-    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-    uint8_t *d_dst = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+    uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
     float4 *d_lut = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->wH, pool->capWH, lutBytes));
     if (!staging || !d_dst || !d_lut) return false;
 
@@ -1290,8 +1317,8 @@ bool KisGpuImageOps::applyRandomNoise(KisPaintDeviceSP device,
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
-    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
     if (!staging || !d_px) return false;
 
     if (level < 100 || opacity < 100) {
@@ -1367,8 +1394,8 @@ bool KisGpuImageOps::applyWave(KisPaintDeviceSP device,
     const size_t dstBytes = size_t(dstPixels) * size_t(bpp);
     const size_t srcPremulBytes = size_t(srcPixels) * sizeof(float4);
 
-    uint8_t *staging = ctx->acquireStagingBuffer(srcBytes);
-    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(srcBytes);
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(srcBytes));
     float4 *d_srcPremul = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, srcPremulBytes));
     if (!staging || !d_raw || !d_srcPremul) return false;
 
@@ -1441,8 +1468,8 @@ bool KisGpuImageOps::applyOilPaint(KisPaintDeviceSP device,
     const size_t srcBytes = size_t(srcPixels) * size_t(bpp);
     const size_t dstBytes = size_t(dstPixels) * size_t(bpp);
 
-    uint8_t *staging = ctx->acquireStagingBuffer(srcBytes);
-    uint8_t *d_src = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(srcBytes);
+    uint8_t *d_src = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(srcBytes));
     uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufA, pool->capA, dstBytes));
     if (!staging || !d_src || !d_dst) return false;
 
@@ -1508,8 +1535,8 @@ bool KisGpuImageOps::computeHistogram(KisPaintDeviceSP device,
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
     const size_t histBytes = 1033 * sizeof(uint32_t);
 
-    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
-    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(rawBytes));
     uint32_t *d_hist = reinterpret_cast<uint32_t *>(GpuScratchPool::ensure(pool->wH, pool->capWH, histBytes));
     if (!staging || !d_px || !d_hist) return false;
 
@@ -1596,8 +1623,8 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
     const size_t dstBytes = dstFillDevice ? (size_t(nPixels) * size_t(dstBpp)) : 0;
     const size_t maskBytes = size_t(nPixels);
 
-    uint8_t *staging = ctx->acquireStagingBuffer(std::max({srcBytes, dstBytes, maskBytes}));
-    uint8_t *d_src = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max({srcBytes, dstBytes, maskBytes}));
+    uint8_t *d_src = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(srcBytes));
     // Pack d_match (nPixels) + d_reach (nPixels) + d_outMask (nPixels) into pool->bufA
     const size_t maskPoolBytes = (maskBytes * 3 + 63) & ~size_t(63);
     uint8_t *d_masks = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufA, pool->capA, maskPoolBytes));

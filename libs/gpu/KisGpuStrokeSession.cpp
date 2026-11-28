@@ -2543,8 +2543,8 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     // CPU coherency before any barrierLock / .kra save / color picker / next stroke!
     KisPaintDeviceSP imgProj = m_d->image->projection();
     if (m_d->hasActiveLayerStyle) {
-        // Active Layer Style: GPU painted the stroke at 180 FPS; now let Krita's Layer Style
-        // projection plane (whose Gaussian Blur & Dilate already run on CUDA) render the exact style.
+        // Active Layer Style: GPU painted the stroke at 180 FPS; now mark the styled dirty rect
+        // so Krita's Layer Style projection plane (whose Blur & Dilate run on CUDA) renders the style safely.
         m_d->active = false;
         unregisterSession();
         {
@@ -2552,7 +2552,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             m_d->imgRes->validGpuProjectionRect = QRect();
         }
         const QRect styleDirty = m_d->paintLayer->projectionPlane()->changeRect(dirty, KisNode::N_FILTHY) & m_d->imageBounds;
-        m_d->image->refreshGraphAsync(m_d->paintLayer, styleDirty);
+        m_d->paintLayer->setDirty(styleDirty);
         return;
     }
     if (imgProj && imgProj.data() != m_d->paintLayer->paintDevice().data()) {
