@@ -26,9 +26,24 @@
 
 #include "opengl/kis_opengl_image_textures.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuProfiler.h>
+#include <KisGpuTileCache.h>
+#include <memory>
+#endif
+
 #include <kis_algebra_2d.h>
 #include <cmath>
 
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+class KisGpuFrameUpdateInfo : public KisOpenGLUpdateInfo
+{
+public:
+    std::shared_ptr<KisGpuLayerMirror> gpuMirror;
+    QByteArray defaultPixel;
+};
+#endif
 
 struct KisAnimationFrameCache::Private
 {
@@ -46,6 +61,7 @@ struct KisAnimationFrameCache::Private
     KisImageWSP image;
 
     QScopedPointer<KisAbstractFrameCacheSwapper> swapper;
+    bool useOnDiskSwap = false;
     int frameSizeLimit = 777;
 
     KisOpenGLUpdateInfoSP fetchFrameDataImpl(KisImageSP image, const QRect &requestedRect, int lod);
@@ -234,6 +250,32 @@ bool KisAnimationFrameCache::uploadFrame(int time)
         // Previously we were trying to start cache regeneration in this point,
         // but it caused even bigger slowdowns when scrubbing
     } else {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (KisGpuFrameUpdateInfo *gpuInfo = dynamic_cast<KisGpuFrameUpdateInfo *>(info.data())) {
+            if (gpuInfo->gpuMirror && m_d->textures->isGpuPresentActive()) {
+                QElapsedTimer tAnim;
+                const bool prof = KisGpuProfiler::enabled();
+                if (prof) tAnim.start();
+                const quint8 *defPx = gpuInfo->defaultPixel.isEmpty()
+                    ? nullptr
+                    : reinterpret_cast<const quint8 *>(gpuInfo->defaultPixel.constData());
+                if (m_d->textures->presentFromGpuProjection(*gpuInfo->gpuMirror, gpuInfo->dirtyImageRect(), defPx, true)) {
+                    if (prof) {
+                        KisGpuProfiler::log("ANIM_GPU_UPLOAD frame=%d rect=%dx%d ms=%.2fms",
+                                            time, gpuInfo->dirtyImageRect().width(), gpuInfo->dirtyImageRect().height(),
+                                            tAnim.nsecsElapsed() * 1e-6);
+                    }
+                    return true;
+                }
+            }
+            // Fallback if GL presenter became inactive (e.g. soft-proofing toggled): upload from CPU projection if available
+            if (m_d->image) {
+                KisOpenGLUpdateInfoSP fallback = m_d->textures->updateCache(gpuInfo->dirtyImageRect(), m_d->image);
+                m_d->textures->recalculateCache(fallback, false);
+            }
+            return true;
+        }
+#endif
         m_d->textures->recalculateCache(info, false);
     }
 
@@ -378,7 +420,8 @@ void KisAnimationFrameCache::slotConfigChanged()
 
     KisImageConfig cfg(true);
 
-    if (cfg.useOnDiskAnimationCacheSwapping()) {
+    m_d->useOnDiskSwap = cfg.useOnDiskAnimationCacheSwapping();
+    if (m_d->useOnDiskSwap) {
         m_d->swapper.reset(new KisFrameCacheSwapper(m_d->textures->updateInfoBuilder(), cfg.swapDir()));
     } else {
         m_d->swapper.reset(new KisInMemoryFrameCacheSwapper());
@@ -413,6 +456,27 @@ KisOpenGLUpdateInfoSP KisAnimationFrameCache::fetchFrameData(int time, KisImageS
     KIS_SAFE_ASSERT_RECOVER_NOOP(image->currentLevelOfDetail() == 0);
 
     const int lod = m_d->effectiveLevelOfDetail(requestedRegion.boundingRect());
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (lod == 0 && !m_d->useOnDiskSwap && m_d->textures->isGpuPresentActive() &&
+        image && image->projection() &&
+        kisGpuFormatFromColorSpace(image->projection()->colorSpace()) != KisGpuPixelFormat::Unsupported) {
+        const QRect reqRect = requestedRegion.boundingRect() & image->bounds();
+        if (!reqRect.isEmpty()) {
+            auto mirror = std::make_shared<KisGpuLayerMirror>(image->projection()->colorSpace());
+            if (mirror->ensureGpuValid(image->projection(), reqRect)) {
+                KisGpuFrameUpdateInfo *gpuInfo = new KisGpuFrameUpdateInfo();
+                gpuInfo->gpuMirror = std::move(mirror);
+                const KoColor defCol = image->projection()->defaultPixel();
+                gpuInfo->defaultPixel = QByteArray(reinterpret_cast<const char *>(defCol.data()),
+                                                   int(defCol.colorSpace()->pixelSize()));
+                gpuInfo->assignDirtyImageRect(reqRect);
+                gpuInfo->assignLevelOfDetail(0);
+                return KisOpenGLUpdateInfoSP(gpuInfo);
+            }
+        }
+    }
+#endif
 
     KisOpenGLUpdateInfoSP totalInfo;
 

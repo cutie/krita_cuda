@@ -1491,6 +1491,23 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
             }
         }
 
+        // If the active animated paint layer has Onion Skins enabled, insert its cached onion-skin
+        // projection right beneath the active layer so GPU painting renders onion skins with 0 ms per-dab overhead!
+        if (KisPaintDeviceSP onionDev = paintLayer->cachedOnionSkinProjection()) {
+            if (*onionDev->colorSpace() == *image->colorSpace()) {
+                if (auto onionMirror = imgRes->mirrorForDevice(onionDev)) {
+                    LayerStackEntry onionEntry;
+                    onionEntry.device = onionDev;
+                    onionEntry.mirror = onionMirror;
+                    onionEntry.blendMode = layMode;
+                    onionEntry.opacity = paintLayer->projectionLeaf()->opacity() / 255.0f;
+                    onionEntry.channelMask = channelMaskFromFlags(paintLayer->projectionLeaf()->channelFlags(), cudaFmt, false);
+                    onionEntry.extent = onionDev->extent();
+                    below.append(onionEntry);
+                }
+            }
+        }
+
         // Pass 2 (innermost -> outermost): gather above siblings
         for (int ci = 0; ci < chain.size(); ++ci) {
             KisNode *childOnPath = chain[ci];
@@ -2062,14 +2079,14 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             m_d->maskingBrushMirror->releaseAllTiles();
         }
         releaseIndirectOnLayer();
-        if (m_d->activeTransMaskDev) {
+        if (m_d->activeTransMaskDev || (m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
             m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
         }
     } else {
         // Build-up mode: existingTransaction is already active on paintLayer->paintDevice()
         Q_UNUSED(existingTransaction);
         m_d->activeMirror->flushToCpu(m_d->paintLayer->paintDevice(), dirty);
-        if (m_d->activeTransMaskDev) {
+        if (m_d->activeTransMaskDev || (m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
             m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
         }
     }

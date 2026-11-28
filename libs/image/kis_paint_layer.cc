@@ -287,6 +287,19 @@ bool KisPaintLayer::onionSkinEnabled() const
     return nodeProperties().boolProperty("onionskin", false);
 }
 
+KisPaintDeviceSP KisPaintLayer::cachedOnionSkinProjection() const
+{
+    if (m_d->contentChannel &&
+        m_d->contentChannel->keyframeCount() > 1 &&
+        onionSkinEnabled() &&
+        m_d->onionSkinVisibleOverride &&
+        m_d->paintDevice &&
+        !m_d->paintDevice->defaultBounds()->externalFrameActive()) {
+        return m_d->onionSkinCache.projection(m_d->paintDevice);
+    }
+    return nullptr;
+}
+
 void KisPaintLayer::setOnionSkinEnabled(bool state)
 {
     const auto oldState = onionSkinEnabled();
