@@ -98,6 +98,20 @@ public:
                                  const QRect &applyRect,
                                  const float *rgbaLut256x4,
                                  bool nearest);
+
+    /**
+     * CUDA-accelerated Gradient Fill (Linear, BiLinear, Radial, Square, Conical, ConicalSymmetric).
+     */
+    static bool applyGradientFill(KisPaintDeviceSP device,
+                                  const QRect &applyRect,
+                                  const QPointF &start,
+                                  const QPointF &end,
+                                  int shape,
+                                  int repeat,
+                                  bool reverse,
+                                  bool copyMode,
+                                  float opacity,
+                                  const float *rgbaLut1024x4);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

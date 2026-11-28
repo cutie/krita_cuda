@@ -160,4 +160,35 @@ bool tryApplyGradientMap(KisPaintDevice *device,
     return cb->tryApplyGradientMap(device, applyRect, rgbaLut256x4, nearest);
 }
 
+bool tryApplyGradientFill(KisPaintDevice *device,
+                          const QRect &applyRect,
+                          const QPointF &start,
+                          const QPointF &end,
+                          int shape,
+                          int repeat,
+                          bool reverse,
+                          bool copyMode,
+                          float opacity,
+                          const float *rgbaLut1024x4)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyGradientFill || !device || applyRect.isEmpty() || !rgbaLut1024x4) {
+        return false;
+    }
+    return cb->tryApplyGradientFill(device, applyRect, start, end, shape, repeat, reverse, copyMode, opacity, rgbaLut1024x4);
+}
+
+bool tryTransformDeviceProjective(KisPaintDevice *srcDevice,
+                                  KisPaintDevice *dstDevice,
+                                  const QTransform &forwardTransform,
+                                  const QRect &cropBounds,
+                                  bool nearestNeighbor)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryTransformDeviceProjective || !srcDevice || !dstDevice) {
+        return false;
+    }
+    return cb->tryTransformDeviceProjective(srcDevice, dstDevice, forwardTransform, cropBounds, nearestNeighbor);
+}
+
 } // namespace KisGpuMergeHook

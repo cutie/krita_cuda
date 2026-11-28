@@ -5,8 +5,10 @@
 #define KIS_GPU_MERGE_HOOK_H
 
 #include <QBitArray>
+#include <QPointF>
 #include <QRect>
 #include <QString>
+#include <QTransform>
 #include <cstdint>
 #include "kis_types.h"
 #include "kritaimage_export.h"
@@ -59,6 +61,21 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                 const QRect &applyRect,
                                 const float *rgbaLut256x4,
                                 bool nearest) = nullptr;
+    bool (*tryApplyGradientFill)(KisPaintDevice *device,
+                                 const QRect &applyRect,
+                                 const QPointF &start,
+                                 const QPointF &end,
+                                 int shape,
+                                 int repeat,
+                                 bool reverse,
+                                 bool copyMode,
+                                 float opacity,
+                                 const float *rgbaLut1024x4) = nullptr;
+    bool (*tryTransformDeviceProjective)(KisPaintDevice *srcDevice,
+                                         KisPaintDevice *dstDevice,
+                                         const QTransform &forwardTransform,
+                                         const QRect &cropBounds,
+                                         bool nearestNeighbor) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -108,6 +125,21 @@ KRITAIMAGE_EXPORT bool tryApplyGradientMap(KisPaintDevice *device,
                                            const QRect &applyRect,
                                            const float *rgbaLut256x4,
                                            bool nearest);
+KRITAIMAGE_EXPORT bool tryApplyGradientFill(KisPaintDevice *device,
+                                            const QRect &applyRect,
+                                            const QPointF &start,
+                                            const QPointF &end,
+                                            int shape,
+                                            int repeat,
+                                            bool reverse,
+                                            bool copyMode,
+                                            float opacity,
+                                            const float *rgbaLut1024x4);
+KRITAIMAGE_EXPORT bool tryTransformDeviceProjective(KisPaintDevice *srcDevice,
+                                                    KisPaintDevice *dstDevice,
+                                                    const QTransform &forwardTransform,
+                                                    const QRect &cropBounds,
+                                                    bool nearestNeighbor);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

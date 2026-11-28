@@ -7,6 +7,8 @@
  */
 
 #include "kis_gradient_painter.h"
+#include "KisGpuMergeHook.h"
+#include <KoCompositeOpRegistry.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -1182,6 +1184,33 @@ bool KisGradientPainter::paintGradient(const QPointF& gradientVectorStart,
                                        T & paintPolicy)
 {
     if (!gradient()) return false;
+
+    if (!selection() && !useDithering && device() &&
+        m_d->shape >= GradientShapeLinear && m_d->shape <= GradientShapeConicalSymetric &&
+        (compositeOpId() == COMPOSITE_OVER || compositeOpId() == COMPOSITE_COPY) &&
+        !applyRect.isEmpty() && int64_t(applyRect.width()) * int64_t(applyRect.height()) >= 16384) {
+        float lut[1024 * 4];
+        KoColor c(device()->colorSpace());
+        KoAbstractGradientSP grad = gradient();
+        for (int i = 0; i < 1024; ++i) {
+            grad->colorAt(c, qreal(i) / 1023.0);
+            const QColor qc = c.toQColor();
+            lut[i * 4 + 0] = float(qc.redF());
+            lut[i * 4 + 1] = float(qc.greenF());
+            lut[i * 4 + 2] = float(qc.blueF());
+            lut[i * 4 + 3] = float(qc.alphaF());
+        }
+        const int gpuShape = int(m_d->shape) - int(GradientShapeLinear);
+        const int gpuRepeat = (repeat == GradientRepeatNone) ? 0 : (repeat == GradientRepeatForwards ? 1 : 2);
+        const bool copyMode = (compositeOpId() == COMPOSITE_COPY);
+        if (KisGpuMergeHook::tryApplyGradientFill(device().data(), applyRect,
+                                                  gradientVectorStart, gradientVectorEnd,
+                                                  gpuShape, gpuRepeat, reverseGradient,
+                                                  copyMode, float(opacityF()), lut)) {
+            addDirtyRect(applyRect);
+            return true;
+        }
+    }
 
     QRect requestedRect = applyRect;
 

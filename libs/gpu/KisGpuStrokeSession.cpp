@@ -362,6 +362,8 @@ public:
         cb.tryApplyConvolution2D = &GpuSessionRegistry::hookTryApplyConvolution2D;
         cb.tryApplyPixelize = &GpuSessionRegistry::hookTryApplyPixelize;
         cb.tryApplyGradientMap = &GpuSessionRegistry::hookTryApplyGradientMap;
+        cb.tryApplyGradientFill = &GpuSessionRegistry::hookTryApplyGradientFill;
+        cb.tryTransformDeviceProjective = &GpuSessionRegistry::hookTryTransformDeviceProjective;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -532,6 +534,33 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyGradientMap(KisPaintDeviceSP(device), applyRect, rgbaLut256x4, nearest);
+    }
+
+    static bool hookTryApplyGradientFill(KisPaintDevice *device,
+                                         const QRect &applyRect,
+                                         const QPointF &start,
+                                         const QPointF &end,
+                                         int shape,
+                                         int repeat,
+                                         bool reverse,
+                                         bool copyMode,
+                                         float opacity,
+                                         const float *rgbaLut1024x4)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyGradientFill(KisPaintDeviceSP(device), applyRect, start, end,
+                                                 shape, repeat, reverse, copyMode, opacity, rgbaLut1024x4);
+    }
+
+    static bool hookTryTransformDeviceProjective(KisPaintDevice *srcDevice,
+                                                 KisPaintDevice *dstDevice,
+                                                 const QTransform &forwardTransform,
+                                                 const QRect &cropBounds,
+                                                 bool nearestNeighbor)
+    {
+        if (!srcDevice || !dstDevice) return false;
+        return KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP(srcDevice), KisPaintDeviceSP(dstDevice),
+                                                         forwardTransform, cropBounds, nearestNeighbor);
     }
 };
 

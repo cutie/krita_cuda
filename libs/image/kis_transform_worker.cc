@@ -9,6 +9,7 @@
  */
 
 #include "kis_transform_worker.h"
+#include "KisGpuMergeHook.h"
 
 #include <qmath.h>
 #include <klocalizedstring.h>
@@ -367,6 +368,17 @@ bool KisTransformWorker::runPartial(const QRect &processRect)
         QTransform R; R.rotateRadians(rotation);
         QTransform T = QTransform::fromTranslate(xtranslate, ytranslate);
         QTransform m = SC * R * T;
+
+        if (m.isInvertible() && m_dev) {
+            const QRect eb = m_dev->exactBounds();
+            if (int64_t(eb.width()) * int64_t(eb.height()) >= 65536) {
+                const bool nearest = (m_filter && m_filter->id() == QLatin1String("NearestNeighbor"));
+                if (KisGpuMergeHook::tryTransformDeviceProjective(m_dev.data(), m_dev.data(), m, QRect(), nearest)) {
+                    m_boundRect = m.mapRect(m_boundRect);
+                    return true;
+                }
+            }
+        }
 
         /**
          * First X-pass, then Y-pass

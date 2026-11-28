@@ -299,6 +299,21 @@ private Q_SLOTS:
         t.restart();
         QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("levels"), lvlCfg));
         qInfo() << "[GPU Levels Lightness 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Gradient Fill (Radial, Copy)
+        std::vector<float> gradLut(1024 * 4);
+        for (int i = 0; i < 1024; ++i) {
+            const float f = float(i) / 1023.0f;
+            gradLut[size_t(i) * 4 + 0] = f;
+            gradLut[size_t(i) * 4 + 1] = 1.0f - f;
+            gradLut[size_t(i) * 4 + 2] = 0.5f;
+            gradLut[size_t(i) * 4 + 3] = 1.0f;
+        }
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyGradientFill(bigDev, QRect(0, 0, 5000, 5000),
+                                                  QPointF(2500, 2500), QPointF(5000, 2500),
+                                                  2, 0, false, true, 1.0f, gradLut.data()));
+        qInfo() << "[GPU Gradient Fill 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 };
 

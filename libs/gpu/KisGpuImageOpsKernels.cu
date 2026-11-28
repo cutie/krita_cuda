@@ -813,6 +813,93 @@ __global__ void gradientMapKernel(uint8_t *pixels,
     storeRawPx<FMT>(pixels, i, g);
 }
 
+template<int FMT>
+__global__ void gradientFillKernel(uint8_t *dst, const float4 *gradLut1024, GpuGradientFillParams p)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= p.width || ly >= p.height) return;
+
+    const float x = float(p.originX + lx);
+    const float y = float(p.originY + ly);
+    const float vx = x - p.startX;
+    const float vy = y - p.startY;
+    const float dx = p.endX - p.startX;
+    const float dy = p.endY - p.startY;
+    const float len2 = dx * dx + dy * dy;
+    const float len = sqrtf(len2);
+
+    float t = 0.0f;
+    if (len > 1e-6f) {
+        const float invLen = 1.0f / len;
+        if (p.shape == 0) { // Linear
+            t = (vx * dx + vy * dy) / len2;
+        } else if (p.shape == 1) { // BiLinear
+            t = fabsf((vx * dx + vy * dy) / len2);
+        } else if (p.shape == 2) { // Radial
+            t = sqrtf(vx * vx + vy * vy) * invLen;
+        } else if (p.shape == 3) { // Square
+            const float nx = dx * invLen;
+            const float ny = dy * invLen;
+            const float u = fabsf(vx * nx + vy * ny) * invLen;
+            const float v = fabsf(-vx * ny + vy * nx) * invLen;
+            t = fmaxf(u, v);
+        } else if (p.shape == 4 || p.shape == 5) { // Conical / ConicalSymmetric
+            const float baseAng = atan2f(dy, dx);
+            float ang = atan2f(vy, vx) - baseAng;
+            constexpr float TWO_PI = 6.28318530718f;
+            ang = fmodf(ang, TWO_PI);
+            if (ang < 0.0f) ang += TWO_PI;
+            t = ang / TWO_PI;
+            if (p.shape == 5) {
+                t = (t <= 0.5f) ? (t * 2.0f) : ((1.0f - t) * 2.0f);
+            }
+        }
+    }
+
+    // Repeat handling
+    if (p.repeat == 0) {
+        t = clamp01f(t);
+    } else if (p.repeat == 1) {
+        t = t - floorf(t);
+    } else {
+        const float f = floorf(t);
+        t = t - f;
+        if ((int(f) & 1) != 0) t = 1.0f - t;
+    }
+    if (p.reverse) t = 1.0f - t;
+
+    const float fi = clamp01f(t) * 1023.0f;
+    const int i0 = min(1023, max(0, int(floorf(fi))));
+    const int i1 = min(1023, i0 + 1);
+    const float frac = fi - float(i0);
+    const float4 g0 = gradLut1024[i0];
+    const float4 g1 = gradLut1024[i1];
+    float4 src = make_float4(g0.x + (g1.x - g0.x) * frac,
+                             g0.y + (g1.y - g0.y) * frac,
+                             g0.z + (g1.z - g0.z) * frac,
+                             (g0.w + (g1.w - g0.w) * frac) * p.opacity);
+
+    const int idx = ly * p.width + lx;
+    if (p.copyMode) {
+        storeRawPx<FMT>(dst, idx, src);
+    } else {
+        const float4 d = loadRawPx<FMT>(dst, idx);
+        const float sa = clamp01f(src.w);
+        const float da = clamp01f(d.w);
+        const float outA = sa + da * (1.0f - sa);
+        float4 out = make_float4(0.0f, 0.0f, 0.0f, outA);
+        if (outA > 1e-6f) {
+            const float invOutA = 1.0f / outA;
+            const float dKeep = da * (1.0f - sa);
+            out.x = (src.x * sa + d.x * dKeep) * invOutA;
+            out.y = (src.y * sa + d.y * dKeep) * invOutA;
+            out.z = (src.z * sa + d.z * dKeep) * invOutA;
+        }
+        storeRawPx<FMT>(dst, idx, out);
+    }
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -1049,6 +1136,23 @@ void launchGradientMap(uint8_t *d_pixels,
     case FmtBGRA16:  gradientMapKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
     case FmtRGBA16F: gradientMapKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
     case FmtRGBA32F: gradientMapKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_gradLut256, lumaR, lumaG, lumaB, nearest); break;
+    default: break;
+    }
+}
+
+void launchGradientFill(uint8_t *d_dst,
+                        const float4 *d_gradLut1024,
+                        const GpuGradientFillParams &params,
+                        cudaStream_t stream)
+{
+    if (params.width <= 0 || params.height <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.width + 15) / 16, (params.height + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   gradientFillKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
+    case FmtBGRA16:  gradientFillKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
+    case FmtRGBA16F: gradientFillKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
+    case FmtRGBA32F: gradientFillKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
     default: break;
     }
 }

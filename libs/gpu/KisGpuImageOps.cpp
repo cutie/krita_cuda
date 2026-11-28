@@ -1182,3 +1182,75 @@ bool KisGpuImageOps::applyGradientMap(KisPaintDeviceSP device,
     }
     return true;
 }
+
+bool KisGpuImageOps::applyGradientFill(KisPaintDeviceSP device,
+                                       const QRect &applyRect,
+                                       const QPointF &start,
+                                       const QPointF &end,
+                                       int shape,
+                                       int repeat,
+                                       bool reverse,
+                                       bool copyMode,
+                                       float opacity,
+                                       const float *rgbaLut1024x4)
+{
+    if (!device || applyRect.isEmpty() || !rgbaLut1024x4 || !KisCudaContext::instance()->isAvailable()) return false;
+    if (shape < 0 || shape > 5) return false;
+    const int64_t nPixels = int64_t(applyRect.width()) * int64_t(applyRect.height());
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t rawBytes = size_t(nPixels) * size_t(bpp);
+    const size_t lutBytes = 1024 * sizeof(float4);
+    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+    uint8_t *d_dst = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    float4 *d_lut = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->wH, pool->capWH, lutBytes));
+    if (!staging || !d_dst || !d_lut) return false;
+
+    if (!copyMode) {
+        parallelReadBytes(device, staging, applyRect, bpp);
+        cudaMemcpyAsync(d_dst, staging, rawBytes, cudaMemcpyHostToDevice, st);
+    }
+    cudaMemcpyAsync(d_lut, rgbaLut1024x4, lutBytes, cudaMemcpyHostToDevice, st);
+
+    KisCuda::GpuGradientFillParams p{};
+    p.colorFmt = cudaFmt;
+    p.originX = applyRect.x();
+    p.originY = applyRect.y();
+    p.width = applyRect.width();
+    p.height = applyRect.height();
+    p.shape = shape;
+    p.repeat = repeat;
+    p.reverse = reverse ? 1 : 0;
+    p.copyMode = copyMode ? 1 : 0;
+    p.opacity = opacity;
+    p.startX = float(start.x());
+    p.startY = float(start.y());
+    p.endX = float(end.x());
+    p.endY = float(end.y());
+
+    KisCuda::launchGradientFill(d_dst, d_lut, p, st);
+    cudaMemcpyAsync(staging, d_dst, rawBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, applyRect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("GRADIENT_FILL_GPU shape=%d rect=%dx%d ms=%.2fms",
+                            shape, applyRect.width(), applyRect.height(), tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}

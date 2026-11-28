@@ -186,6 +186,28 @@ void launchGradientMap(uint8_t *d_pixels,
                        int nearest,
                        cudaStream_t stream);
 
+struct GpuGradientFillParams {
+    int colorFmt;    // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
+    int originX;
+    int originY;
+    int width;
+    int height;
+    int shape;       // 0=Linear, 1=BiLinear, 2=Radial, 3=Square, 4=Conical, 5=ConicalSym
+    int repeat;      // 0=None, 1=Forwards, 2=Alternate
+    int reverse;     // 0 or 1
+    int copyMode;    // 1=COMPOSITE_COPY, 0=COMPOSITE_OVER
+    float opacity;   // 0..1
+    float startX;
+    float startY;
+    float endX;
+    float endY;
+};
+
+void launchGradientFill(uint8_t *d_dst,
+                        const float4 *d_gradLut1024,
+                        const GpuGradientFillParams &params,
+                        cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H
