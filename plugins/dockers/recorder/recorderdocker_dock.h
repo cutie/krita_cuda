@@ -23,6 +23,12 @@ struct RecorderExportSettings;
 class RecorderDockerDock : public QDockWidget, public KoCanvasObserverBase
 {
     Q_OBJECT
+    Q_PROPERTY(QString snapshotDirectory READ snapshotDirectory WRITE setSnapshotDirectory)
+    Q_PROPERTY(QString currentOutputDirectory READ currentOutputDirectory)
+    Q_PROPERTY(QString currentPrefix READ currentPrefix WRITE setCustomPrefix)
+    Q_PROPERTY(bool isRecording READ isRecording)
+    Q_PROPERTY(int frameCount READ frameCount)
+
 public:
     RecorderDockerDock();
     ~RecorderDockerDock();
@@ -33,7 +39,35 @@ public:
     void setCanvas(KoCanvasBase *canvas) override;
     void unsetCanvas() override;
 
+    // Public API for Python (PyQt / gumdrops_sync)
+    Q_INVOKABLE void setSnapshotDirectory(const QString &dir);
+    Q_INVOKABLE QString snapshotDirectory() const;
+
+    Q_INVOKABLE void setCustomPrefix(const QString &prefix);
+    Q_INVOKABLE QString customPrefix() const;
+
+    Q_INVOKABLE QString currentPrefix() const;
+    Q_INVOKABLE QString currentOutputDirectory() const;
+
+    Q_INVOKABLE bool isRecording() const;
+    Q_INVOKABLE bool startRecording();
+    Q_INVOKABLE bool stopRecording();
+
+    Q_INVOKABLE int frameCount() const;
+    Q_INVOKABLE QString lastFramePath() const;
+
+    Q_INVOKABLE void resyncWriterSettings();
+
+Q_SIGNALS:
+    void frameRecorded(int index, const QString &filePath);
+    void recordingStarted(const QString &outputDirectory);
+    void recordingStopped(const QString &outputDirectory);
+    void recordingStateChanged(bool isRecording);
+
 private Q_SLOTS:
+    void onFrameCaptured(int index);
+    void onDocumentSaved(const QString &filePath);
+    void onSnapshotDirectoryEdited();
     void onMainWindowIsBeingCreated(KisMainWindow *window);
 
     void onRecordIsolateLayerModeToggled(bool checked);

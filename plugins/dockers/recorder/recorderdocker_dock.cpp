@@ -34,6 +34,7 @@
 #include <QMessageBox>
 #include <QTimer>
 #include <QRegularExpression>
+#include <QDateTime>
 
 #ifdef Q_OS_ANDROID
 #include <QDir>
@@ -77,6 +78,7 @@ public:
 
     QString snapshotDirectory;
     QString prefix;
+    QString customPrefix;
     QString outputDirectory;
     double captureInterval = 0.;
     RecorderFormat format = RecorderFormat::JPEG;
@@ -249,8 +251,61 @@ public:
 
     QString getPrefix()
     {
-        return !canvas ? ""
-               : canvas->imageView()->document()->documentInfo()->aboutInfo("creation-date").remove(QRegularExpression("[^0-9]"));
+        if (!canvas) return "";
+        if (!customPrefix.isEmpty()) {
+            return customPrefix;
+        }
+
+        KisDocument *document = canvas->imageView()->document();
+        if (!document) return "";
+
+        KoDocumentInfo *docInfo = document->documentInfo();
+        if (!docInfo) return "";
+
+        // 1. Check for sync plugin / document UUID
+        QString uuid = docInfo->aboutInfo("uuid").trimmed();
+        if (!uuid.isEmpty()) {
+            QString cleanUuid = uuid;
+            cleanUuid.remove(QRegularExpression("[^a-zA-Z0-9\\-_]"));
+            if (!cleanUuid.isEmpty()) {
+                return cleanUuid;
+            }
+        }
+
+        // 2. Check for explicit recorder-prefix in document info
+        QString recPrefix = docInfo->aboutInfo("recorder-prefix").trimmed();
+        if (!recPrefix.isEmpty()) {
+            QString cleanPrefix = recPrefix;
+            cleanPrefix.remove(QRegularExpression("[^a-zA-Z0-9\\-_/]"));
+            if (!cleanPrefix.isEmpty()) {
+                return cleanPrefix;
+            }
+        }
+
+        // 3. Check creation-date
+        QString date = docInfo->aboutInfo("creation-date").trimmed();
+        QString cleanDate = date;
+        cleanDate.remove(QRegularExpression("[^0-9]"));
+
+        static const QSet<QString> staleDates = {
+            "20230527171945",
+            "20250122195017",
+            "20250107143134",
+            "20250221200536",
+            "20241223085653",
+            "20260704090210"
+        };
+
+        // If date is empty or matches a known stale template date:
+        // Generate a fresh unique timestamp and persist it back to the document!
+        if (cleanDate.isEmpty() || staleDates.contains(cleanDate)) {
+            QDateTime now = QDateTime::currentDateTime();
+            QString newIso = now.toString(Qt::ISODate);
+            cleanDate = now.toString("yyyyMMddhhmmss");
+            docInfo->setAboutInfo("creation-date", newIso);
+        }
+
+        return cleanDate;
     }
 
     void updateComboResolution(quint32 width, quint32 height)
@@ -431,6 +486,9 @@ RecorderDockerDock::RecorderDockerDock()
     d->updateThreadUi();
 
     d->ui->editDirectory->setText(d->snapshotDirectory);
+    d->ui->editDirectory->setReadOnly(false);
+    connect(d->ui->editDirectory, SIGNAL(editingFinished()), this, SLOT(onSnapshotDirectoryEdited()));
+    connect(d->ui->editDirectory, SIGNAL(textChanged(QString)), this, SLOT(onSnapshotDirectoryEdited()));
     d->ui->spinQuality->setValue(d->quality);
     d->ui->spinThreads->setValue(d->writer.recorderThreads.get());
     d->ui->comboResolution->setCurrentIndex(d->resolution);
@@ -469,6 +527,7 @@ RecorderDockerDock::RecorderDockerDock()
     connect(&d->writer.recorderThreads, SIGNAL(notifyInUseChange(bool)), this, SLOT(onUpdateRecIndicator()));
     connect(&d->writer, SIGNAL(started()), this, SLOT(onWriterStarted()));
     connect(&d->writer, SIGNAL(stopped()), this, SLOT(onWriterStopped()));
+    connect(&d->writer, SIGNAL(frameCaptured(int)), this, SLOT(onFrameCaptured(int)));
     connect(&d->writer, SIGNAL(frameWriteFailed()), this, SLOT(onWriterFrameWriteFailed()));
     connect(&d->writer, SIGNAL(recorderStopWarning()), this, SLOT(onRecorderStopWarning()));
     connect(&d->writer, SIGNAL(lowPerformanceWarning()), this, SLOT(onLowPerformanceWarning()));
@@ -514,6 +573,9 @@ void RecorderDockerDock::setCanvas(KoCanvasBase* canvas)
     KisDocument *document = d->canvas->imageView()->document();
     d->updateComboResolution(document->image()->width(), document->image()->height());
 
+    d->customPrefix.clear();
+    connect(document, SIGNAL(sigSavingFinished(QString)), this, SLOT(onDocumentSaved(QString)), Qt::UniqueConnection);
+
     d->prefix = d->getPrefix();
     bool wasToggled = false;
     if (d->recordAutomatically && !d->snapshotDirectory.isEmpty()
@@ -539,6 +601,7 @@ void RecorderDockerDock::unsetCanvas()
     d->writer.stop();
     d->writer.setCanvas(nullptr);
     d->canvas = nullptr;
+    d->customPrefix.clear();
     d->enabledIds.clear();
 }
 
@@ -736,11 +799,15 @@ void RecorderDockerDock::onThreadsChanged(int threads)
 void RecorderDockerDock::onWriterStarted()
 {
     d->updateRecordStatus(true);
+    Q_EMIT recordingStarted(d->outputDirectory);
+    Q_EMIT recordingStateChanged(true);
 }
 
 void RecorderDockerDock::onWriterStopped()
 {
     d->updateRecordStatus(false);
+    Q_EMIT recordingStopped(d->outputDirectory);
+    Q_EMIT recordingStateChanged(false);
 }
 
 void RecorderDockerDock::onUpdateRecIndicator()
@@ -881,3 +948,109 @@ void RecorderDockerInternalSnapshotsMover::moveFromInternalSnapshotDirectory(con
     }
 }
 #endif
+
+void RecorderDockerDock::onFrameCaptured(int index)
+{
+    const QString fileName = QString("%1").arg(index, 7, 10, QLatin1Char('0'));
+    const QString filePath = QString("%1%2.%3").arg(d->outputDirectory, fileName,
+                                                    RecorderFormatInfo::fileExtension(d->format));
+    Q_EMIT frameRecorded(index, filePath);
+}
+
+void RecorderDockerDock::onDocumentSaved(const QString &filePath)
+{
+    Q_UNUSED(filePath);
+    if (!d->canvas) return;
+    d->prefix = d->getPrefix();
+    d->updateWriterSettings();
+}
+
+void RecorderDockerDock::onSnapshotDirectoryEdited()
+{
+    QString newDir = d->ui->editDirectory->text().trimmed();
+    if (!newDir.isEmpty() && newDir != d->snapshotDirectory) {
+        d->snapshotDirectory = newDir;
+        RecorderConfig(false).setSnapshotDirectory(newDir);
+        d->loadSettings();
+        d->prefix = d->getPrefix();
+        d->updateWriterSettings();
+    }
+}
+
+void RecorderDockerDock::setSnapshotDirectory(const QString &directory)
+{
+    if (directory.isEmpty()) return;
+    d->ui->editDirectory->setText(directory);
+    d->snapshotDirectory = directory;
+    RecorderConfig(false).setSnapshotDirectory(directory);
+    d->loadSettings();
+    d->prefix = d->getPrefix();
+    d->updateWriterSettings();
+}
+
+QString RecorderDockerDock::snapshotDirectory() const
+{
+    return d->snapshotDirectory;
+}
+
+void RecorderDockerDock::setCustomPrefix(const QString &prefix)
+{
+    d->customPrefix = prefix.trimmed();
+    d->prefix = d->getPrefix();
+    d->updateWriterSettings();
+}
+
+QString RecorderDockerDock::customPrefix() const
+{
+    return d->customPrefix;
+}
+
+QString RecorderDockerDock::currentPrefix() const
+{
+    return d->prefix;
+}
+
+QString RecorderDockerDock::currentOutputDirectory() const
+{
+    return d->outputDirectory;
+}
+
+bool RecorderDockerDock::isRecording() const
+{
+    if (!d->canvas) return false;
+    KisDocument *document = d->canvas->imageView()->document();
+    if (!document) return false;
+    return d->enabledIds.value(document->linkedResourcesStorageId(), false) && d->recordToggleAction->isChecked();
+}
+
+bool RecorderDockerDock::startRecording()
+{
+    if (!d->canvas || !d->canRecord()) return false;
+    return onRecordButtonToggled(true);
+}
+
+bool RecorderDockerDock::stopRecording()
+{
+    if (!d->canvas) return false;
+    return onRecordButtonToggled(false);
+}
+
+int RecorderDockerDock::frameCount() const
+{
+    return d->writer.currentPartIndex();
+}
+
+QString RecorderDockerDock::lastFramePath() const
+{
+    int idx = d->writer.currentPartIndex();
+    if (idx < 0 || d->outputDirectory.isEmpty()) return QString();
+    const QString fileName = QString("%1").arg(idx, 7, 10, QLatin1Char('0'));
+    return QString("%1%2.%3").arg(d->outputDirectory, fileName,
+                                  RecorderFormatInfo::fileExtension(d->format));
+}
+
+void RecorderDockerDock::resyncWriterSettings()
+{
+    d->prefix = d->getPrefix();
+    d->updateWriterSettings();
+}

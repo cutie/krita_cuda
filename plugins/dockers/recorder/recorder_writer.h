@@ -135,12 +135,14 @@ public:
     // serialized! At the time of writing, this is accomplished by only calling
     // this while the capture mutex is held.
     int incrementAndGetIndex();
+    int currentPartIndex() const;
 
     QMutex *captureMutex();
 
 Q_SIGNALS:
     void started();
     void stopped();
+    void frameCaptured(int index);
     void frameWriteFailed();
     void lowPerformanceWarning();
     void recorderStopWarning();

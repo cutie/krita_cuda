@@ -625,6 +625,11 @@ int RecorderWriterManager::incrementAndGetIndex()
     return ++d->partIndex;
 }
 
+int RecorderWriterManager::currentPartIndex() const
+{
+    return d->partIndex;
+}
+
 QMutex *RecorderWriterManager::captureMutex()
 {
     return &d->captureMutex;
@@ -677,6 +682,8 @@ void RecorderWriterManager::onCapturingDone(int workerId, int status)
     if (status == RecorderWriter::STATUS_ERROR) {
         stop();
         Q_EMIT frameWriteFailed();
+    } else if (status == RecorderWriter::STATUS_OK) {
+        Q_EMIT frameCaptured(d->partIndex);
     }
 }
 
