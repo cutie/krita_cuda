@@ -13,6 +13,7 @@
 #include <KoColorSpaceMaths.h>
 #include <KoConfig.h>
 #include <KoUpdater.h>
+#include <KisGpuMergeHook.h>
 
 #include "kis_progress_update_helper.h"
 #include <kis_paint_device.h>
@@ -96,6 +97,10 @@ void KisFilterColorToAlpha::processImpl(KisPaintDeviceSP device,
 {
     Q_ASSERT(device != 0);
     KIS_SAFE_ASSERT_RECOVER_RETURN(config);
+
+    if (KisGpuMergeHook::tryApplyColorFilter(device.data(), rect, QStringLiteral("colortoalpha"), config.data())) {
+        return;
+    }
 
     QVariant value;
     QColor cTA = (config->getProperty("targetcolor", value)) ? value.value<QColor>() : QColor(255, 255, 255);

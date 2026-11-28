@@ -10,6 +10,7 @@
 
 #include <KoColorSpaceRegistry.h>
 #include <filter/kis_filter_configuration.h>
+#include <kis_convolution_kernel.h>
 #include <kis_gaussian_kernel.h>
 #include <kis_paint_device.h>
 
@@ -262,6 +263,42 @@ private Q_SLOTS:
         t.restart();
         QVERIFY(KisGpuImageOps::transformDeviceWarp(bigDev, warpDst, 1, origPts, dstPts, 1.0, QRect(0, 0, 5000, 5000)));
         qInfo() << "[GPU MLS Warp 5000x5000]" << "first=" << warpFirstMs << "ms cachedInteractive=" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 3x3 Sharpen Convolution
+        Eigen::Matrix<qreal, Eigen::Dynamic, Eigen::Dynamic> sharpenMat(3, 3);
+        sharpenMat << 0, -1, 0,
+                     -1,  5, -1,
+                      0, -1, 0;
+        KisConvolutionKernelSP sharpK = KisConvolutionKernel::fromMatrix(sharpenMat, 0.0, 1.0);
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyConvolution2D(bigDev, bigDev, QPoint(0, 0), QPoint(0, 0), QSize(5000, 5000), sharpK.data(), QBitArray()));
+        qInfo() << "[GPU 2D Conv Sharpen 3x3 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Pixelize (16x16)
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyPixelize(bigDev, QRect(0, 0, 5000, 5000), 16, 16));
+        qInfo() << "[GPU Pixelize 16x16 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Color to Alpha + Posterize + Levels Lightness
+        KisFilterConfigurationSP c2aCfg = new KisFilterConfiguration(QStringLiteral("colortoalpha"), 1, nullptr);
+        c2aCfg->setProperty("targetcolor", QVariant::fromValue(KoColor(Qt::white, cs)));
+        c2aCfg->setProperty("threshold", 100);
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("colortoalpha"), c2aCfg));
+        qInfo() << "[GPU Color to Alpha 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        KisFilterConfigurationSP postCfg = new KisFilterConfiguration(QStringLiteral("posterize"), 1, nullptr);
+        postCfg->setProperty("steps", 8);
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("posterize"), postCfg));
+        qInfo() << "[GPU Posterize 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        KisFilterConfigurationSP lvlCfg = new KisFilterConfiguration(QStringLiteral("levels"), 2, nullptr);
+        lvlCfg->setProperty("mode", QStringLiteral("lightness"));
+        lvlCfg->setProperty("lightness", QStringLiteral("0.1;0.9;1.2;0.0;1.0"));
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("levels"), lvlCfg));
+        qInfo() << "[GPU Levels Lightness 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 };
 

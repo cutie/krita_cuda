@@ -414,6 +414,45 @@ __global__ void colorFilterKernel(uint8_t *pixels, int count, GpuColorFilterPara
         const float luma = p.lumaR * c.x + p.lumaG * c.y + p.lumaB * c.z;
         const float v = (luma >= p.p0) ? 1.0f : 0.0f;
         c.x = c.y = c.z = v;
+    } else if (p.op == ColorFilterPosterize) {
+        const float steps = fmaxf(1.0f, p.p0);
+        const float step = 1.0f / steps;
+        c.x = clamp01f(floorf(c.x * steps + 0.5f) * step);
+        c.y = clamp01f(floorf(c.y * steps + 0.5f) * step);
+        c.z = clamp01f(floorf(c.z * steps + 0.5f) * step);
+    } else if (p.op == ColorFilterAscCdl) {
+        c.x = powf(fmaxf(0.0f, c.x * p.cbShadows[0] + p.cbMidtones[0]), p.cbHighlights[0]);
+        c.y = powf(fmaxf(0.0f, c.y * p.cbShadows[1] + p.cbMidtones[1]), p.cbHighlights[1]);
+        c.z = powf(fmaxf(0.0f, c.z * p.cbShadows[2] + p.cbMidtones[2]), p.cbHighlights[2]);
+    } else if (p.op == ColorFilterNormalize) {
+        float nx = c.x * 2.0f - 1.0f;
+        float ny = c.y * 2.0f - 1.0f;
+        float nz = c.z * 2.0f - 1.0f;
+        const float len = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (len > 1e-7f) {
+            const float inv = 1.0f / len;
+            c.x = nx * inv * 0.5f + 0.5f;
+            c.y = ny * inv * 0.5f + 0.5f;
+            c.z = nz * inv * 0.5f + 0.5f;
+        }
+    } else if (p.op == ColorFilterColorToAlpha) {
+        // Base color in cbShadows[0..2], threshold in p0 (0..1)
+        const float br = p.cbShadows[0];
+        const float bg = p.cbShadows[1];
+        const float bb = p.cbShadows[2];
+        const float dr = fabsf(c.x - br);
+        const float dg = fabsf(c.y - bg);
+        const float db = fabsf(c.z - bb);
+        const float diff = fmaxf(dr, fmaxf(dg, db));
+        const float thr = fmaxf(1e-5f, p.p0);
+        const float newA = (diff >= thr) ? 1.0f : (diff / thr);
+        if (newA < c.w) c.w = newA;
+        if (newA > 1e-6f) {
+            const float invA = 1.0f / newA;
+            c.x = clamp01f((c.x - br) * invA + br);
+            c.y = clamp01f((c.y - bg) * invA + bg);
+            c.z = clamp01f((c.z - bb) * invA + bb);
+        }
     }
     storeRawPx<FMT>(pixels, i, c);
 }
@@ -613,6 +652,117 @@ __global__ void warpTransformKernel(cudaTextureObject_t srcPremulTex,
     storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
 }
 
+__global__ void convolution2DKernel(const float4 *src,
+                                    float4 *dst,
+                                    int srcW,
+                                    int srcH,
+                                    int dstW,
+                                    int dstH,
+                                    int kW,
+                                    int kH,
+                                    const float *kernel,
+                                    float invFactor,
+                                    float offset)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dstW || y >= dstH) return;
+
+    const int halfW = kW / 2;
+    const int halfH = kH / 2;
+    const int sx = x + halfW;
+    const int sy = y + halfH;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int ky = 0; ky < kH; ++ky) {
+        const int cy = max(0, min(srcH - 1, sy + ky - halfH));
+        const float4 *sRow = src + size_t(cy) * size_t(srcW);
+        const float *kRow = kernel + ky * kW;
+        for (int kx = 0; kx < kW; ++kx) {
+            const int cx = max(0, min(srcW - 1, sx + kx - halfW));
+            const float w = kRow[kx];
+            if (w != 0.0f) {
+                const float4 p = sRow[cx];
+                acc.x += p.x * w;
+                acc.y += p.y * w;
+                acc.z += p.z * w;
+                acc.w += p.w * w;
+            }
+        }
+    }
+    const float4 center = src[size_t(sy) * size_t(srcW) + size_t(sx)];
+    const float a = clamp01f(acc.w * invFactor);
+    dst[size_t(y) * size_t(dstW) + size_t(x)] = make_float4(
+        acc.x * invFactor + offset * center.w,
+        acc.y * invFactor + offset * center.w,
+        acc.z * invFactor + offset * center.w,
+        a);
+}
+
+template<int FMT>
+__global__ void pixelizeKernel(const uint8_t *src,
+                               uint8_t *dst,
+                               int srcOriginX,
+                               int srcOriginY,
+                               int srcW,
+                               int srcH,
+                               int dstOriginX,
+                               int dstOriginY,
+                               int dstW,
+                               int dstH,
+                               int cellW,
+                               int cellH)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= dstW || ly >= dstH) return;
+
+    const int wx = dstOriginX + lx;
+    const int wy = dstOriginY + ly;
+    // Floor-divide to cell origin
+    const int cx = (wx >= 0 ? (wx / cellW) : ((wx - cellW + 1) / cellW)) * cellW;
+    const int cy = (wy >= 0 ? (wy / cellH) : ((wy - cellH + 1) / cellH)) * cellH;
+
+    const int x0 = max(0, cx - srcOriginX);
+    const int y0 = max(0, cy - srcOriginY);
+    const int x1 = min(srcW, cx + cellW - srcOriginX);
+    const int y1 = min(srcH, cy + cellH - srcOriginY);
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    int count = 0;
+    for (int py = y0; py < y1; ++py) {
+        for (int px = x0; px < x1; ++px) {
+            const float4 c = loadRawPx<FMT>(src, py * srcW + px);
+            acc.x += c.x * c.w;
+            acc.y += c.y * c.w;
+            acc.z += c.z * c.w;
+            acc.w += c.w;
+            ++count;
+        }
+    }
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (count > 0 && acc.w > 1e-6f) {
+        const float invW = 1.0f / acc.w;
+        out = make_float4(acc.x * invW, acc.y * invW, acc.z * invW, acc.w / float(count));
+    }
+    storeRawPx<FMT>(dst, ly * dstW + lx, out);
+}
+
+template<int FMT>
+__global__ void lightnessLutFilterKernel(uint8_t *pixels, int count, const float *lut256)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float4 c = loadRawPx<FMT>(pixels, i);
+    // Apply lightness transfer in HSL lightness space preserving Hue & Saturation
+    float h, s, l;
+    rgbToHslDev(c.x, c.y, c.z, h, s, l);
+    const float newL = sampleLut256(lut256, l);
+    hslToRgbDev(h, s, newL, c.x, c.y, c.z);
+    storeRawPx<FMT>(pixels, i, c);
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -762,6 +912,71 @@ void launchWarpTransform(cudaTextureObject_t srcPremulTex,
     case FmtRGBA16F:  warpTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtRGBA32F:  warpTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtAlpha8Op: warpTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    default: break;
+    }
+}
+
+void launchConvolution2D(const float4 *d_srcPremul,
+                         float4 *d_dstPremul,
+                         int srcW,
+                         int srcH,
+                         int dstW,
+                         int dstH,
+                         int kW,
+                         int kH,
+                         const float *d_kernel,
+                         float invFactor,
+                         float offset,
+                         cudaStream_t stream)
+{
+    if (dstW <= 0 || dstH <= 0 || kW <= 0 || kH <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((dstW + 15) / 16, (dstH + 15) / 16, 1);
+    convolution2DKernel<<<grid, block, 0, stream>>>(
+        d_srcPremul, d_dstPremul, srcW, srcH, dstW, dstH, kW, kH, d_kernel, invFactor, offset);
+}
+
+void launchPixelize(const uint8_t *d_src,
+                    uint8_t *d_dst,
+                    int srcOriginX,
+                    int srcOriginY,
+                    int srcW,
+                    int srcH,
+                    int dstOriginX,
+                    int dstOriginY,
+                    int dstW,
+                    int dstH,
+                    int cellW,
+                    int cellH,
+                    int colorFmt,
+                    cudaStream_t stream)
+{
+    if (dstW <= 0 || dstH <= 0 || cellW <= 0 || cellH <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((dstW + 15) / 16, (dstH + 15) / 16, 1);
+    switch (colorFmt) {
+    case FmtBGRA8:   pixelizeKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_src, d_dst, srcOriginX, srcOriginY, srcW, srcH, dstOriginX, dstOriginY, dstW, dstH, cellW, cellH); break;
+    case FmtBGRA16:  pixelizeKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_src, d_dst, srcOriginX, srcOriginY, srcW, srcH, dstOriginX, dstOriginY, dstW, dstH, cellW, cellH); break;
+    case FmtRGBA16F: pixelizeKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_src, d_dst, srcOriginX, srcOriginY, srcW, srcH, dstOriginX, dstOriginY, dstW, dstH, cellW, cellH); break;
+    case FmtRGBA32F: pixelizeKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_src, d_dst, srcOriginX, srcOriginY, srcW, srcH, dstOriginX, dstOriginY, dstW, dstH, cellW, cellH); break;
+    default: break;
+    }
+}
+
+void launchLightnessLutFilter(uint8_t *d_pixels,
+                              int count,
+                              int colorFmt,
+                              const float *d_lut256,
+                              cudaStream_t stream)
+{
+    if (count <= 0) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    switch (colorFmt) {
+    case FmtBGRA8:   lightnessLutFilterKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
+    case FmtBGRA16:  lightnessLutFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
+    case FmtRGBA16F: lightnessLutFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
+    case FmtRGBA32F: lightnessLutFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lut256); break;
     default: break;
     }
 }

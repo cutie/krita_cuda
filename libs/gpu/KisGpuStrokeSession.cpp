@@ -359,6 +359,8 @@ public:
         cb.tryApplyGaussianBlur = &GpuSessionRegistry::hookTryApplyGaussianBlur;
         cb.tryApplyColorFilter = &GpuSessionRegistry::hookTryApplyColorFilter;
         cb.tryApplyMotionBlur = &GpuSessionRegistry::hookTryApplyMotionBlur;
+        cb.tryApplyConvolution2D = &GpuSessionRegistry::hookTryApplyConvolution2D;
+        cb.tryApplyPixelize = &GpuSessionRegistry::hookTryApplyPixelize;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -498,6 +500,28 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP(device), rect, angleDegrees, lengthPx, channelFlags);
+    }
+
+    static bool hookTryApplyConvolution2D(KisPaintDevice *src,
+                                          KisPaintDevice *dst,
+                                          const QPoint &srcPos,
+                                          const QPoint &dstPos,
+                                          const QSize &areaSize,
+                                          const KisConvolutionKernel *kernel,
+                                          const QBitArray &channelFlags)
+    {
+        if (!src || !dst || !kernel) return false;
+        return KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP(src), KisPaintDeviceSP(dst),
+                                                  srcPos, dstPos, areaSize, kernel, channelFlags);
+    }
+
+    static bool hookTryApplyPixelize(KisPaintDevice *device,
+                                     const QRect &applyRect,
+                                     int cellW,
+                                     int cellH)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyPixelize(KisPaintDeviceSP(device), applyRect, cellW, cellH);
     }
 };
 

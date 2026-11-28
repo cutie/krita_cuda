@@ -121,4 +121,31 @@ bool tryApplyMotionBlur(KisPaintDevice *device,
     return cb->tryApplyMotionBlur(device, rect, angleDegrees, lengthPx, channelFlags);
 }
 
+bool tryApplyConvolution2D(KisPaintDevice *src,
+                           KisPaintDevice *dst,
+                           const QPoint &srcPos,
+                           const QPoint &dstPos,
+                           const QSize &areaSize,
+                           const KisConvolutionKernel *kernel,
+                           const QBitArray &channelFlags)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyConvolution2D || !src || !dst || !kernel || areaSize.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyConvolution2D(src, dst, srcPos, dstPos, areaSize, kernel, channelFlags);
+}
+
+bool tryApplyPixelize(KisPaintDevice *device,
+                      const QRect &applyRect,
+                      int cellW,
+                      int cellH)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyPixelize || !device || applyRect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyPixelize(device, applyRect, cellW, cellH);
+}
+
 } // namespace KisGpuMergeHook

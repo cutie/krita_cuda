@@ -5,6 +5,7 @@
  */
 
 #include "kis_convolution_painter.h"
+#include "KisGpuMergeHook.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -132,6 +133,11 @@ void KisConvolutionPainter::applyMatrix(const KisConvolutionKernelSP kernel, con
      */
     if (src->defaultBounds()->wrapAroundMode() && src->supportsWraproundMode()) {
         borderOp = BORDER_IGNORE;
+    }
+
+    if (borderOp == BORDER_REPEAT && !selection() && kernel && src && device() &&
+        KisGpuMergeHook::tryApplyConvolution2D(const_cast<KisPaintDevice *>(src.data()), device().data(), srcPos, dstPos, areaSize, kernel.data(), channelFlags())) {
+        return;
     }
 
     // Determine whether we convolve border pixels, or not.

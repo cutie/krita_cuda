@@ -22,6 +22,7 @@
 #include <kpluginfactory.h>
 
 #include <KoUpdater.h>
+#include <KisGpuMergeHook.h>
 
 #include <kis_debug.h>
 #include <KisDocument.h>
@@ -62,6 +63,10 @@ void KisPixelizeFilter::processImpl(KisPaintDeviceSP device,
     KisLodTransformScalar t(device);
     const int pixelWidth = qCeil(t.scale(config ? qMax(1, config->getInt("pixelWidth", 10)) : 10));
     const int pixelHeight = qCeil(t.scale(config ? qMax(1, config->getInt("pixelHeight", 10)) : 10));
+
+    if (KisGpuMergeHook::tryApplyPixelize(device.data(), applyRect, pixelWidth, pixelHeight)) {
+        return;
+    }
 
     const qint32 pixelSize = device->pixelSize();
 

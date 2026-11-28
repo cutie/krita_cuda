@@ -12,6 +12,7 @@
 #include "kritaimage_export.h"
 
 class KoColorSpace;
+class KisConvolutionKernel;
 
 struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
     bool (*tryFastMerge)(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod) = nullptr;
@@ -43,6 +44,17 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                qreal angleDegrees,
                                qreal lengthPx,
                                const QBitArray &channelFlags) = nullptr;
+    bool (*tryApplyConvolution2D)(KisPaintDevice *src,
+                                  KisPaintDevice *dst,
+                                  const QPoint &srcPos,
+                                  const QPoint &dstPos,
+                                  const QSize &areaSize,
+                                  const KisConvolutionKernel *kernel,
+                                  const QBitArray &channelFlags) = nullptr;
+    bool (*tryApplyPixelize)(KisPaintDevice *device,
+                             const QRect &applyRect,
+                             int cellW,
+                             int cellH) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -77,6 +89,17 @@ KRITAIMAGE_EXPORT bool tryApplyMotionBlur(KisPaintDevice *device,
                                           qreal angleDegrees,
                                           qreal lengthPx,
                                           const QBitArray &channelFlags);
+KRITAIMAGE_EXPORT bool tryApplyConvolution2D(KisPaintDevice *src,
+                                             KisPaintDevice *dst,
+                                             const QPoint &srcPos,
+                                             const QPoint &dstPos,
+                                             const QSize &areaSize,
+                                             const KisConvolutionKernel *kernel,
+                                             const QBitArray &channelFlags);
+KRITAIMAGE_EXPORT bool tryApplyPixelize(KisPaintDevice *device,
+                                        const QRect &applyRect,
+                                        int cellW,
+                                        int cellH);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

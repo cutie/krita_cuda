@@ -68,7 +68,11 @@ enum GpuColorFilterOp : int {
     ColorFilterInvert = 1,       // RGB Invert
     ColorFilterDesaturate = 2,   // 6 desaturation modes
     ColorFilterColorBalance = 3, // Shadows / Midtones / Highlights + preserve luminosity
-    ColorFilterThreshold = 4     // Binary luma threshold
+    ColorFilterThreshold = 4,    // Binary luma threshold
+    ColorFilterPosterize = 5,    // Steps quantization
+    ColorFilterAscCdl = 6,       // Slope, Offset, Power
+    ColorFilterNormalize = 7,    // Normal map unit-vector normalize
+    ColorFilterColorToAlpha = 8  // Color to Alpha (lineart extraction)
 };
 
 struct GpuColorFilterParams {
@@ -136,6 +140,40 @@ void launchWarpTransform(cudaTextureObject_t srcPremulTex,
                          uint8_t *d_dst,
                          const GpuWarpParams &params,
                          cudaStream_t stream);
+
+void launchConvolution2D(const float4 *d_srcPremul,
+                         float4 *d_dstPremul,
+                         int srcW,
+                         int srcH,
+                         int dstW,
+                         int dstH,
+                         int kW,
+                         int kH,
+                         const float *d_kernel,
+                         float invFactor,
+                         float offset,
+                         cudaStream_t stream);
+
+void launchPixelize(const uint8_t *d_src,
+                    uint8_t *d_dst,
+                    int srcOriginX,
+                    int srcOriginY,
+                    int srcW,
+                    int srcH,
+                    int dstOriginX,
+                    int dstOriginY,
+                    int dstW,
+                    int dstH,
+                    int cellW,
+                    int cellH,
+                    int colorFmt,
+                    cudaStream_t stream);
+
+void launchLightnessLutFilter(uint8_t *d_pixels,
+                              int count,
+                              int colorFmt,
+                              const float *d_lut256,
+                              cudaStream_t stream);
 
 } // namespace KisCuda
 

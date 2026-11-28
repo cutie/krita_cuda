@@ -64,6 +64,26 @@ public:
                                 qreal angleDegrees,
                                 qreal lengthPx,
                                 const QBitArray &channelFlags);
+
+    /**
+     * CUDA-accelerated general 2D spatial convolution (up to 15x15 odd kernels).
+     * Accelerates Sharpen, Mean Removal, Emboss, Edge Detection (Sobel/Prewitt), Simple Blur, etc.
+     */
+    static bool applyConvolution2D(KisPaintDeviceSP src,
+                                   KisPaintDeviceSP dst,
+                                   const QPoint &srcPos,
+                                   const QPoint &dstPos,
+                                   const QSize &areaSize,
+                                   const KisConvolutionKernel *kernel,
+                                   const QBitArray &channelFlags);
+
+    /**
+     * CUDA-accelerated Pixelize block-averaging filter.
+     */
+    static bool applyPixelize(KisPaintDeviceSP device,
+                              const QRect &applyRect,
+                              int cellW,
+                              int cellH);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H
