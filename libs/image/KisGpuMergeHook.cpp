@@ -83,4 +83,17 @@ bool tryStampDab(KisPaintDevice *targetDevice,
                            compositeOpId);
 }
 
+bool tryApplyGaussianBlur(KisPaintDevice *device,
+                          const QRect &rect,
+                          qreal xRadius,
+                          qreal yRadius,
+                          const QBitArray &channelFlags)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyGaussianBlur || !device || rect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyGaussianBlur(device, rect, xRadius, yRadius, channelFlags);
+}
+
 } // namespace KisGpuMergeHook

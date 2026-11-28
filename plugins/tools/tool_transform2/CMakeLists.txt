@@ -40,6 +40,11 @@ target_link_libraries(kritatooltransform_static
     kritaui
 )
 
+if (TARGET kritagpu)
+  target_link_libraries(kritatooltransform_static PUBLIC kritagpu)
+  target_compile_definitions(kritatooltransform_static PRIVATE HAVE_KRITA_CUDA_CANVAS)
+endif()
+
 if (NOT GSL_FOUND)
   message (WARNING "KRITA WARNING! No GNU Scientific Library was found! Krita's Transform Tool will not be able to scale the image with handles. Please install GSL library.")
 else ()

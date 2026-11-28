@@ -1,0 +1,173 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include <QtTest>
+#include <QElapsedTimer>
+#include <QImage>
+#include <QPainter>
+#include <QTransform>
+#include <cmath>
+
+#include <KoColorSpaceRegistry.h>
+#include <kis_gaussian_kernel.h>
+#include <kis_paint_device.h>
+
+#include "KisGpuImageOps.h"
+#include "KisCudaContext.h"
+
+class KisGpuImageOpsTest : public QObject
+{
+    Q_OBJECT
+
+private Q_SLOTS:
+    void testProjectiveTransformAccuracyAndSpeed()
+    {
+        QVERIFY(KisCudaContext::instance()->isAvailable());
+
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisPaintDeviceSP src = new KisPaintDevice(cs);
+        KisPaintDeviceSP dst = new KisPaintDevice(cs);
+
+        // Paint a colorful geometric pattern on 512x512
+        QImage img(512, 512, QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        {
+            QPainter p(&img);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.fillRect(64, 64, 384, 384, QColor(40, 120, 220, 255));
+            p.fillRect(160, 160, 192, 192, QColor(240, 180, 30, 200));
+            p.setPen(QPen(QColor(255, 40, 80, 255), 8));
+            p.drawEllipse(128, 128, 256, 256);
+        }
+        src->convertFromQImage(img, nullptr);
+
+        // 1. Identity transform should reproduce exact pixels
+        QTransform identity;
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(src, dst, identity, QRect(0, 0, 512, 512), false));
+
+        QImage dstImg = dst->convertToQImage(nullptr, 0, 0, 512, 512);
+        int maxDiff = 0;
+        for (int y = 0; y < 512; ++y) {
+            const QRgb *s = reinterpret_cast<const QRgb *>(img.constScanLine(y));
+            const QRgb *d = reinterpret_cast<const QRgb *>(dstImg.constScanLine(y));
+            for (int x = 0; x < 512; ++x) {
+                maxDiff = qMax(maxDiff, std::abs(qRed(s[x]) - qRed(d[x])));
+                maxDiff = qMax(maxDiff, std::abs(qGreen(s[x]) - qGreen(d[x])));
+                maxDiff = qMax(maxDiff, std::abs(qBlue(s[x]) - qBlue(d[x])));
+                maxDiff = qMax(maxDiff, std::abs(qAlpha(s[x]) - qAlpha(d[x])));
+            }
+        }
+        QVERIFY2(maxDiff <= 1, qPrintable(QString("Identity transform maxDiff=%1").arg(maxDiff)));
+
+        // 2. Rotation + Scale + Translation
+        QTransform rotScale;
+        rotScale.translate(256, 256);
+        rotScale.rotate(23.5);
+        rotScale.scale(1.15, 0.9);
+        rotScale.translate(-256, -256);
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(src, dst, rotScale, QRect(0, 0, 512, 512), false));
+        QVERIFY(!dst->exactBounds().isEmpty());
+
+        // 3. 5000x5000 interactive transform benchmark (first call uploads, subsequent calls reuse VRAM cache!)
+        KisPaintDeviceSP bigSrc = new KisPaintDevice(cs);
+        KisPaintDeviceSP bigDst = new KisPaintDevice(cs);
+        const QRect bigRect(0, 0, 5000, 5000);
+        {
+            QVector<quint8> row(5000 * 4);
+            for (int x = 0; x < 5000; ++x) {
+                row[x * 4 + 0] = quint8(x & 255);
+                row[x * 4 + 1] = quint8((x >> 3) & 255);
+                row[x * 4 + 2] = 180;
+                row[x * 4 + 3] = 255;
+            }
+            for (int y = 0; y < 5000; y += 50) {
+                bigSrc->writeBytes(row.constData(), 0, y, 5000, 1);
+            }
+            bigSrc->fill(0, 0, 5000, 5000, KoColor(QColor(80, 140, 200, 255), cs).data());
+        }
+
+        QElapsedTimer t;
+        t.start();
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(bigSrc, bigDst, rotScale, bigRect, false));
+        const double firstMs = t.nsecsElapsed() * 1e-6;
+
+        // Interactive drag frames (same srcDevice, changing angle)
+        double sumMs = 0.0;
+        const int iters = 5;
+        for (int i = 0; i < iters; ++i) {
+            QTransform drag;
+            drag.translate(2500, 2500);
+            drag.rotate(10.0 + i * 3.0);
+            drag.scale(1.05, 1.05);
+            drag.translate(-2500, -2500);
+            t.restart();
+            QVERIFY(KisGpuImageOps::transformDeviceProjective(bigSrc, bigDst, drag, bigRect, false));
+            sumMs += t.nsecsElapsed() * 1e-6;
+        }
+        qInfo() << "[GPU Transform 5000x5000]"
+                << "firstCall(incl upload)=" << firstMs << "ms"
+                << "cachedInteractiveAvg=" << (sumMs / iters) << "ms";
+    }
+
+    void testGaussianBlurAccuracyAndSpeed()
+    {
+        QVERIFY(KisCudaContext::instance()->isAvailable());
+
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisPaintDeviceSP gpuDev = new KisPaintDevice(cs);
+        KisPaintDeviceSP refDev = new KisPaintDevice(cs);
+
+        // 512x512 test image with sharp edges + alpha
+        QImage img(512, 512, QImage::Format_ARGB32);
+        img.fill(QColor(20, 40, 60, 255));
+        {
+            QPainter p(&img);
+            p.fillRect(128, 128, 256, 256, QColor(240, 120, 40, 255));
+            p.fillRect(200, 200, 112, 112, QColor(30, 220, 180, 255));
+        }
+        gpuDev->convertFromQImage(img, nullptr);
+        refDev->convertFromQImage(img, nullptr);
+
+        // Run GPU blur directly
+        QVERIFY(KisGpuImageOps::applyGaussianBlur(gpuDev, QRect(0, 0, 512, 512), 10.0, 10.0, QBitArray()));
+
+        // Run via KisGaussianKernel::applyGaussian (hits KisGpuMergeHook!)
+        KisGaussianKernel::applyGaussian(refDev, QRect(0, 0, 512, 512), 10.0, 10.0, QBitArray(), nullptr, false);
+
+        QImage gpuImg = gpuDev->convertToQImage(nullptr, 0, 0, 512, 512);
+        QImage refImg = refDev->convertToQImage(nullptr, 0, 0, 512, 512);
+
+        // Verify hooked KisGaussianKernel::applyGaussian matches direct GPU call identically
+        int maxHookDiff = 0;
+        for (int y = 0; y < 512; ++y) {
+            const QRgb *g = reinterpret_cast<const QRgb *>(gpuImg.constScanLine(y));
+            const QRgb *r = reinterpret_cast<const QRgb *>(refImg.constScanLine(y));
+            for (int x = 0; x < 512; ++x) {
+                maxHookDiff = qMax(maxHookDiff, std::abs(qRed(g[x]) - qRed(r[x])));
+                maxHookDiff = qMax(maxHookDiff, std::abs(qGreen(g[x]) - qGreen(r[x])));
+                maxHookDiff = qMax(maxHookDiff, std::abs(qBlue(g[x]) - qBlue(r[x])));
+                maxHookDiff = qMax(maxHookDiff, std::abs(qAlpha(g[x]) - qAlpha(r[x])));
+            }
+        }
+        QCOMPARE(maxHookDiff, 0);
+
+        // Verify blur actually smoothed the sharp step at x=128 (pixel at 128 should be ~midpoint between 20 and 240)
+        const QRgb edgePx = gpuImg.pixel(128, 256);
+        QVERIFY2(qRed(edgePx) > 80 && qRed(edgePx) < 180,
+                 qPrintable(QString("Expected blurred edge red ~130, got %1").arg(qRed(edgePx))));
+
+        // Benchmark 5000x5000 Gaussian blur (radius 30 px — huge kernel!)
+        KisPaintDeviceSP bigDev = new KisPaintDevice(cs);
+        bigDev->fill(0, 0, 5000, 5000, KoColor(QColor(120, 180, 220, 255), cs).data());
+        bigDev->fill(1000, 1000, 3000, 3000, KoColor(QColor(250, 60, 40, 255), cs).data());
+
+        QElapsedTimer t;
+        t.start();
+        QVERIFY(KisGpuImageOps::applyGaussianBlur(bigDev, QRect(0, 0, 5000, 5000), 30.0, 30.0, QBitArray()));
+        const double blurMs = t.nsecsElapsed() * 1e-6;
+        qInfo() << "[GPU Gaussian Blur 5000x5000 radius=30px]" << blurMs << "ms";
+    }
+};
+
+QTEST_MAIN(KisGpuImageOpsTest)
+#include "KisGpuImageOpsTest.moc"

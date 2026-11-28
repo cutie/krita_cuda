@@ -4,6 +4,7 @@
 #ifndef KIS_GPU_MERGE_HOOK_H
 #define KIS_GPU_MERGE_HOOK_H
 
+#include <QBitArray>
 #include <QRect>
 #include <QString>
 #include <cstdint>
@@ -28,6 +29,11 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                         float flow,
                         float averageOpacity,
                         const QString &compositeOpId) = nullptr;
+    bool (*tryApplyGaussianBlur)(KisPaintDevice *device,
+                                 const QRect &rect,
+                                 qreal xRadius,
+                                 qreal yRadius,
+                                 const QBitArray &channelFlags) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -48,6 +54,11 @@ KRITAIMAGE_EXPORT bool tryStampDab(KisPaintDevice *targetDevice,
                                    float flow,
                                    float averageOpacity,
                                    const QString &compositeOpId);
+KRITAIMAGE_EXPORT bool tryApplyGaussianBlur(KisPaintDevice *device,
+                                            const QRect &rect,
+                                            qreal xRadius,
+                                            qreal yRadius,
+                                            const QBitArray &channelFlags);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

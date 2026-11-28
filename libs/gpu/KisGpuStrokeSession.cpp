@@ -3,6 +3,7 @@
  */
 #include "KisGpuStrokeSession.h"
 #include "KisCudaContext.h"
+#include "KisGpuImageOps.h"
 #include "KisGpuProfiler.h"
 
 #include <QHash>
@@ -354,6 +355,7 @@ public:
         cb.notifyImageDestroyed = &GpuSessionRegistry::hookImageDestroyed;
         cb.isGpuTargetDevice = &GpuSessionRegistry::hookIsGpuTargetDevice;
         cb.tryStampDab = &GpuSessionRegistry::hookTryStampDab;
+        cb.tryApplyGaussianBlur = &GpuSessionRegistry::hookTryApplyGaussianBlur;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -462,7 +464,22 @@ public:
                                          averageOpacity,
                                          compositeOpId);
     }
+
+    static bool hookTryApplyGaussianBlur(KisPaintDevice *device,
+                                         const QRect &rect,
+                                         qreal xRadius,
+                                         qreal yRadius,
+                                         const QBitArray &channelFlags)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP(device), rect, xRadius, yRadius, channelFlags);
+    }
 };
+
+struct GpuHookAutoRegistrar {
+    GpuHookAutoRegistrar() { GpuSessionRegistry::instance(); }
+};
+static GpuHookAutoRegistrar s_gpuHookAutoRegistrar;
 
 struct LayerStackEntry {
     KisPaintDeviceSP device;

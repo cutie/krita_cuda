@@ -1,0 +1,39 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef KIS_GPU_IMAGE_OPS_H
+#define KIS_GPU_IMAGE_OPS_H
+
+#include "kritagpu_export.h"
+
+#include <QBitArray>
+#include <QRect>
+#include <QTransform>
+#include <kis_types.h>
+
+class KRITAGPU_EXPORT KisGpuImageOps
+{
+public:
+    /**
+     * CUDA-accelerated projective transform (Free Transform, Scale, Rotate, Shear, 4-Point Perspective).
+     * Caches srcDevice in VRAM keyed by (device ptr, sequenceNumber) so interactive dragging does zero re-uploads.
+     * Returns true on success, false to fall back to CPU KisTransformWorker.
+     */
+    static bool transformDeviceProjective(KisPaintDeviceSP srcDevice,
+                                          KisPaintDeviceSP dstDevice,
+                                          const QTransform &forwardTransform,
+                                          const QRect &cropBounds,
+                                          bool nearestNeighbor);
+
+    /**
+     * CUDA-accelerated 2-pass separable Gaussian blur for RGBA8/16/16F/32F devices.
+     * Accelerates Gaussian Blur filter, Filter Layers/Masks, Unsharp Mask, and Layer Styles.
+     */
+    static bool applyGaussianBlur(KisPaintDeviceSP device,
+                                  const QRect &rect,
+                                  qreal xRadius,
+                                  qreal yRadius,
+                                  const QBitArray &channelFlags);
+};
+
+#endif // KIS_GPU_IMAGE_OPS_H

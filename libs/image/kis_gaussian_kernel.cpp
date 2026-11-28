@@ -6,6 +6,7 @@
 
 #include "kis_gaussian_kernel.h"
 
+#include "KisGpuMergeHook.h"
 #include "kis_global.h"
 #include "kis_convolution_kernel.h"
 #include <kis_convolution_painter.h>
@@ -109,6 +110,19 @@ void KisGaussianKernel::applyGaussian(KisPaintDeviceSP device,
 {
     QPoint srcTopLeft = rect.topLeft();
 
+    if (borderOp == BORDER_REPEAT && !rect.isEmpty() && (xRadius > 0.0 || yRadius > 0.0)) {
+        if (createTransaction) {
+            KisTransaction transaction(device);
+            if (KisGpuMergeHook::tryApplyGaussianBlur(device.data(), rect, xRadius, yRadius, channelFlags)) {
+                return;
+            }
+            transaction.revert();
+        } else {
+            if (KisGpuMergeHook::tryApplyGaussianBlur(device.data(), rect, xRadius, yRadius, channelFlags)) {
+                return;
+            }
+        }
+    }
 
     if (KisConvolutionPainter::supportsFFTW()) {
         KisConvolutionPainter painter(device, KisConvolutionPainter::FFTW);

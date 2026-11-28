@@ -7,16 +7,18 @@ find_package(OpenGL REQUIRED)
 set(kritagpu_LIB_SRCS
     KisCudaKernels.cu
     KisGpuBlendKernels.cu
+    KisGpuImageOpsKernels.cu
     KisCudaContext.cpp
     KisGpuTileCache.cpp
     KisGpuCanvasPresenter.cpp
     KisGpuProfiler.cpp
+    KisGpuImageOps.cpp
     KisGpuStrokeSession.cpp
 )
 
 kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
 
-set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu PROPERTIES
+set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu KisGpuImageOpsKernels.cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     COMPILE_OPTIONS "--use_fast_math;-Xcompiler=-fPIC"
 )

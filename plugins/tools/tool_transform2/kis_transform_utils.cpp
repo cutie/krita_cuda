@@ -31,6 +31,10 @@
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include "KisGpuImageOps.h"
+#endif
+
 const int KisTransformUtils::rotationHandleVisualRadius = 12;
 const int KisTransformUtils::rotationHandleRadius = 8;
 const int KisTransformUtils::handleVisualRadius = 12;
@@ -325,6 +329,24 @@ void transformDeviceImpl(const ToolTransformArgs &config,
         config.meshTransform()->transformMesh(srcDevice, dstDevice);
 
     } else {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (config.mode() == ToolTransformArgs::FREE_TRANSFORM ||
+            config.mode() == ToolTransformArgs::PERSPECTIVE_4POINT) {
+            const KisTransformUtils::MatricesPack m(config);
+            const QTransform forward = m.finalTransform();
+            const bool perspSafe =
+                (config.mode() != ToolTransformArgs::FREE_TRANSFORM) ||
+                (qFuzzyIsNull(config.aX()) && qFuzzyIsNull(config.aY())) ||
+                !KisTransformUtils::checkImageTooBig(srcDevice->exactBounds(), m, config.cameraPos().z());
+            if (perspSafe && forward.isInvertible()) {
+                const QRect cropBounds = cropDst ? dstDevice->defaultBounds()->bounds() : QRect();
+                const bool nearest = (config.filterId() == QLatin1String("NearestNeighbor"));
+                if (KisGpuImageOps::transformDeviceProjective(srcDevice, dstDevice, forward, cropBounds, nearest)) {
+                    return;
+                }
+            }
+        }
+#endif
         KoUpdaterPtr updater1 = helper->updater();
         KoUpdaterPtr updater2 = helper->updater();
 
