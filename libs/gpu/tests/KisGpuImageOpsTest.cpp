@@ -332,6 +332,22 @@ private Q_SLOTS:
         t.restart();
         QVERIFY(KisGpuImageOps::applyOilPaint(bigDev, QRect(0, 0, 5000, 5000), 5, 30));
         qInfo() << "[GPU Oil Paint r=5 smooth=30 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 GPU Histogram (Native RGBA + Generic CIE Lab)
+        uint32_t hBins[4 * 256];
+        uint32_t hOutL[4], hOutR[4];
+        int32_t hCount = 0;
+        t.restart();
+        QVERIFY(KisGpuImageOps::computeHistogram(bigDev, QRect(0, 0, 5000, 5000), 0, false, 0.0f, 1.0f,
+                                                 hBins, hOutL, hOutR, &hCount));
+        QCOMPARE(hCount, 5000 * 5000);
+        qInfo() << "[GPU Histogram RGBA 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        t.restart();
+        QVERIFY(KisGpuImageOps::computeHistogram(bigDev, QRect(0, 0, 5000, 5000), 2, true, 0.0f, 1.0f,
+                                                 hBins, hOutL, hOutR, &hCount));
+        QVERIFY(hCount > 24000000 && hCount <= 5000 * 5000);
+        qInfo() << "[GPU Histogram CIE Lab 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 
     void testGeneralLayerStackGpuMerge()

@@ -1473,3 +1473,76 @@ bool KisGpuImageOps::applyOilPaint(KisPaintDeviceSP device,
     }
     return true;
 }
+
+bool KisGpuImageOps::computeHistogram(KisPaintDeviceSP device,
+                                      const QRect &bounds,
+                                      int mode,
+                                      bool skipTransparent,
+                                      float viewFrom,
+                                      float viewWidth,
+                                      uint32_t *outBins,
+                                      uint32_t *outLeft,
+                                      uint32_t *outRight,
+                                      int32_t *outTotalCount)
+{
+    if (!device || bounds.isEmpty() || !outBins || !outLeft || !outRight || !outTotalCount) return false;
+    if (mode < 0 || mode > 2 || !KisCudaContext::instance()->isAvailable()) return false;
+    const int64_t nPixels = int64_t(bounds.width()) * int64_t(bounds.height());
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t rawBytes = size_t(nPixels) * size_t(bpp);
+    const size_t histBytes = 1033 * sizeof(uint32_t);
+
+    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    uint32_t *d_hist = reinterpret_cast<uint32_t *>(GpuScratchPool::ensure(pool->wH, pool->capWH, histBytes));
+    if (!staging || !d_px || !d_hist) return false;
+
+    parallelReadBytes(device, staging, bounds, bpp);
+    cudaMemcpyAsync(d_px, staging, rawBytes, cudaMemcpyHostToDevice, st);
+
+    KisCuda::GpuHistogramParams p{};
+    p.colorFmt = cudaFmt;
+    p.mode = mode;
+    p.skipTransparent = skipTransparent ? 1 : 0;
+    p.viewFrom = viewFrom;
+    p.viewWidth = viewWidth;
+
+    KisCuda::launchHistogram(d_px, int(nPixels), d_hist, p, st);
+
+    uint32_t hostBuf[1033];
+    cudaMemcpyAsync(hostBuf, d_hist, histBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+
+    const int numCh = (mode == 0) ? 4 : 3;
+    const bool bgraOrder = (mode == 0) && (cudaFmt == KisCuda::FmtBGRA8 || cudaFmt == KisCuda::FmtBGRA16);
+    static const int kBgraMap[4] = { 2, 1, 0, 3 };
+    for (int c = 0; c < numCh; ++c) {
+        const int srcCh = bgraOrder ? kBgraMap[c] : c;
+        std::memcpy(outBins + c * 256, hostBuf + srcCh * 256, 256 * sizeof(uint32_t));
+        outLeft[c] = hostBuf[1024 + srcCh];
+        outRight[c] = hostBuf[1028 + srcCh];
+    }
+    *outTotalCount = int32_t(hostBuf[1032]);
+
+    if (prof) {
+        KisGpuProfiler::log("HISTOGRAM_GPU mode=%d rect=%dx%d ms=%.2fms",
+                            mode, bounds.width(), bounds.height(), tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}

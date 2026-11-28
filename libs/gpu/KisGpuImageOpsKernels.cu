@@ -1103,6 +1103,107 @@ __global__ void oilPaintKernel(const uint8_t *src, uint8_t *dst, GpuOilPaintPara
     storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
 }
 
+__device__ __forceinline__ float srgbToLinear(float c)
+{
+    c = clamp01f(c);
+    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+__device__ __forceinline__ float labF(float t)
+{
+    return (t > 0.008856451679f) ? cbrtf(t) : (7.787037037f * t + 16.0f / 116.0f);
+}
+
+template <int FMT>
+__global__ void histogramKernel(const uint8_t *pixels, int count, uint32_t *outBuf, GpuHistogramParams p)
+{
+    __shared__ uint32_t s_bins[4 * 256];
+    __shared__ uint32_t s_outL[4];
+    __shared__ uint32_t s_outR[4];
+    __shared__ uint32_t s_count;
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 4 * 256; i += blockDim.x) {
+        s_bins[i] = 0;
+    }
+    if (tid < 4) {
+        s_outL[tid] = 0;
+        s_outR[tid] = 0;
+    }
+    if (tid == 0) {
+        s_count = 0;
+    }
+    __syncthreads();
+
+    const float from = p.viewFrom;
+    const float to = p.viewFrom + p.viewWidth;
+    const float invW = (p.viewWidth > 1e-9f) ? (255.0f / p.viewWidth) : 0.0f;
+    const int numCh = (p.mode == 0) ? 4 : 3;
+
+    const int stride = blockDim.x * gridDim.x;
+    uint32_t localCount = 0;
+
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < count; idx += stride) {
+        const float4 px = loadRawPx<FMT>(pixels, idx);
+        if (p.skipTransparent && px.w < (0.5f / 255.0f)) {
+            continue;
+        }
+        localCount++;
+
+        if (p.mode == 2) {
+            // Generic CIE L*a*b* (ICC D50)
+            const float lr = srgbToLinear(px.x);
+            const float lg = srgbToLinear(px.y);
+            const float lb = srgbToLinear(px.z);
+            const float X = (0.4360747f * lr + 0.3850649f * lg + 0.1430804f * lb) / 0.96422f;
+            const float Y = (0.2225045f * lr + 0.7168786f * lg + 0.0606169f * lb);
+            const float Z = (0.0139322f * lr + 0.0971045f * lg + 0.7141733f * lb) / 0.82521f;
+            const float fx = labF(X);
+            const float fy = labF(Y);
+            const float fz = labF(Z);
+            const float L = 116.0f * fy - 16.0f;
+            const float a = 500.0f * (fx - fy);
+            const float b = 200.0f * (fy - fz);
+            const int bL = min(255, max(0, int(L * 2.55f + 0.5f)));
+            const int bA = min(255, max(0, int(a + 128.0f + 0.5f)));
+            const int bB = min(255, max(0, int(b + 128.0f + 0.5f)));
+            atomicAdd(&s_bins[0 * 256 + bL], 1u);
+            atomicAdd(&s_bins[1 * 256 + bA], 1u);
+            atomicAdd(&s_bins[2 * 256 + bB], 1u);
+        } else {
+            float vals[4] = { px.x, px.y, px.z, px.w };
+            for (int c = 0; c < numCh; ++c) {
+                const float v = vals[c];
+                if (v > to) {
+                    atomicAdd(&s_outR[c], 1u);
+                } else if (v < from) {
+                    atomicAdd(&s_outL[c], 1u);
+                } else {
+                    const int bin = min(255, max(0, int((v - from) * invW + ((FMT == FmtBGRA8 || p.mode == 1) ? 0.5f : 0.0f))));
+                    atomicAdd(&s_bins[c * 256 + bin], 1u);
+                }
+            }
+        }
+    }
+
+    if (localCount > 0) {
+        atomicAdd(&s_count, localCount);
+    }
+    __syncthreads();
+
+    for (int i = tid; i < numCh * 256; i += blockDim.x) {
+        const uint32_t v = s_bins[i];
+        if (v > 0) atomicAdd(&outBuf[i], v);
+    }
+    if (tid < numCh) {
+        if (s_outL[tid] > 0) atomicAdd(&outBuf[1024 + tid], s_outL[tid]);
+        if (s_outR[tid] > 0) atomicAdd(&outBuf[1028 + tid], s_outR[tid]);
+    }
+    if (tid == 0 && s_count > 0) {
+        atomicAdd(&outBuf[1032], s_count);
+    }
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -1406,6 +1507,25 @@ void launchOilPaint(const uint8_t *d_src,
     case FmtBGRA16:  oilPaintKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
     case FmtRGBA16F: oilPaintKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
     case FmtRGBA32F: oilPaintKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
+    default: break;
+    }
+}
+
+void launchHistogram(const uint8_t *d_pixels,
+                     int count,
+                     uint32_t *d_outBuf,
+                     const GpuHistogramParams &params,
+                     cudaStream_t stream)
+{
+    if (count <= 0) return;
+    cudaMemsetAsync(d_outBuf, 0, 1033 * sizeof(uint32_t), stream);
+    const int threads = 256;
+    const int blocks = min(1024, (count + threads - 1) / threads);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   histogramKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
+    case FmtBGRA16:  histogramKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
+    case FmtRGBA16F: histogramKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
+    case FmtRGBA32F: histogramKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_outBuf, params); break;
     default: break;
     }
 }

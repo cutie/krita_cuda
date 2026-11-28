@@ -270,6 +270,22 @@ void launchOilPaint(const uint8_t *d_src,
                     const GpuOilPaintParams &params,
                     cudaStream_t stream);
 
+struct GpuHistogramParams {
+    int colorFmt;        // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F
+    int mode;            // 0 = native 4ch RGBA, 1 = generic 3ch RGB, 2 = generic 3ch CIE Lab (D50)
+    int skipTransparent; // 0 or 1
+    float viewFrom;      // usually 0.0f
+    float viewWidth;     // usually 1.0f
+};
+
+// d_outBuf layout: [4 * 256 bins (uint32_t), 4 outLeft (uint32_t), 4 outRight (uint32_t), 1 totalCount (uint32_t)]
+// Total size = (1024 + 4 + 4 + 1) * sizeof(uint32_t) = 1033 * 4 bytes.
+void launchHistogram(const uint8_t *d_pixels,
+                     int count,
+                     uint32_t *d_outBuf,
+                     const GpuHistogramParams &params,
+                     cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

@@ -240,4 +240,23 @@ bool tryApplyOilPaint(KisPaintDevice *device,
     return cb->tryApplyOilPaint(device, applyRect, brushSize, smoothness);
 }
 
+bool tryComputeHistogram(KisPaintDevice *device,
+                         const QRect &bounds,
+                         int mode,
+                         bool skipTransparent,
+                         float viewFrom,
+                         float viewWidth,
+                         uint32_t *outBins,
+                         uint32_t *outLeft,
+                         uint32_t *outRight,
+                         int32_t *outTotalCount)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryComputeHistogram || !device || bounds.isEmpty() || !outBins || !outLeft || !outRight || !outTotalCount) {
+        return false;
+    }
+    return cb->tryComputeHistogram(device, bounds, mode, skipTransparent, viewFrom, viewWidth,
+                                   outBins, outLeft, outRight, outTotalCount);
+}
+
 } // namespace KisGpuMergeHook

@@ -68,6 +68,27 @@ void KoBasicHistogramProducer::clear()
     }
 }
 
+bool KoBasicHistogramProducer::setPrecomputedBins(const quint32 *bins,
+                                                  const quint32 *outLeft,
+                                                  const quint32 *outRight,
+                                                  int channelCount,
+                                                  int numBins,
+                                                  qint32 totalCount)
+{
+    if (!bins || !outLeft || !outRight || channelCount != m_channels || numBins != m_nrOfBins) {
+        return false;
+    }
+    m_count = totalCount;
+    for (int c = 0; c < m_channels; ++c) {
+        for (int b = 0; b < m_nrOfBins; ++b) {
+            m_bins[c][b] = bins[c * m_nrOfBins + b];
+        }
+        m_outLeft[c] = outLeft[c];
+        m_outRight[c] = outRight[c];
+    }
+    return true;
+}
+
 void KoBasicHistogramProducer::makeExternalToInternal()
 {
     // This function assumes that the pixel is has no 'gaps'. That is to say: if we start

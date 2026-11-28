@@ -13,6 +13,8 @@
 #include "kis_paint_layer.h"
 #include "kis_paint_device.h"
 #include "KoColorSpace.h"
+#include "KoBasicHistogramProducers.h"
+#include "KisGpuMergeHook.h"
 #include "kis_debug.h"
 #include "kis_iterator_ng.h"
 
@@ -78,6 +80,36 @@ void KisHistogram::updateHistogram()
 
     // Let the producer do it's work
     m_producer->clear();
+
+    if (auto *basic = dynamic_cast<KoBasicHistogramProducer *>(m_producer)) {
+        if (basic->numberOfBins() == 256) {
+            int mode = -1;
+            const QString pid = basic->id().id();
+            if (pid == QLatin1String("GENRGBHISTO")) {
+                mode = 1;
+            } else if (pid == QLatin1String("GENLABHISTO")) {
+                mode = 2;
+            } else if (basic->producerColorSpace() && basic->producerColorSpace() == cs) {
+                mode = 0;
+            }
+            if (mode >= 0) {
+                const int numCh = (mode == 0) ? 4 : 3;
+                quint32 bins[4 * 256];
+                quint32 outL[4] = {0, 0, 0, 0};
+                quint32 outR[4] = {0, 0, 0, 0};
+                qint32 totalCount = 0;
+                if (KisGpuMergeHook::tryComputeHistogram(const_cast<KisPaintDevice *>(m_paintDevice.data()), m_bounds, mode,
+                                                         basic->skipTransparent(),
+                                                         float(basic->viewFrom()), float(basic->viewWidth()),
+                                                         bins, outL, outR, &totalCount)) {
+                    if (basic->setPrecomputedBins(bins, outL, outR, numCh, 256, totalCount)) {
+                        computeHistogram();
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
 
     // XXX: the original code depended on their being a selection mask in the iterator

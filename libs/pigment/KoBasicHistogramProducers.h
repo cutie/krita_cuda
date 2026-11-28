@@ -63,6 +63,15 @@ public:
         return m_outRight.at(externalToInternal(channel));
     }
 
+    bool skipTransparent() const { return m_skipTransparent; }
+    const KoColorSpace *producerColorSpace() const { return m_colorSpace; }
+    bool setPrecomputedBins(const quint32 *bins,
+                            const quint32 *outLeft,
+                            const quint32 *outRight,
+                            int channelCount,
+                            int numBins,
+                            qint32 totalCount);
+
 protected:
     /**
      * The order in which channels() returns is not the same as the internal representation,

@@ -147,6 +147,21 @@ public:
                               const QRect &applyRect,
                               int brushSize,
                               int smoothness);
+
+    /**
+     * CUDA-accelerated 256-bin shared-memory histogram for RGBA8/16/16F/32F.
+     * mode: 0 = native 4ch (internal channel order), 1 = Generic RGB (3ch), 2 = Generic CIE Lab (3ch).
+     */
+    static bool computeHistogram(KisPaintDeviceSP device,
+                                 const QRect &bounds,
+                                 int mode,
+                                 bool skipTransparent,
+                                 float viewFrom,
+                                 float viewWidth,
+                                 uint32_t *outBins,
+                                 uint32_t *outLeft,
+                                 uint32_t *outRight,
+                                 int32_t *outTotalCount);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

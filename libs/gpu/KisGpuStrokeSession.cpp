@@ -368,6 +368,7 @@ public:
         cb.tryApplyRandomNoise = &GpuSessionRegistry::hookTryApplyRandomNoise;
         cb.tryApplyWave = &GpuSessionRegistry::hookTryApplyWave;
         cb.tryApplyOilPaint = &GpuSessionRegistry::hookTryApplyOilPaint;
+        cb.tryComputeHistogram = &GpuSessionRegistry::hookTryComputeHistogram;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -782,6 +783,22 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyOilPaint(KisPaintDeviceSP(device), applyRect, brushSize, smoothness);
+    }
+
+    static bool hookTryComputeHistogram(KisPaintDevice *device,
+                                        const QRect &bounds,
+                                        int mode,
+                                        bool skipTransparent,
+                                        float viewFrom,
+                                        float viewWidth,
+                                        uint32_t *outBins,
+                                        uint32_t *outLeft,
+                                        uint32_t *outRight,
+                                        int32_t *outTotalCount)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::computeHistogram(KisPaintDeviceSP(device), bounds, mode, skipTransparent,
+                                                viewFrom, viewWidth, outBins, outLeft, outRight, outTotalCount);
     }
 };
 
