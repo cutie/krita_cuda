@@ -34,6 +34,7 @@
 #include "ui_wdgwaveoptions.h"
 #include <kis_iterator_ng.h>
 #include <KisSequentialIteratorProgress.h>
+#include <KisGpuMergeHook.h>
 
 K_PLUGIN_FACTORY_WITH_JSON(KritaWaveFilterFactory, "kritawavefilter.json", registerPlugin<KritaWaveFilter>();)
 
@@ -137,6 +138,12 @@ void KisFilterWave::processImpl(KisPaintDeviceSP device,
     int verticalshift = (config && config->getProperty("verticalshift", value)) ? value.toInt() : 50;
     int verticalamplitude = (config && config->getProperty("verticalamplitude", value)) ? value.toInt() : 4;
     int verticalshape = (config && config->getProperty("verticalshape", value)) ? value.toInt() : 0;
+
+    if (KisGpuMergeHook::tryApplyWave(device.data(), applyRect,
+                                      horizontalwavelength, horizontalshift, horizontalamplitude, horizontalshape,
+                                      verticalwavelength, verticalshift, verticalamplitude, verticalshape)) {
+        return;
+    }
 
     KisWaveCurve* verticalWave;
     if (verticalshape == 1)

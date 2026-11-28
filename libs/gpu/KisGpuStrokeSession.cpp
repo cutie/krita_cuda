@@ -365,6 +365,9 @@ public:
         cb.tryApplyGradientMap = &GpuSessionRegistry::hookTryApplyGradientMap;
         cb.tryApplyGradientFill = &GpuSessionRegistry::hookTryApplyGradientFill;
         cb.tryTransformDeviceProjective = &GpuSessionRegistry::hookTryTransformDeviceProjective;
+        cb.tryApplyRandomNoise = &GpuSessionRegistry::hookTryApplyRandomNoise;
+        cb.tryApplyWave = &GpuSessionRegistry::hookTryApplyWave;
+        cb.tryApplyOilPaint = &GpuSessionRegistry::hookTryApplyOilPaint;
         KisGpuMergeHook::registerCallbacks(cb);
     }
 
@@ -429,7 +432,7 @@ public:
             KisLayer *layer = qobject_cast<KisLayer *>(node.data());
             if (!layer || !layer->visible() || layer->isFakeNode()) continue;
             if (layer->projectionLeaf()->dependsOnLowerNodes()) return false;
-            if (layer->layerStyle() || layer->hasClones()) return false;
+            if ((layer->layerStyle() && layer->layerStyle()->isEnabled()) || layer->hasClones()) return false;
 
             bool badMask = false;
             KisTransparencyMaskSP tm = findSingleTransparencyMask(layer, &badMask);
@@ -738,6 +741,47 @@ public:
         if (!srcDevice || !dstDevice) return false;
         return KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP(srcDevice), KisPaintDeviceSP(dstDevice),
                                                          forwardTransform, cropBounds, nearestNeighbor);
+    }
+
+    static bool hookTryApplyRandomNoise(KisPaintDevice *device,
+                                        const QRect &applyRect,
+                                        int level,
+                                        int opacity,
+                                        bool grayscale,
+                                        uint64_t seedThreshold,
+                                        uint64_t seedRed,
+                                        uint64_t seedGreen,
+                                        uint64_t seedBlue)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyRandomNoise(KisPaintDeviceSP(device), applyRect, level, opacity, grayscale,
+                                                seedThreshold, seedRed, seedGreen, seedBlue);
+    }
+
+    static bool hookTryApplyWave(KisPaintDevice *device,
+                                 const QRect &applyRect,
+                                 int hWavelength,
+                                 int hShift,
+                                 int hAmplitude,
+                                 int hShape,
+                                 int vWavelength,
+                                 int vShift,
+                                 int vAmplitude,
+                                 int vShape)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyWave(KisPaintDeviceSP(device), applyRect,
+                                         hWavelength, hShift, hAmplitude, hShape,
+                                         vWavelength, vShift, vAmplitude, vShape);
+    }
+
+    static bool hookTryApplyOilPaint(KisPaintDevice *device,
+                                     const QRect &applyRect,
+                                     int brushSize,
+                                     int smoothness)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyOilPaint(KisPaintDeviceSP(device), applyRect, brushSize, smoothness);
     }
 };
 

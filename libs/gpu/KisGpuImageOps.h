@@ -112,6 +112,41 @@ public:
                                   bool copyMode,
                                   float opacity,
                                   const float *rgbaLut1024x4);
+
+    /**
+     * CUDA-accelerated Random Noise filter.
+     */
+    static bool applyRandomNoise(KisPaintDeviceSP device,
+                                 const QRect &applyRect,
+                                 int level,
+                                 int opacity,
+                                 bool grayscale,
+                                 uint64_t seedThreshold,
+                                 uint64_t seedRed,
+                                 uint64_t seedGreen,
+                                 uint64_t seedBlue);
+
+    /**
+     * CUDA-accelerated Wave distortion filter (Sinusoidal & Triangle, horizontal + vertical).
+     */
+    static bool applyWave(KisPaintDeviceSP device,
+                          const QRect &applyRect,
+                          int hWavelength,
+                          int hShift,
+                          int hAmplitude,
+                          int hShape,
+                          int vWavelength,
+                          int vShift,
+                          int vAmplitude,
+                          int vShape);
+
+    /**
+     * CUDA-accelerated Oil Paint filter (shared-memory 2-pass intensity-histogram filter).
+     */
+    static bool applyOilPaint(KisPaintDeviceSP device,
+                              const QRect &applyRect,
+                              int brushSize,
+                              int smoothness);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

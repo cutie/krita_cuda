@@ -21,6 +21,7 @@
 #include <filter/kis_filter_registry.h>
 #include <filter/kis_filter_category_ids.h>
 #include <filter/kis_filter_configuration.h>
+#include <KisGpuMergeHook.h>
 
 #include "kis_wdg_noise.h"
 #include "ui_wdgnoiseoptions.h"
@@ -102,6 +103,12 @@ void KisFilterNoise::processImpl(KisPaintDeviceSP device,
         seedRed = config->getInt("seedRed", seedRed);
         seedGreen = config->getInt("seedGreen", seedGreen);
         seedBlue = config->getInt("seedBlue", seedBlue);
+    }
+
+    if (KisGpuMergeHook::tryApplyRandomNoise(device.data(), rect, level, opacity, isGrayscale,
+                                             uint64_t(seedThreshold), uint64_t(seedRed),
+                                             uint64_t(seedGreen), uint64_t(seedBlue))) {
+        return;
     }
 
     KisRandomGenerator2D randt(seedThreshold);

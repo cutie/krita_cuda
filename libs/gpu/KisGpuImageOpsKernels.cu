@@ -900,6 +900,209 @@ __global__ void gradientFillKernel(uint8_t *dst, const float4 *gradLut1024, GpuG
     }
 }
 
+__device__ __forceinline__ float noiseHash2D(int x, int y, uint64_t seed)
+{
+    uint64_t h = (uint64_t(uint32_t(x)) * 0xBF58476D1CE4E5B9ULL) ^
+                 (uint64_t(uint32_t(y)) * 0x94D049BB133111EBULL) ^
+                 (seed * 0x9E3779B97F4A7C15ULL + 0x2545F4914F6CDD1DULL);
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h = h ^ (h >> 31);
+    return float(h >> 40) * (1.0f / 16777216.0f);
+}
+
+template <int FMT>
+__global__ void randomNoiseKernel(uint8_t *pixels, GpuRandomNoiseParams p)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= p.width || ly >= p.height) return;
+
+    const int gx = p.originX + lx;
+    const int gy = p.originY + ly;
+    if (noiseHash2D(gx, gy, p.seedThreshold) <= p.threshold) return;
+
+    const float nr = noiseHash2D(gx, gy, p.seedRed);
+    const float ng = p.grayscale ? nr : noiseHash2D(gx, gy, p.seedGreen);
+    const float nb = p.grayscale ? nr : noiseHash2D(gx, gy, p.seedBlue);
+
+    const int idx = ly * p.width + lx;
+    if (p.opacity >= 0.9999f) {
+        storeRawPx<FMT>(pixels, idx, make_float4(nr, ng, nb, 1.0f));
+    } else {
+        const float4 orig = loadRawPx<FMT>(pixels, idx);
+        const float w0 = p.opacity;
+        const float w1 = 1.0f - w0;
+        const float da = clamp01f(orig.w);
+        const float outA = w0 + w1 * da;
+        float4 out = make_float4(0.0f, 0.0f, 0.0f, outA);
+        if (outA > 1e-6f) {
+            const float invOutA = 1.0f / outA;
+            const float dKeep = w1 * da;
+            out.x = (nr * w0 + orig.x * dKeep) * invOutA;
+            out.y = (ng * w0 + orig.y * dKeep) * invOutA;
+            out.z = (nb * w0 + orig.z * dKeep) * invOutA;
+        }
+        storeRawPx<FMT>(pixels, idx, out);
+    }
+}
+
+__device__ __forceinline__ float evalWaveCurve(int coord, int base, int amp, int wl, int shape, int shift)
+{
+    if (amp == 0) return float(base);
+    const int safeWl = (wl == 0) ? 1 : wl;
+    const int s = shift + coord;
+    if (shape == 1) {
+        const int q = s / safeWl;
+        const int r = s % safeWl;
+        const float sign = (q & 1) ? -1.0f : 1.0f;
+        return float(base) + float(amp) * sign * (0.5f - float(r) / float(safeWl));
+    }
+    return float(base) + float(amp) * cosf(float(s) / float(safeWl));
+}
+
+template <int FMT>
+__global__ void waveFilterKernel(const float4 *srcPremul, uint8_t *dst, GpuWaveParams p)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= p.dstW || ly >= p.dstH) return;
+
+    const int gx = p.dstOriginX + lx;
+    const int gy = p.dstOriginY + ly;
+
+    const float xv = evalWaveCurve(gy, gx, p.hAmplitude, p.hWavelength, p.hShape, p.hShift);
+    const float yv = evalWaveCurve(gx, gy, p.vAmplitude, p.vWavelength, p.vShape, p.vShift);
+
+    const float sx = xv - float(p.srcOriginX);
+    const float sy = yv - float(p.srcOriginY);
+
+    const int x0 = int(floorf(sx));
+    const int y0 = int(floorf(sy));
+    const float fx = sx - float(x0);
+    const float fy = sy - float(y0);
+
+    const int cx0 = min(p.srcW - 1, max(0, x0));
+    const int cx1 = min(p.srcW - 1, max(0, x0 + 1));
+    const int cy0 = min(p.srcH - 1, max(0, y0));
+    const int cy1 = min(p.srcH - 1, max(0, y0 + 1));
+
+    const float4 p00 = srcPremul[cy0 * p.srcW + cx0];
+    const float4 p10 = srcPremul[cy0 * p.srcW + cx1];
+    const float4 p01 = srcPremul[cy1 * p.srcW + cx0];
+    const float4 p11 = srcPremul[cy1 * p.srcW + cx1];
+
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w10 = fx * (1.0f - fy);
+    const float w01 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+
+    const float pr = p00.x * w00 + p10.x * w10 + p01.x * w01 + p11.x * w11;
+    const float pg = p00.y * w00 + p10.y * w10 + p01.y * w01 + p11.y * w11;
+    const float pb = p00.z * w00 + p10.z * w10 + p01.z * w01 + p11.z * w11;
+    const float pa = p00.w * w00 + p10.w * w10 + p01.w * w01 + p11.w * w11;
+
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, pa);
+    if (pa > 1e-6f) {
+        const float invA = 1.0f / pa;
+        out.x = pr * invA;
+        out.y = pg * invA;
+        out.z = pb * invA;
+    }
+    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+}
+
+template <int FMT>
+__global__ void oilPaintKernel(const uint8_t *src, uint8_t *dst, GpuOilPaintParams p)
+{
+    constexpr int MAX_R = 7;
+    constexpr int MAX_TILE = 16 + 2 * MAX_R; // 30
+    __shared__ float4 s_px[MAX_TILE * MAX_TILE];
+    __shared__ int16_t s_bin[MAX_TILE * MAX_TILE];
+
+    const int R = p.radius;
+    const int tileW = 16 + 2 * R;
+    const int tileH = 16 + 2 * R;
+    const int blockOriginX = blockIdx.x * 16;
+    const int blockOriginY = blockIdx.y * 16;
+    const int tid = threadIdx.y * 16 + threadIdx.x;
+    const int totalTile = tileW * tileH;
+
+    for (int i = tid; i < totalTile; i += 256) {
+        const int ty = i / tileW;
+        const int tx = i - ty * tileW;
+        const int sx = min(p.srcW - 1, max(0, blockOriginX + tx));
+        const int sy = min(p.srcH - 1, max(0, blockOriginY + ty));
+        const float4 px = loadRawPx<FMT>(src, sy * p.srcW + sx);
+        s_px[i] = px;
+        if (px.w < (0.5f / 255.0f)) {
+            s_bin[i] = -1;
+        } else {
+            const float lum = clamp01f(px.x * p.lumaR + px.y * p.lumaG + px.z * p.lumaB);
+            const int b = min(p.smoothness, max(0, int(lum * float(p.smoothness))));
+            s_bin[i] = int16_t(b);
+        }
+    }
+    __syncthreads();
+
+    const int lx = blockOriginX + threadIdx.x;
+    const int ly = blockOriginY + threadIdx.y;
+    if (lx >= p.dstW || ly >= p.dstH) return;
+
+    const int cx = threadIdx.x + R;
+    const int cy = threadIdx.y + R;
+    const float centerA = s_px[cy * tileW + cx].w;
+    if (centerA <= 0.0f) {
+        storeRawPx<FMT>(dst, ly * p.dstW + lx, make_float4(0.0f, 0.0f, 0.0f, 0.0f));
+        return;
+    }
+
+    uint8_t counts[256];
+    for (int i = 0; i <= p.smoothness; ++i) {
+        counts[i] = 0;
+    }
+
+    for (int dy = -R; dy <= R; ++dy) {
+        const int rowOff = (cy + dy) * tileW + (cx - R);
+        for (int dx = 0; dx <= 2 * R; ++dx) {
+            const int b = s_bin[rowOff + dx];
+            if (b >= 0) {
+                counts[b]++;
+            }
+        }
+    }
+
+    int bestBin = 0;
+    int maxCount = 0;
+    for (int i = 0; i <= p.smoothness; ++i) {
+        if (counts[i] > maxCount) {
+            maxCount = counts[i];
+            bestBin = i;
+        }
+    }
+
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, centerA);
+    if (maxCount > 0) {
+        float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+        for (int dy = -R; dy <= R; ++dy) {
+            const int rowOff = (cy + dy) * tileW + (cx - R);
+            for (int dx = 0; dx <= 2 * R; ++dx) {
+                if (s_bin[rowOff + dx] == bestBin) {
+                    const float4 q = s_px[rowOff + dx];
+                    sumR += q.x;
+                    sumG += q.y;
+                    sumB += q.z;
+                }
+            }
+        }
+        const float invN = 1.0f / float(maxCount);
+        out.x = sumR * invN;
+        out.y = sumG * invN;
+        out.z = sumB * invN;
+    }
+    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -1153,6 +1356,56 @@ void launchGradientFill(uint8_t *d_dst,
     case FmtBGRA16:  gradientFillKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
     case FmtRGBA16F: gradientFillKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
     case FmtRGBA32F: gradientFillKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_dst, d_gradLut1024, params); break;
+    default: break;
+    }
+}
+
+void launchRandomNoise(uint8_t *d_pixels,
+                       const GpuRandomNoiseParams &params,
+                       cudaStream_t stream)
+{
+    if (params.width <= 0 || params.height <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.width + 15) / 16, (params.height + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   randomNoiseKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_pixels, params); break;
+    case FmtBGRA16:  randomNoiseKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_pixels, params); break;
+    case FmtRGBA16F: randomNoiseKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_pixels, params); break;
+    case FmtRGBA32F: randomNoiseKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_pixels, params); break;
+    default: break;
+    }
+}
+
+void launchWaveFilter(const float4 *d_srcPremul,
+                      uint8_t *d_dst,
+                      const GpuWaveParams &params,
+                      cudaStream_t stream)
+{
+    if (params.dstW <= 0 || params.dstH <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   waveFilterKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_srcPremul, d_dst, params); break;
+    case FmtBGRA16:  waveFilterKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_srcPremul, d_dst, params); break;
+    case FmtRGBA16F: waveFilterKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_srcPremul, d_dst, params); break;
+    case FmtRGBA32F: waveFilterKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_srcPremul, d_dst, params); break;
+    default: break;
+    }
+}
+
+void launchOilPaint(const uint8_t *d_src,
+                    uint8_t *d_dst,
+                    const GpuOilPaintParams &params,
+                    cudaStream_t stream)
+{
+    if (params.dstW <= 0 || params.dstH <= 0 || params.radius < 1 || params.radius > 7) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:   oilPaintKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
+    case FmtBGRA16:  oilPaintKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
+    case FmtRGBA16F: oilPaintKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
+    case FmtRGBA32F: oilPaintKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_src, d_dst, params); break;
     default: break;
     }
 }

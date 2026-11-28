@@ -208,6 +208,68 @@ void launchGradientFill(uint8_t *d_dst,
                         const GpuGradientFillParams &params,
                         cudaStream_t stream);
 
+struct GpuRandomNoiseParams {
+    int colorFmt;
+    int originX;
+    int originY;
+    int width;
+    int height;
+    int grayscale;
+    float threshold;
+    float opacity;
+    uint64_t seedThreshold;
+    uint64_t seedRed;
+    uint64_t seedGreen;
+    uint64_t seedBlue;
+};
+
+void launchRandomNoise(uint8_t *d_pixels,
+                       const GpuRandomNoiseParams &params,
+                       cudaStream_t stream);
+
+struct GpuWaveParams {
+    int colorFmt;
+    int srcOriginX;
+    int srcOriginY;
+    int srcW;
+    int srcH;
+    int dstOriginX;
+    int dstOriginY;
+    int dstW;
+    int dstH;
+    int hWavelength;
+    int hShift;
+    int hAmplitude;
+    int hShape;
+    int vWavelength;
+    int vShift;
+    int vAmplitude;
+    int vShape;
+};
+
+void launchWaveFilter(const float4 *d_srcPremul,
+                      uint8_t *d_dst,
+                      const GpuWaveParams &params,
+                      cudaStream_t stream);
+
+struct GpuOilPaintParams {
+    int colorFmt;
+    int srcW;
+    int srcH;
+    int dstW;
+    int dstH;
+    int radius;
+    int smoothness;
+    float lumaR;
+    float lumaG;
+    float lumaB;
+};
+
+void launchOilPaint(const uint8_t *d_src,
+                    uint8_t *d_dst,
+                    const GpuOilPaintParams &params,
+                    cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

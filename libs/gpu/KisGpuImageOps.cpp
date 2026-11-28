@@ -1073,7 +1073,10 @@ bool KisGpuImageOps::isGpuAcceleratedFilter(const QString &filterId)
            filterId == QLatin1String("lens blur") ||
            filterId == QLatin1String("gradientmap") ||
            filterId == QLatin1String("dodge") ||
-           filterId == QLatin1String("burn");
+           filterId == QLatin1String("burn") ||
+           filterId == QLatin1String("noise") ||
+           filterId == QLatin1String("wave") ||
+           filterId == QLatin1String("oilpaint");
 }
 
 bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
@@ -1251,6 +1254,222 @@ bool KisGpuImageOps::applyGradientFill(KisPaintDeviceSP device,
     if (prof) {
         KisGpuProfiler::log("GRADIENT_FILL_GPU shape=%d rect=%dx%d ms=%.2fms",
                             shape, applyRect.width(), applyRect.height(), tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}
+
+bool KisGpuImageOps::applyRandomNoise(KisPaintDeviceSP device,
+                                      const QRect &applyRect,
+                                      int level,
+                                      int opacity,
+                                      bool grayscale,
+                                      uint64_t seedThreshold,
+                                      uint64_t seedRed,
+                                      uint64_t seedGreen,
+                                      uint64_t seedBlue)
+{
+    if (!device || applyRect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
+    const int64_t nPixels = int64_t(applyRect.width()) * int64_t(applyRect.height());
+    if (nPixels < 4096 || nPixels > 256LL * 1024LL * 1024LL) return false;
+    if (level < 0 || level > 100 || opacity < 0 || opacity > 100) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    if (level == 0 || opacity == 0) return true;
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t rawBytes = size_t(nPixels) * size_t(bpp);
+    uint8_t *staging = ctx->acquireStagingBuffer(rawBytes);
+    uint8_t *d_px = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(rawBytes));
+    if (!staging || !d_px) return false;
+
+    if (level < 100 || opacity < 100) {
+        parallelReadBytes(device, staging, applyRect, bpp);
+        cudaMemcpyAsync(d_px, staging, rawBytes, cudaMemcpyHostToDevice, st);
+    }
+
+    KisCuda::GpuRandomNoiseParams p{};
+    p.colorFmt = cudaFmt;
+    p.originX = applyRect.x();
+    p.originY = applyRect.y();
+    p.width = applyRect.width();
+    p.height = applyRect.height();
+    p.grayscale = grayscale ? 1 : 0;
+    p.threshold = float(100 - level) * 0.01f;
+    p.opacity = float((255 * opacity) / 100) / 255.0f;
+    p.seedThreshold = seedThreshold;
+    p.seedRed = seedRed;
+    p.seedGreen = seedGreen;
+    p.seedBlue = seedBlue;
+
+    KisCuda::launchRandomNoise(d_px, p, st);
+    cudaMemcpyAsync(staging, d_px, rawBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, applyRect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("RANDOM_NOISE_GPU rect=%dx%d ms=%.2fms",
+                            applyRect.width(), applyRect.height(), tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}
+
+bool KisGpuImageOps::applyWave(KisPaintDeviceSP device,
+                               const QRect &applyRect,
+                               int hWavelength,
+                               int hShift,
+                               int hAmplitude,
+                               int hShape,
+                               int vWavelength,
+                               int vShift,
+                               int vAmplitude,
+                               int vShape)
+{
+    if (!device || applyRect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
+    const int64_t dstPixels = int64_t(applyRect.width()) * int64_t(applyRect.height());
+    if (dstPixels < 4096 || dstPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const int padX = std::abs(hAmplitude) + 2;
+    const int padY = std::abs(vAmplitude) + 2;
+    if (padX > 2048 || padY > 2048) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    const QRect srcRect = applyRect.adjusted(-padX, -padY, padX, padY);
+    const int64_t srcPixels = int64_t(srcRect.width()) * int64_t(srcRect.height());
+    if (srcPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t srcBytes = size_t(srcPixels) * size_t(bpp);
+    const size_t dstBytes = size_t(dstPixels) * size_t(bpp);
+    const size_t srcPremulBytes = size_t(srcPixels) * sizeof(float4);
+
+    uint8_t *staging = ctx->acquireStagingBuffer(srcBytes);
+    uint8_t *d_raw = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    float4 *d_srcPremul = reinterpret_cast<float4 *>(GpuScratchPool::ensure(pool->bufA, pool->capA, srcPremulBytes));
+    if (!staging || !d_raw || !d_srcPremul) return false;
+
+    parallelReadBytes(device, staging, srcRect, bpp);
+    cudaMemcpyAsync(d_raw, staging, srcBytes, cudaMemcpyHostToDevice, st);
+    KisCuda::launchUnpackToPremulFloat4(d_raw, d_srcPremul, int(srcPixels), cudaFmt, st);
+
+    KisCuda::GpuWaveParams p{};
+    p.colorFmt = cudaFmt;
+    p.srcOriginX = srcRect.x();
+    p.srcOriginY = srcRect.y();
+    p.srcW = srcRect.width();
+    p.srcH = srcRect.height();
+    p.dstOriginX = applyRect.x();
+    p.dstOriginY = applyRect.y();
+    p.dstW = applyRect.width();
+    p.dstH = applyRect.height();
+    p.hWavelength = hWavelength;
+    p.hShift = hShift;
+    p.hAmplitude = hAmplitude;
+    p.hShape = hShape;
+    p.vWavelength = vWavelength;
+    p.vShift = vShift;
+    p.vAmplitude = vAmplitude;
+    p.vShape = vShape;
+
+    KisCuda::launchWaveFilter(d_srcPremul, d_raw, p, st);
+    cudaMemcpyAsync(staging, d_raw, dstBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, applyRect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("WAVE_GPU rect=%dx%d amp=%d,%d ms=%.2fms",
+                            applyRect.width(), applyRect.height(), hAmplitude, vAmplitude,
+                            tOp.nsecsElapsed() * 1e-6);
+    }
+    return true;
+}
+
+bool KisGpuImageOps::applyOilPaint(KisPaintDeviceSP device,
+                                   const QRect &applyRect,
+                                   int brushSize,
+                                   int smoothness)
+{
+    if (!device || applyRect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
+    if (brushSize < 1 || brushSize > 7 || smoothness < 1 || smoothness > 255) return false;
+    const int64_t dstPixels = int64_t(applyRect.width()) * int64_t(applyRect.height());
+    if (dstPixels < 4096 || dstPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
+    const int cudaFmt = toCudaFmt(fmt);
+    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+
+    const QRect srcRect = applyRect.adjusted(-brushSize, -brushSize, brushSize, brushSize);
+    const int64_t srcPixels = int64_t(srcRect.width()) * int64_t(srcRect.height());
+    if (srcPixels > 256LL * 1024LL * 1024LL) return false;
+
+    const auto luma = device->colorSpace()->lumaCoefficients();
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tOp;
+    if (prof) tOp.start();
+
+    QMutexLocker opsLock(&s_opsMutex);
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    cudaStream_t st = ctx->computeStream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+
+    const int bpp = kisGpuBytesPerPixel(fmt);
+    const size_t srcBytes = size_t(srcPixels) * size_t(bpp);
+    const size_t dstBytes = size_t(dstPixels) * size_t(bpp);
+
+    uint8_t *staging = ctx->acquireStagingBuffer(srcBytes);
+    uint8_t *d_src = reinterpret_cast<uint8_t *>(ctx->acquireDeviceScratch(srcBytes));
+    uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufA, pool->capA, dstBytes));
+    if (!staging || !d_src || !d_dst) return false;
+
+    parallelReadBytes(device, staging, srcRect, bpp);
+    cudaMemcpyAsync(d_src, staging, srcBytes, cudaMemcpyHostToDevice, st);
+
+    KisCuda::GpuOilPaintParams p{};
+    p.colorFmt = cudaFmt;
+    p.srcW = srcRect.width();
+    p.srcH = srcRect.height();
+    p.dstW = applyRect.width();
+    p.dstH = applyRect.height();
+    p.radius = brushSize;
+    p.smoothness = smoothness;
+    p.lumaR = float(luma[0]);
+    p.lumaG = float(luma[1]);
+    p.lumaB = float(luma[2]);
+
+    KisCuda::launchOilPaint(d_src, d_dst, p, st);
+    cudaMemcpyAsync(staging, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+    parallelWriteBytes(device, staging, applyRect, bpp);
+
+    if (prof) {
+        KisGpuProfiler::log("OILPAINT_GPU r=%d smooth=%d rect=%dx%d ms=%.2fms",
+                            brushSize, smoothness, applyRect.width(), applyRect.height(),
+                            tOp.nsecsElapsed() * 1e-6);
     }
     return true;
 }

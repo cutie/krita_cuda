@@ -191,4 +191,53 @@ bool tryTransformDeviceProjective(KisPaintDevice *srcDevice,
     return cb->tryTransformDeviceProjective(srcDevice, dstDevice, forwardTransform, cropBounds, nearestNeighbor);
 }
 
+bool tryApplyRandomNoise(KisPaintDevice *device,
+                         const QRect &applyRect,
+                         int level,
+                         int opacity,
+                         bool grayscale,
+                         uint64_t seedThreshold,
+                         uint64_t seedRed,
+                         uint64_t seedGreen,
+                         uint64_t seedBlue)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyRandomNoise || !device || applyRect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyRandomNoise(device, applyRect, level, opacity, grayscale,
+                                   seedThreshold, seedRed, seedGreen, seedBlue);
+}
+
+bool tryApplyWave(KisPaintDevice *device,
+                  const QRect &applyRect,
+                  int hWavelength,
+                  int hShift,
+                  int hAmplitude,
+                  int hShape,
+                  int vWavelength,
+                  int vShift,
+                  int vAmplitude,
+                  int vShape)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyWave || !device || applyRect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyWave(device, applyRect, hWavelength, hShift, hAmplitude, hShape,
+                            vWavelength, vShift, vAmplitude, vShape);
+}
+
+bool tryApplyOilPaint(KisPaintDevice *device,
+                      const QRect &applyRect,
+                      int brushSize,
+                      int smoothness)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyOilPaint || !device || applyRect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyOilPaint(device, applyRect, brushSize, smoothness);
+}
+
 } // namespace KisGpuMergeHook

@@ -39,6 +39,7 @@
 #include <kis_paint_device.h>
 #include "widgets/kis_multi_integer_filter_widget.h"
 #include <KisGlobalResourcesInterface.h>
+#include <KisGpuMergeHook.h>
 
 
 KisOilPaintFilter::KisOilPaintFilter() : KisFilter(id(), FiltersCategoryArtisticId, i18n("&Oilpaint..."))
@@ -59,6 +60,10 @@ void KisOilPaintFilter::processImpl(KisPaintDeviceSP device,
     //read the filter configuration values from the KisFilterConfiguration object
     const quint32 brushSize = config ? config->getInt("brushSize", 1) : 1;
     const quint32 smooth = config ? config->getInt("smooth", 30) : 30;
+
+    if (KisGpuMergeHook::tryApplyOilPaint(device.data(), applyRect, int(brushSize), int(smooth))) {
+        return;
+    }
 
     OilPaint(device, device, applyRect, brushSize, smooth, progressUpdater);
 }

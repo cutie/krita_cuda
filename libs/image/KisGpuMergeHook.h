@@ -76,6 +76,29 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                          const QTransform &forwardTransform,
                                          const QRect &cropBounds,
                                          bool nearestNeighbor) = nullptr;
+    bool (*tryApplyRandomNoise)(KisPaintDevice *device,
+                                const QRect &applyRect,
+                                int level,
+                                int opacity,
+                                bool grayscale,
+                                uint64_t seedThreshold,
+                                uint64_t seedRed,
+                                uint64_t seedGreen,
+                                uint64_t seedBlue) = nullptr;
+    bool (*tryApplyWave)(KisPaintDevice *device,
+                         const QRect &applyRect,
+                         int hWavelength,
+                         int hShift,
+                         int hAmplitude,
+                         int hShape,
+                         int vWavelength,
+                         int vShift,
+                         int vAmplitude,
+                         int vShape) = nullptr;
+    bool (*tryApplyOilPaint)(KisPaintDevice *device,
+                             const QRect &applyRect,
+                             int brushSize,
+                             int smoothness) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -140,6 +163,29 @@ KRITAIMAGE_EXPORT bool tryTransformDeviceProjective(KisPaintDevice *srcDevice,
                                                     const QTransform &forwardTransform,
                                                     const QRect &cropBounds,
                                                     bool nearestNeighbor);
+KRITAIMAGE_EXPORT bool tryApplyRandomNoise(KisPaintDevice *device,
+                                           const QRect &applyRect,
+                                           int level,
+                                           int opacity,
+                                           bool grayscale,
+                                           uint64_t seedThreshold,
+                                           uint64_t seedRed,
+                                           uint64_t seedGreen,
+                                           uint64_t seedBlue);
+KRITAIMAGE_EXPORT bool tryApplyWave(KisPaintDevice *device,
+                                    const QRect &applyRect,
+                                    int hWavelength,
+                                    int hShift,
+                                    int hAmplitude,
+                                    int hShape,
+                                    int vWavelength,
+                                    int vShift,
+                                    int vAmplitude,
+                                    int vShape);
+KRITAIMAGE_EXPORT bool tryApplyOilPaint(KisPaintDevice *device,
+                                        const QRect &applyRect,
+                                        int brushSize,
+                                        int smoothness);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

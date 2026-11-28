@@ -319,6 +319,19 @@ private Q_SLOTS:
                                                   QPointF(2500, 2500), QPointF(5000, 2500),
                                                   2, 0, false, true, 1.0f, gradLut.data()));
         qInfo() << "[GPU Gradient Fill 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Random Noise, Wave, and Oil Paint
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyRandomNoise(bigDev, QRect(0, 0, 5000, 5000), 50, 80, false, 11, 22, 33, 44));
+        qInfo() << "[GPU Random Noise 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyWave(bigDev, QRect(0, 0, 5000, 5000), 50, 25, 12, 0, 50, 25, 12, 1));
+        qInfo() << "[GPU Wave 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyOilPaint(bigDev, QRect(0, 0, 5000, 5000), 5, 30));
+        qInfo() << "[GPU Oil Paint r=5 smooth=30 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 
     void testGeneralLayerStackGpuMerge()
