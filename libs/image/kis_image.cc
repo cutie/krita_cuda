@@ -2467,6 +2467,18 @@ void KisImage::requestProjectionUpdate(KisNode *node, const QVector<QRect> &rect
         m_d->requestProjectionUpdateImpl(node, allSplitRects, boundRect, flags);
 
     } else {
+        if (currentLevelOfDetail() == 0 && !rects.isEmpty()) {
+            QRect united;
+            for (const QRect &rc : rects) {
+                united |= rc;
+            }
+            united &= bounds();
+            if (!united.isEmpty() && KisGpuMergeHook::tryFastMerge(this, node, united, 0)) {
+                notifyProjectionUpdated(united);
+                KisNodeGraphListener::requestProjectionUpdate(node, rects, flags);
+                return;
+            }
+        }
         m_d->requestProjectionUpdateImpl(node, rects, bounds(), flags);
     }
 

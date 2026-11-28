@@ -2033,12 +2033,16 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             KisCommandUtils::CompositeCommand *wrapper = new KisCommandUtils::CompositeCommand(parentCommand);
             wrapper->addCommand(layerTrans->endAndTake());
         }
+        // Record post-transaction sequenceNumber so the next stroke keeps activeMirror hot in VRAM (zero re-upload!)
+        m_d->activeMirror->recordSequenceNumber(m_d->paintLayer->paintDevice());
         m_d->indirectMirror->releaseAllTiles();
         if (m_d->maskingBrushMirror) {
             m_d->maskingBrushMirror->releaseAllTiles();
         }
         releaseIndirectOnLayer();
-        m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
+        if (m_d->activeTransMaskDev) {
+            m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
+        }
     } else {
         // Build-up mode: existingTransaction is already active on paintLayer->paintDevice()
         Q_UNUSED(existingTransaction);
