@@ -31,6 +31,7 @@
 #include "KisColorSmudgeStrategyMaskLegacy.h"
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuProfiler.h>
 #include <KisGpuStrokeSession.h>
 #endif
 
@@ -183,10 +184,16 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
     if (KisGpuStrokeSession *gpu = KisGpuStrokeSession::forTargetDevice(painter()->device().data())) {
-        if (!painter()->hasMirroring() &&
-            brush->brushApplication() != GRADIENTMAP &&
-            !m_paintThicknessOption.isChecked() &&
-            !m_smudgeRadiusOption.isChecked()) {
+        const char *fallbackReason = nullptr;
+        if (brush->brushApplication() == GRADIENTMAP) {
+            fallbackReason = "gradientmap_tip";
+        } else if (m_paintThicknessOption.isChecked()) {
+            fallbackReason = "paint_thickness_enabled";
+        } else if (m_smudgeRadiusOption.isChecked()) {
+            fallbackReason = "smudge_radius_enabled";
+        }
+
+        if (!fallbackReason) {
             const int dstW = std::max(1, brush->maskWidth(shape, 0.0, 0.0, info));
             const int dstH = std::max(1, brush->maskHeight(shape, 0.0, 0.0, info));
             const QRect gpuDabRect(qRound(scatteredPos.x() - dstW * 0.5),
@@ -217,26 +224,47 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                 m_hsvTransform->transform(paintColor.data(), paintColor.data(), 1);
             }
 
-            QRect gpuDirty;
             const bool isDulling = (m_smudgeRateOption.mode() == KisSmudgeLengthOptionData::DULLING_MODE);
-            if (gpu->stampColorSmudgeDab(brush,
-                                         prevPos,
-                                         newCenterPos,
-                                         shape,
-                                         info,
-                                         paintColor,
-                                         fpOpacity,
-                                         smudgeRate,
-                                         colorRate,
-                                         isDulling,
-                                         m_smudgeRateOption.smearAlpha(),
-                                         m_overlayModeData.isChecked,
-                                         &gpuDirty)) {
-                if (!gpuDirty.isEmpty()) {
-                    painter()->addDirtyRect(gpuDirty);
+            const QVector<QPointF> prevPts = painter()->hasMirroring()
+                ? painter()->calculateAllMirroredPoints(prevPos)
+                : QVector<QPointF>{prevPos};
+            const QVector<QPointF> newPts = painter()->hasMirroring()
+                ? painter()->calculateAllMirroredPoints(newCenterPos)
+                : QVector<QPointF>{newCenterPos};
+            const int nPts = std::min(prevPts.size(), newPts.size());
+
+            bool allOk = (nPts > 0);
+            QRect totalDirty;
+            for (int pi = 0; pi < nPts; ++pi) {
+                QRect gpuDirty;
+                if (gpu->stampColorSmudgeDab(brush,
+                                             prevPts[pi],
+                                             newPts[pi],
+                                             shape,
+                                             info,
+                                             paintColor,
+                                             fpOpacity,
+                                             smudgeRate,
+                                             colorRate,
+                                             isDulling,
+                                             m_smudgeRateOption.smearAlpha(),
+                                             m_overlayModeData.isChecked,
+                                             &gpuDirty)) {
+                    totalDirty |= gpuDirty;
+                } else {
+                    allOk = false;
+                }
+            }
+            if (allOk) {
+                if (!totalDirty.isEmpty()) {
+                    painter()->addDirtyRect(totalDirty);
                 }
                 return spacingInfo;
             }
+            fallbackReason = "stampColorSmudgeDab_failed";
+        }
+        if (KisGpuProfiler::enabled() && m_firstRun) {
+            KisGpuProfiler::log("COLORSMUDGE_CPU_FALLBACK reason=%s", fallbackReason);
         }
     }
 #endif

@@ -10,6 +10,7 @@ set(kritagpu_LIB_SRCS
     KisCudaContext.cpp
     KisGpuTileCache.cpp
     KisGpuCanvasPresenter.cpp
+    KisGpuProfiler.cpp
     KisGpuStrokeSession.cpp
 )
 

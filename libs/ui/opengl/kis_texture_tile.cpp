@@ -176,9 +176,10 @@ void KisTextureTile::setPreparedLodPlane(int lod)
     m_needsMipmapRegeneration = false;
 }
 
-void KisTextureTile::markUpdatedExternally()
+void KisTextureTile::markUpdatedExternally(bool mipsGenerated)
 {
     m_mipmapHasBeenAllocated = true;
+    m_needsMipmapRegeneration = !mipsGenerated;
     setPreparedLodPlane(0);
 }
 

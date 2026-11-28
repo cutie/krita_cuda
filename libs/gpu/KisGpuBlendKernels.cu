@@ -534,68 +534,147 @@ __device__ __forceinline__ float evalAnalyticMask(const GpuDabParams &p, int px,
     return opacity;
 }
 
+__device__ __forceinline__ float applyPatternTextureOp(int op, float src, float dst, float strength, int softTex)
+{
+    const float invStr = 1.0f - strength;
+    const float effSrc = softTex ? (src + invStr - src * invStr) : src;
+    const float effDst = softTex ? dst : (dst * strength);
+    switch (op) {
+    case MaskingMult:
+        return clamp01(effSrc * effDst);
+    case MaskingDarken:
+        return fminf(effSrc, effDst);
+    case MaskingOverlay:
+        return clamp01(effDst < 0.5f ? (2.0f * effSrc * effDst) : (1.0f - 2.0f * (1.0f - effSrc) * (1.0f - effDst)));
+    case MaskingDodge:
+        if (effSrc >= 0.99999f) return 1.0f;
+        return clamp01(effDst / fmaxf(1.0f - effSrc, 1e-6f));
+    case MaskingBurn:
+        if (effSrc <= 1e-6f) return 0.0f;
+        return clamp01(1.0f - (1.0f - effDst) / fmaxf(effSrc, 1e-6f));
+    case MaskingLinearBurn:
+        return clamp01(effSrc + effDst - 1.0f);
+    case MaskingLinearDodge:
+        return clamp01(effSrc + effDst);
+    case MaskingHardMix:
+        return (effSrc + effDst >= 1.0f) ? 1.0f : 0.0f;
+    case MaskingHardMixSofter:
+        return clamp01(3.0f * effDst - 2.0f * (1.0f - effSrc));
+    case MaskingSubtract:
+        return clamp01(effDst - effSrc);
+    case MaskingHeight:
+    case MaskingHeightPs: {
+        const float modDst = dst * (1.0f + strength);
+        const float ss = src * strength;
+        return clamp01(fmaxf(modDst * (1.0f - ss), modDst - ss));
+    }
+    case MaskingLinearHeight:
+    case MaskingLinearHeightPs: {
+        const float modDst = dst * (1.0f + strength);
+        return clamp01(modDst - src * strength);
+    }
+    default:
+        return dst;
+    }
+}
+
 template<int FMT>
 __device__ __forceinline__ bool evalDabSample(const GpuDabParams &p, int px, int py, float4 &outColor, float &outMask)
 {
     if (px < p.minX || px >= p.maxX || py < p.minY || py >= p.maxY) {
         return false;
     }
+    bool hit = false;
     if (p.dabKind == DabAnalyticMask) {
         const float m = evalAnalyticMask(p, px, py);
-        if (m <= 0.0f) return false;
-        outColor = make_float4(p.paintColor[0], p.paintColor[1], p.paintColor[2], p.paintColor[3]);
-        outMask = m;
-        return true;
-    }
-    if (p.dabKind == DabTextureTip) {
+        if (m > 0.0f) {
+            outColor = make_float4(p.paintColor[0], p.paintColor[1], p.paintColor[2], p.paintColor[3]);
+            outMask = m;
+            hit = true;
+        }
+    } else if (p.dabKind == DabTextureTip) {
         const float dx = (float(px) + 0.5f) - p.tipInvCenterX;
         const float dy = (float(py) + 0.5f) - p.tipInvCenterY;
         const float u = 0.5f + dx * p.tipDuDx + dy * p.tipDuDy;
         const float v = 0.5f + dx * p.tipDvDx + dy * p.tipDvDy;
-        if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
-            return false;
+        if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+            const float4 tip = tex2D<float4>(p.tipTex, u, v);
+            float alpha = tip.w;
+            if (p.softness != 1.0f && p.softness > 0.0f) {
+                alpha = powf(clamp01(alpha), 1.0f / fmaxf(0.05f, p.softness));
+            }
+            if (p.sharpnessThreshold >= 0.0f) {
+                alpha = (alpha >= p.sharpnessThreshold) ? 1.0f : 0.0f;
+            }
+            if (alpha > 0.0f) {
+                if (p.tipApplication == 2) {
+                    outColor = make_float4(tip.x, tip.y, tip.z, 1.0f);
+                    outMask = alpha;
+                } else if (p.tipApplication == 1) {
+                    float r = p.paintColor[0], g = p.paintColor[1], b = p.paintColor[2];
+                    const float tipLum = getLightnessHSY(tip.x, tip.y, tip.z);
+                    const float delta = (tipLum - 0.5f) * 2.0f * p.lightnessStrength;
+                    setLightnessHSY(r, g, b, clamp01(getLightnessHSY(r, g, b) + delta));
+                    outColor = make_float4(r, g, b, p.paintColor[3]);
+                    outMask = alpha;
+                } else {
+                    outColor = make_float4(p.paintColor[0], p.paintColor[1], p.paintColor[2], p.paintColor[3]);
+                    outMask = alpha;
+                }
+                hit = true;
+            }
         }
-        const float4 tip = tex2D<float4>(p.tipTex, u, v);
-        float alpha = tip.w;
-        if (p.softness != 1.0f && p.softness > 0.0f) {
-            alpha = powf(clamp01(alpha), 1.0f / fmaxf(0.05f, p.softness));
-        }
-        if (p.sharpnessThreshold >= 0.0f) {
-            alpha = (alpha >= p.sharpnessThreshold) ? 1.0f : 0.0f;
-        }
-        if (alpha <= 0.0f) return false;
-
-        if (p.tipApplication == 2) {
-            // IMAGESTAMP
-            outColor = make_float4(tip.x, tip.y, tip.z, 1.0f);
-            outMask = alpha;
-        } else if (p.tipApplication == 1) {
-            // LIGHTNESSMAP
-            float r = p.paintColor[0], g = p.paintColor[1], b = p.paintColor[2];
-            const float tipLum = getLightnessHSY(tip.x, tip.y, tip.z);
-            const float delta = (tipLum - 0.5f) * 2.0f * p.lightnessStrength;
-            setLightnessHSY(r, g, b, clamp01(getLightnessHSY(r, g, b) + delta));
-            outColor = make_float4(r, g, b, p.paintColor[3]);
-            outMask = alpha;
-        } else {
-            // ALPHAMASK
-            outColor = make_float4(p.paintColor[0], p.paintColor[1], p.paintColor[2], p.paintColor[3]);
-            outMask = alpha;
-        }
-        return true;
-    }
-    if (p.dabKind == DabUploadedBuffer && p.d_uploadedDab != nullptr) {
+    } else if (p.dabKind == DabUploadedBuffer && p.d_uploadedDab != nullptr) {
         const int lx = px - p.uploadedX;
         const int ly = py - p.uploadedY;
-        if (lx < 0 || lx >= p.uploadedW || ly < 0 || ly >= p.uploadedH) {
-            return false;
+        if (lx >= 0 && lx < p.uploadedW && ly >= 0 && ly < p.uploadedH) {
+            const int off = ly * p.uploadedW + lx;
+            outColor = loadPx<FMT>(p.d_uploadedDab, off);
+            outMask = p.d_uploadedMaskU8 ? (float(p.d_uploadedMaskU8[off]) * (1.0f / 255.0f)) : 1.0f;
+            hit = (outColor.w * outMask) > 0.0f;
         }
-        const int off = ly * p.uploadedW + lx;
-        outColor = loadPx<FMT>(p.d_uploadedDab, off);
-        outMask = p.d_uploadedMaskU8 ? (float(p.d_uploadedMaskU8[off]) * (1.0f / 255.0f)) : 1.0f;
-        return (outColor.w * outMask) > 0.0f;
     }
-    return false;
+
+    if (!hit) return false;
+
+    if (p.patternOp != MaskingNone && p.patternTex != 0 && p.patternW > 0 && p.patternH > 0) {
+        const float pu = (float(px - p.patternOffX) + 0.5f) / float(p.patternW);
+        const float pv = (float(py - p.patternOffY) + 0.5f) / float(p.patternH);
+        const float texVal = tex2D<float>(p.patternTex, pu, pv);
+        outMask = applyPatternTextureOp(p.patternOp, texVal, outMask, p.patternStrength, p.patternSoftTexturing);
+        if (outMask <= 0.0f) return false;
+    }
+    return true;
+}
+
+__device__ __forceinline__ float applyMaskingBrushOp(int op, float src, float dst)
+{
+    switch (op) {
+    case MaskingMult:
+        return clamp01(src * dst);
+    case MaskingDarken:
+        return fminf(src, dst);
+    case MaskingOverlay:
+        return clamp01(dst < 0.5f ? (2.0f * src * dst) : (1.0f - 2.0f * (1.0f - src) * (1.0f - dst)));
+    case MaskingDodge:
+        if (src >= 0.99999f) return 1.0f;
+        return clamp01(dst / fmaxf(1.0f - src, 1e-6f));
+    case MaskingBurn:
+        if (src <= 1e-6f) return 0.0f;
+        return clamp01(1.0f - (1.0f - dst) / fmaxf(src, 1e-6f));
+    case MaskingLinearBurn:
+        return clamp01(src + dst - 1.0f);
+    case MaskingLinearDodge:
+        return clamp01(src + dst);
+    case MaskingHardMix:
+        return (src + dst >= 1.0f) ? 1.0f : 0.0f;
+    case MaskingHardMixSofter:
+        return clamp01(3.0f * dst - 2.0f * (1.0f - src));
+    case MaskingSubtract:
+        return clamp01(dst - src);
+    default:
+        return dst;
+    }
 }
 
 template<int FMT>
@@ -619,17 +698,36 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
 
     if (p.hasIndirect) {
         float4 indPx = loadPx<FMT>(job.indirectTile, idx);
+        float maskBrushVal = job.maskingBrushTile ? (float(job.maskingBrushTile[idx]) * (1.0f / 255.0f)) : 0.0f;
+
         if (p.dabKind != DabNone) {
             float4 dabCol;
             float dabMask = 0.0f;
             if (evalDabSample<FMT>(p, px, py, dabCol, dabMask)) {
-                if (p.indirectBlendMode == BlendAlphaDarken) {
-                    applyAlphaDarken(dabCol, dabMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, indPx);
+                if (p.stampToMaskingTile && job.maskingBrushTile != nullptr) {
+                    // Masking brush stamps into Alpha8 maskingBrushTile (GrayA8 gray*alpha)
+                    float4 mPx = make_float4(1.0f, 1.0f, 1.0f, maskBrushVal);
+                    const float grayVal = clamp01(0.299f * dabCol.x + 0.587f * dabCol.y + 0.114f * dabCol.z);
+                    float4 mSrc = make_float4(1.0f, 1.0f, 1.0f, grayVal * dabCol.w);
+                    if (p.indirectBlendMode == BlendAlphaDarken) {
+                        applyAlphaDarken(mSrc, dabMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, mPx);
+                    } else {
+                        applyGeneralBlend(p.indirectBlendMode, mSrc, dabMask, p.dabOpacity * p.dabFlow, CHANNEL_MASK_ALL, false, mPx);
+                    }
+                    maskBrushVal = clamp01(mPx.w);
+                    job.maskingBrushTile[idx] = static_cast<uint8_t>(__float2uint_rn(maskBrushVal * 255.0f));
                 } else {
-                    applyGeneralBlend(p.indirectBlendMode, dabCol, dabMask, p.dabOpacity * p.dabFlow, CHANNEL_MASK_ALL, isFloatFmt, indPx);
+                    if (p.indirectBlendMode == BlendAlphaDarken) {
+                        applyAlphaDarken(dabCol, dabMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, indPx);
+                    } else {
+                        applyGeneralBlend(p.indirectBlendMode, dabCol, dabMask, p.dabOpacity * p.dabFlow, CHANNEL_MASK_ALL, isFloatFmt, indPx);
+                    }
+                    storePx<FMT>(job.indirectTile, idx, indPx);
                 }
-                storePx<FMT>(job.indirectTile, idx, indPx);
             }
+        }
+        if (p.maskingBrushOp != MaskingNone && job.maskingBrushTile != nullptr) {
+            indPx.w = applyMaskingBrushOp(p.maskingBrushOp, maskBrushVal, indPx.w);
         }
         // Preview indirect target onto active layer (applying selection, alpha lock, and stroke blend mode)
         applyGeneralBlend(p.strokeBlendMode, indPx, selMask, p.strokeOpacity, p.strokeChannelMask, isFloatFmt, layerEffectivePx);
@@ -701,19 +799,24 @@ template<int FMT>
 __global__ void commitIndirectToActiveKernel(const GpuCommitIndirectJob *jobs,
                                              int blendMode,
                                              float opacity,
-                                             uint8_t channelMask)
+                                             uint8_t channelMask,
+                                             int maskingBrushOp)
 {
     const int tx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ty = blockIdx.y * blockDim.y + threadIdx.y;
     if (tx >= MACRO_TILE_DIM || ty >= MACRO_TILE_DIM) return;
 
-    const GpuCommitIndirectJob job = jobs[blockIdx.z];
+    const GpuCommitIndirectJob &job = jobs[blockIdx.z];
     if (!job.activeTile || !job.indirectTile) return;
 
     const int idx = ty * MACRO_TILE_DIM + tx;
     constexpr bool isFloatFmt = (FMT == FmtRGBA16F || FMT == FmtRGBA32F);
     float4 dst = loadPx<FMT>(job.activeTile, idx);
-    const float4 src = loadPx<FMT>(job.indirectTile, idx);
+    float4 src = loadPx<FMT>(job.indirectTile, idx);
+    if (maskingBrushOp != MaskingNone && job.maskingBrushTile != nullptr) {
+        const float maskVal = float(job.maskingBrushTile[idx]) * (1.0f / 255.0f);
+        src.w = applyMaskingBrushOp(maskingBrushOp, maskVal, src.w);
+    }
     const float sel = job.selectionTile ? (float(job.selectionTile[idx]) * (1.0f / 255.0f)) : 1.0f;
     applyGeneralBlend(blendMode, src, sel, opacity, channelMask, isFloatFmt, dst);
     storePx<FMT>(job.activeTile, idx, dst);
@@ -820,16 +923,17 @@ void launchCommitIndirectToActive(const GpuCommitIndirectJob *d_jobs,
                                   int blendMode,
                                   float opacity,
                                   uint8_t channelMask,
+                                  int maskingBrushOp,
                                   cudaStream_t stream)
 {
     if (numJobs <= 0) return;
     const dim3 block(16, 16, 1);
     const dim3 grid(MACRO_TILE_DIM / 16, MACRO_TILE_DIM / 16, numJobs);
     switch (colorFmt) {
-    case FmtBGRA8:   commitIndirectToActiveKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask); break;
-    case FmtBGRA16:  commitIndirectToActiveKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask); break;
-    case FmtRGBA16F: commitIndirectToActiveKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask); break;
-    case FmtRGBA32F: commitIndirectToActiveKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask); break;
+    case FmtBGRA8:   commitIndirectToActiveKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask, maskingBrushOp); break;
+    case FmtBGRA16:  commitIndirectToActiveKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask, maskingBrushOp); break;
+    case FmtRGBA16F: commitIndirectToActiveKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask, maskingBrushOp); break;
+    case FmtRGBA32F: commitIndirectToActiveKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_jobs, blendMode, opacity, channelMask, maskingBrushOp); break;
     default: break;
     }
 }

@@ -33,7 +33,10 @@
 #include "KisAsynchronousStrokeUpdateHelper.h"
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <kis_image.h>
 #include <KisCudaContext.h>
+#include <KisGpuProfiler.h>
+#include <KisGpuStrokeSession.h>
 #endif
 
 struct FreehandStrokeStrategy::Private
@@ -296,7 +299,7 @@ void FreehandStrokeStrategy::issueSetDirtySignals()
         dirtyRects.append(maskedPainter->takeDirtyRegion());
     }
 
-    if (needsMaskingUpdates()) {
+    if (needsMaskingUpdates() && !isGpuStrokeActive()) {
 
         // optimize the rects so that they would never intersect with each other!
         // that is a mandatory step for the multithreaded execution of merging jobs
@@ -341,6 +344,24 @@ KisStrokeStrategy* FreehandStrokeStrategy::createLodClone(int levelOfDetail)
 {
     if (!m_d->resources->presetAllowsLod()) return 0;
     if (!m_d->resources->currentNode()->supportsLodPainting()) return 0;
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    // When CUDA GPU stroke acceleration is available for this layer/brush, bypass CPU Instant Preview
+    // (LoD > 0) completely so we paint directly at 100% full resolution on the GPU with zero pop-in!
+    const QString paintOpId = m_d->resources->currentPaintOpPreset()
+        ? m_d->resources->currentPaintOpPreset()->paintOp().id()
+        : QString();
+    if (KisGpuStrokeSession::canAccelerateStroke(m_d->resources->image(),
+                                                 m_d->resources->currentNode(),
+                                                 paintOpId)) {
+        if (KisGpuProfiler::enabled()) {
+            KisGpuProfiler::log("LOD_BYPASS_FOR_GPU lod=%d paintOp=%s masked=%d",
+                                levelOfDetail, qPrintable(paintOpId),
+                                m_d->resources->needsMaskingBrushRendering() ? 1 : 0);
+        }
+        return 0;
+    }
+#endif
 
     FreehandStrokeStrategy *clone = new FreehandStrokeStrategy(*this, levelOfDetail);
     return clone;

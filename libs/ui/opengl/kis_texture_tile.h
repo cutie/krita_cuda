@@ -94,7 +94,7 @@ public:
      * Called after the level 0 plane *and* the mip pyramid were rewritten
      * outside of update() (e.g. by the CUDA GPU canvas presenter).
      */
-    void markUpdatedExternally();
+    void markUpdatedExternally(bool mipsGenerated = true);
 
 private:
     inline void setTextureParameters();

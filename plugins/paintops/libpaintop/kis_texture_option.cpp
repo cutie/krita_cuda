@@ -171,6 +171,46 @@ bool KisTextureOption::applyingGradient() const
     return m_texturingMode == KisTextureOptionData::GRADIENT;
 }
 
+bool KisTextureOption::extractGpuTextureMask(KisPaintDeviceSP *outMaskDev,
+                                             QRect *outMaskBounds,
+                                             int *outOffX,
+                                             int *outOffY,
+                                             QString *outModeId,
+                                             float *outStrength,
+                                             bool *outSoftTexturing,
+                                             const KisPaintInformation &info) const
+{
+    if (!m_enabled || !m_maskInfo || !m_maskInfo->isValid()) return false;
+    QString modeId;
+    switch (m_texturingMode) {
+    case KisTextureOptionData::MULTIPLY: modeId = COMPOSITE_MULT; break;
+    case KisTextureOptionData::SUBTRACT: modeId = COMPOSITE_SUBTRACT; break;
+    case KisTextureOptionData::DARKEN: modeId = COMPOSITE_DARKEN; break;
+    case KisTextureOptionData::OVERLAY: modeId = COMPOSITE_OVERLAY; break;
+    case KisTextureOptionData::COLOR_DODGE: modeId = COMPOSITE_DODGE; break;
+    case KisTextureOptionData::COLOR_BURN: modeId = COMPOSITE_BURN; break;
+    case KisTextureOptionData::LINEAR_DODGE: modeId = COMPOSITE_LINEAR_DODGE; break;
+    case KisTextureOptionData::LINEAR_BURN: modeId = COMPOSITE_LINEAR_BURN; break;
+    case KisTextureOptionData::HARD_MIX_PHOTOSHOP: modeId = COMPOSITE_HARD_MIX_PHOTOSHOP; break;
+    case KisTextureOptionData::HARD_MIX_SOFTER_PHOTOSHOP: modeId = COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP; break;
+    case KisTextureOptionData::HEIGHT: modeId = QStringLiteral("height"); break;
+    case KisTextureOptionData::LINEAR_HEIGHT: modeId = QStringLiteral("linear_height"); break;
+    case KisTextureOptionData::HEIGHT_PHOTOSHOP: modeId = QStringLiteral("height_photoshop"); break;
+    case KisTextureOptionData::LINEAR_HEIGHT_PHOTOSHOP: modeId = QStringLiteral("linear_height_photoshop"); break;
+    default: return false; // LIGHTNESS / GRADIENT keep CPU fallback
+    }
+    const QRect mb = m_maskInfo->maskBounds();
+    if (mb.isEmpty()) return false;
+    *outMaskDev = m_maskInfo->mask();
+    *outMaskBounds = mb;
+    *outOffX = effectiveOffsetX(info);
+    *outOffY = effectiveOffsetY(info);
+    *outModeId = modeId;
+    *outStrength = float(m_strengthOption.apply(info));
+    *outSoftTexturing = m_useSoftTexturing;
+    return (*outMaskDev != nullptr);
+}
+
 bool KisTextureOption::applyingGradient(const KisPropertiesConfiguration *settings)
 {
     KisTextureOptionData data;

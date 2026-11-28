@@ -1153,16 +1153,30 @@ KisUpdateInfoSP KisOpenGLCanvasRenderer::startUpdateCanvasProjection(const QRect
 }
 
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include "KisGpuProfiler.h"
+#endif
+
 QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
 {
 #ifdef HAVE_KRITA_CUDA_CANVAS
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tUp;
+    if (prof) tUp.start();
     if (const KisGpuCanvasUpdateInfo *gpuInfo = dynamic_cast<const KisGpuCanvasUpdateInfo *>(info.data())) {
         KisImageSP img = d->openGLImageTextures->image();
         const QRect rc = gpuInfo->dirtyImageRect();
         const KisGpuLayerMirror *mirror = img ? KisGpuStrokeSession::validProjectionMirror(img, rc) : nullptr;
         const KoColor defColor = (img && img->projection()) ? img->projection()->defaultPixel() : KoColor();
         const quint8 *defPx = (img && img->projection()) ? defColor.data() : nullptr;
-        if (!mirror || !d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx)) {
+        const bool needMips = (coordinatesConverter()->effectiveZoom() < 0.999);
+        if (!mirror || !d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx, needMips)) {
+            if (prof) {
+                KisGpuProfiler::log("CANVAS_UPDATE_FALLBACK reason=%s rect=%dx%d gpuActive=%d",
+                                    !mirror ? "no_valid_mirror" : "present_failed",
+                                    rc.width(), rc.height(),
+                                    d->openGLImageTextures->isGpuPresentActive() ? 1 : 0);
+            }
             if (img) {
                 KisOpenGLUpdateInfoSP fallback = d->openGLImageTextures->updateCache(rc, img);
                 d->openGLImageTextures->recalculateCache(fallback, d->lodSwitchInProgress);
@@ -1176,6 +1190,16 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
     bool isOpenGLUpdateInfo = dynamic_cast<KisOpenGLUpdateInfo*>(info.data());
     if (isOpenGLUpdateInfo) {
         d->openGLImageTextures->recalculateCache(info, d->lodSwitchInProgress);
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (prof) {
+            const QRect rc = info->dirtyImageRect();
+            if (rc.width() >= 256 || rc.height() >= 256) {
+                KisGpuProfiler::log("CANVAS_UPDATE_CPU rect=%dx%d ms=%.2fms lodSwitch=%d",
+                                    rc.width(), rc.height(), tUp.nsecsElapsed() * 1e-6,
+                                    d->lodSwitchInProgress ? 1 : 0);
+            }
+        }
+#endif
     }
 
     const QRect dirty = kisGrowRect(coordinatesConverter()->imageToWidget(info->dirtyImageRect()).toAlignedRect(), 2);

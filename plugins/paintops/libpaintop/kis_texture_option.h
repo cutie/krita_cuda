@@ -48,6 +48,14 @@ public:
     static QList<KoResourceLoadResult> prepareLinkedResources(const KisPropertiesConfigurationSP setting, KisResourcesInterfaceSP resourcesInterface);
     static QList<KoResourceLoadResult> prepareEmbeddedResources(const KisPropertiesConfigurationSP setting, KisResourcesInterfaceSP resourcesInterface);
     bool applyingGradient() const;
+    bool extractGpuTextureMask(KisPaintDeviceSP *outMaskDev,
+                               QRect *outMaskBounds,
+                               int *outOffX,
+                               int *outOffY,
+                               QString *outModeId,
+                               float *outStrength,
+                               bool *outSoftTexturing,
+                               const KisPaintInformation &info) const;
 
     static bool applyingGradient(const KisPropertiesConfiguration *settings);
     static bool requiresEffectiveCompositeOp(const KisPropertiesConfiguration *settings);

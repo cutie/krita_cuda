@@ -4,6 +4,7 @@
 #include "KisGpuCanvasPresenter.h"
 #include "KisCudaContext.h"
 #include "KisCudaKernels.h"
+#include "KisGpuProfiler.h"
 #include "KisGpuTileCache.h"
 
 #include <QHash>
@@ -399,7 +400,8 @@ void KisGpuCanvasPresenter::releaseAllTextures()
 bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
                                     const QRect &imageBounds,
                                     const QVector<KisGpuGLTileTarget> &targets,
-                                    const quint8 *defaultPixel)
+                                    const quint8 *defaultPixel,
+                                    bool generateMips)
 {
     if (!m_d->configured || imageBounds.isEmpty()) return false;
     if (srcFormatFor(projection.format()) != m_d->srcFormat) return false;
@@ -409,7 +411,7 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t stream = ctx->computeStream();
 
-    const int levels = m_d->numMipmapLevels + 1;
+    const int levels = generateMips ? (m_d->numMipmapLevels + 1) : 1;
 
     // 1. Register any unseen GL textures first (before taking pointers into QHash!)
     QRect neededImageRect;
@@ -444,11 +446,24 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
         entries.push_back(&it.value());
     }
 
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tTotal, tStage;
+    static QElapsedTimer s_lastPresent;
+    double dtMs = 0.0;
+    if (prof) {
+        dtMs = s_lastPresent.isValid() ? s_lastPresent.nsecsElapsed() * 1e-6 : 0.0;
+        s_lastPresent.restart();
+        tTotal.start();
+        tStage.start();
+    }
+
     // 2. Map all in one call, refresh surface objects only when the backing array moved
     if (cudaGraphicsMapResources(int(resources.size()), resources.data(), stream) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
+    const double mapMs = prof ? tStage.nsecsElapsed() * 1e-6 : 0.0;
+    if (prof) tStage.restart();
     bool ok = true;
     for (TextureEntry *e : entries) {
         for (int l = 0; l < levels && ok; ++l) {
@@ -477,6 +492,9 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
         cudaGraphicsUnmapResources(int(resources.size()), resources.data(), stream);
         return false;
     }
+
+    const double surfMs = prof ? tStage.nsecsElapsed() * 1e-6 : 0.0;
+    if (prof) tStage.restart();
 
     // 3. Build dense macro-tile table + jobs into one pinned staging block
     const int c0 = KisGpuLayerMirror::pixelToMacroCoord(neededImageRect.left());
@@ -576,8 +594,18 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
             targets.size(), mipMaxW[size_t(l)], mipMaxH[size_t(l)], m_d->dstFormat, stream);
     }
 
+    const double launchMs = prof ? tStage.nsecsElapsed() * 1e-6 : 0.0;
+    if (prof) tStage.restart();
+
     const cudaError_t launchErr = cudaGetLastError();
     cudaGraphicsUnmapResources(int(resources.size()), resources.data(), stream);
+    if (prof) {
+        const double unmapMs = tStage.nsecsElapsed() * 1e-6;
+        const double totalMs = tTotal.nsecsElapsed() * 1e-6;
+        KisGpuProfiler::log("GL_PRESENT targets=%d rect=%dx%d dt=%.1fms map=%.2fms surf=%.2fms prep+launch=%.2fms unmap=%.2fms total=%.2fms",
+                            targets.size(), neededImageRect.width(), neededImageRect.height(),
+                            dtMs, mapMs, surfMs, launchMs, unmapMs, totalMs);
+    }
     if (launchErr != cudaSuccess) {
         warnKrita << "KisGpuCanvasPresenter: kernel launch failed:" << cudaGetErrorString(launchErr);
         return false;

@@ -187,7 +187,8 @@ public:
      */
     bool presentFromGpuProjection(const KisGpuLayerMirror &projection,
                                   const QRect &dirtyImageRect,
-                                  const quint8 *defaultPixel = nullptr);
+                                  const quint8 *defaultPixel = nullptr,
+                                  bool generateMips = true);
 
 Q_SIGNALS:
     void sigShowFloatingMessage(const QString &message, int timeout, bool priority);

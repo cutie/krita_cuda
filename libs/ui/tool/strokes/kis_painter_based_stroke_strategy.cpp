@@ -38,6 +38,7 @@
 #include "KisAnimAutoKey.h"
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuProfiler.h>
 #include <KisGpuStrokeSession.h>
 #endif
 
@@ -343,22 +344,31 @@ void KisPainterBasedStrokeStrategy::initStrokeCallback()
         m_activeSelection = selection;
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
-        if (!m_maskingBrushRenderer) {
-            const QString paintOpId = m_resources->currentPaintOpPreset()
-                ? m_resources->currentPaintOpPreset()->paintOp().id()
-                : QString();
-            m_gpuStrokeSession = KisGpuStrokeSession::tryBeginStroke(
-                m_resources->image(),
-                node,
-                targetDevice,
-                selection,
-                hasIndirectPainting,
-                indirectCompositeOp,
-                m_resources->compositeOpId(),
-                m_resources->opacity(),
-                m_resources->channelLockFlags(),
-                paintOpId);
-        }
+        const QString paintOpId = m_resources->currentPaintOpPreset()
+            ? m_resources->currentPaintOpPreset()->paintOp().id()
+            : QString();
+        KisPaintDeviceSP gpuStrokeTarget = m_maskingBrushRenderer
+            ? m_maskingBrushRenderer->strokeDevice()
+            : targetDevice;
+        KisPaintDeviceSP gpuMaskTarget = m_maskingBrushRenderer
+            ? m_maskingBrushRenderer->maskDevice()
+            : nullptr;
+        const QString gpuMaskOp = (m_maskingBrushRenderer && m_resources->currentPaintOpPreset())
+            ? m_resources->currentPaintOpPreset()->settings()->maskingBrushCompositeOp()
+            : QString();
+        m_gpuStrokeSession = KisGpuStrokeSession::tryBeginStroke(
+            m_resources->image(),
+            node,
+            gpuStrokeTarget,
+            selection,
+            hasIndirectPainting,
+            indirectCompositeOp,
+            m_resources->compositeOpId(),
+            m_resources->opacity(),
+            m_resources->channelLockFlags(),
+            paintOpId,
+            gpuMaskTarget,
+            gpuMaskOp);
 #endif
 
         // sanity check: selection should be applied only once
@@ -586,6 +596,15 @@ void KisPainterBasedStrokeStrategy::resumeStrokeCallback()
     }
 
     m_finalMergeSuspender.clear();
+}
+
+bool KisPainterBasedStrokeStrategy::isGpuStrokeActive() const
+{
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    return m_gpuStrokeSession && m_gpuStrokeSession->isActive();
+#else
+    return false;
+#endif
 }
 
 KisNodeSP KisPainterBasedStrokeStrategy::targetNode() const

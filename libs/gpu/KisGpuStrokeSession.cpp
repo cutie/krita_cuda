@@ -3,6 +3,7 @@
  */
 #include "KisGpuStrokeSession.h"
 #include "KisCudaContext.h"
+#include "KisGpuProfiler.h"
 
 #include <QHash>
 #include <QImage>
@@ -341,6 +342,7 @@ public:
     QMutex mutex;
     QHash<const KisImage *, std::shared_ptr<GpuImageResidency>> images;
     QHash<const KisPaintDevice *, KisGpuStrokeSession *> targetDevices;
+    QHash<const KisPaintDevice *, KisGpuStrokeSession *> maskTargetDevices;
 
     std::shared_ptr<GpuImageResidency> getOrCreateImage(KisImage *image)
     {
@@ -460,6 +462,7 @@ struct KisGpuStrokeSession::Private {
     KisImageSP image;
     KisPaintLayerSP paintLayer;
     KisPaintDevice *registeredTargetKey = nullptr;
+    KisPaintDevice *registeredMaskTargetKey = nullptr;
     std::shared_ptr<GpuImageResidency> imgRes;
 
     int cudaColorFmt = -1;
@@ -480,6 +483,8 @@ struct KisGpuStrokeSession::Private {
 
     std::shared_ptr<KisGpuLayerMirror> activeMirror;
     std::unique_ptr<KisGpuLayerMirror> indirectMirror;
+    std::unique_ptr<KisGpuLayerMirror> maskingBrushMirror;
+    int maskingBrushOp = KisCuda::MaskingNone;
     std::unique_ptr<KisGpuLayerMirror> backdropMirror;
 
     KisPaintDeviceSP selectionDev;
@@ -489,6 +494,7 @@ struct KisGpuStrokeSession::Private {
 
     QVector<LayerStackEntry> belowLayers;
     QVector<LayerStackEntry> aboveLayers;
+    QVector<KisGroupLayerSP> ancestorGroups;
     QSet<uint64_t> bakedBackdropTiles;
     QSet<uint64_t> compositedProjTiles;
 
@@ -547,6 +553,9 @@ struct KisGpuStrokeSession::Private {
         activeMirror->ensureGpuValid(paintLayer->paintDevice(), clipped, st);
         if (hasIndirect) {
             indirectMirror->ensureAllocated(clipped, nullptr, st);
+        }
+        if (maskingBrushMirror) {
+            maskingBrushMirror->ensureAllocated(clipped, nullptr, st);
         }
         if (selectionDev && selectionMirror) {
             selectionMirror->ensureGpuValid(selectionDev, clipped, st);
@@ -644,7 +653,16 @@ struct KisGpuStrokeSession::Private {
         const QRect clipped = rect & imageBounds;
         if (clipped.isEmpty()) return true;
 
+        const bool prof = KisGpuProfiler::enabled();
+        QElapsedTimer tTotal, tStage;
+        if (prof) {
+            tTotal.start();
+            tStage.start();
+        }
+
         prepareBackdropAndStackForRect(clipped, st);
+        const double prepMs = prof ? tStage.nsecsElapsed() * 1e-6 : 0.0;
+        if (prof) tStage.restart();
 
         const int c0 = KisGpuLayerMirror::pixelToMacroCoord(clipped.left());
         const int c1 = KisGpuLayerMirror::pixelToMacroCoord(clipped.right());
@@ -660,6 +678,7 @@ struct KisGpuStrokeSession::Private {
         std::vector<uint8_t *> activeGrid(size_t(gridCount), nullptr);
         std::vector<uint8_t *> projGrid(size_t(gridCount), nullptr);
         std::vector<uint8_t *> indirectGrid;
+        std::vector<uint8_t *> maskingBrushGrid;
         std::vector<uint8_t *> selGrid;
         std::vector<uint8_t *> activeTmGrid;
         std::vector<uint8_t *> belowGrid;
@@ -669,6 +688,10 @@ struct KisGpuStrokeSession::Private {
         if (hasIndirect) {
             indirectGrid.resize(size_t(gridCount), nullptr);
             indirectMirror->fillTilePtrGrid(c0, r0, cols, rows, indirectGrid.data());
+        }
+        if (maskingBrushMirror) {
+            maskingBrushGrid.resize(size_t(gridCount), nullptr);
+            maskingBrushMirror->fillTilePtrGrid(c0, r0, cols, rows, maskingBrushGrid.data());
         }
         if (selectionMirror) {
             selGrid.resize(size_t(gridCount), nullptr);
@@ -712,6 +735,7 @@ struct KisGpuStrokeSession::Private {
                 j.originY = r * KisCuda::MACRO_TILE_DIM;
                 j.activeTile = actPtr;
                 j.indirectTile = hasIndirect ? indirectGrid[gi] : nullptr;
+                j.maskingBrushTile = maskingBrushMirror ? maskingBrushGrid[gi] : nullptr;
                 j.selectionTile = selectionMirror ? selGrid[gi] : nullptr;
                 j.layerTransMask = activeTransMaskMirror ? activeTmGrid[gi] : nullptr;
                 j.belowTile = bdMirror ? belowGrid[gi] : nullptr;
@@ -740,6 +764,9 @@ struct KisGpuStrokeSession::Private {
 
         if (jobs.isEmpty()) return true;
 
+        const double gridMs = prof ? tStage.nsecsElapsed() * 1e-6 : 0.0;
+        if (prof) tStage.restart();
+
         cudaSetDevice(KisCudaContext::instance()->primaryDevice());
         const size_t jb = size_t(jobs.size()) * sizeof(KisCuda::GpuMacroTileStrokeJob);
         void *d_jobs = KisCudaContext::instance()->acquireDeviceScratch(jb);
@@ -748,6 +775,51 @@ struct KisGpuStrokeSession::Private {
         KisCuda::launchStampAndCompositeMacroTiles(
             reinterpret_cast<const KisCuda::GpuMacroTileStrokeJob *>(d_jobs),
             jobs.size(), dp, st);
+
+        // If > MAX_ABOVE_LAYERS sit above the active layer, composite remaining above layers in GPU passes
+        if (aboveLayers.size() > KisCuda::MAX_ABOVE_LAYERS) {
+            QVector<KisCuda::GpuBackdropComposeJob> extraJobs;
+            extraJobs.reserve(gridCount);
+            for (int ai = KisCuda::MAX_ABOVE_LAYERS; ai < aboveLayers.size(); ++ai) {
+                const LayerStackEntry &ab = aboveLayers[ai];
+                std::vector<uint8_t *> abGrid(size_t(gridCount), nullptr);
+                std::vector<uint8_t *> abTmGrid;
+                ab.mirror->fillTilePtrGrid(c0, r0, cols, rows, abGrid.data());
+                if (ab.transMaskMirror) {
+                    abTmGrid.resize(size_t(gridCount), nullptr);
+                    ab.transMaskMirror->fillTilePtrGrid(c0, r0, cols, rows, abTmGrid.data());
+                }
+                extraJobs.clear();
+                for (int gr = 0; gr < rows; ++gr) {
+                    for (int gc = 0; gc < cols; ++gc) {
+                        const size_t gi = size_t(gr * cols + gc);
+                        const QRect macroRect((c0 + gc) * KisCuda::MACRO_TILE_DIM,
+                                              (r0 + gr) * KisCuda::MACRO_TILE_DIM,
+                                              KisCuda::MACRO_TILE_DIM,
+                                              KisCuda::MACRO_TILE_DIM);
+                        if (!ab.extent.isEmpty() && !ab.extent.intersects(macroRect) &&
+                            ab.blendMode != KisCuda::BlendCopy) {
+                            continue;
+                        }
+                        if (projGrid[gi] && abGrid[gi]) {
+                            KisCuda::GpuBackdropComposeJob ej{};
+                            ej.dstTile = projGrid[gi];
+                            ej.srcTile = abGrid[gi];
+                            ej.srcTransMask = ab.transMaskMirror ? abTmGrid[gi] : nullptr;
+                            extraJobs.append(ej);
+                        }
+                    }
+                }
+                if (!extraJobs.isEmpty()) {
+                    const size_t ejb = size_t(extraJobs.size()) * sizeof(KisCuda::GpuBackdropComposeJob);
+                    void *d_extra = KisCudaContext::instance()->acquireDeviceScratch(ejb);
+                    cudaMemcpyAsync(d_extra, extraJobs.constData(), ejb, cudaMemcpyHostToDevice, st);
+                    KisCuda::launchComposeLayerIntoBackdrop(
+                        reinterpret_cast<const KisCuda::GpuBackdropComposeJob *>(d_extra),
+                        extraJobs.size(), cudaColorFmt, ab.blendMode, ab.opacity, ab.channelMask, st);
+                }
+            }
+        }
 
         if (dp.dabKind != KisCuda::DabNone) {
             if (hasIndirect) {
@@ -761,6 +833,15 @@ struct KisGpuStrokeSession::Private {
         {
             QMutexLocker rl(&imgRes->mutex);
             imgRes->validGpuProjectionRect |= clipped;
+        }
+        if (prof) {
+            const double launchMs = tStage.nsecsElapsed() * 1e-6;
+            const double totMs = tTotal.nsecsElapsed() * 1e-6;
+            if (dabCounter <= 5 || totMs >= 1.5 || (dabCounter % 20 == 0)) {
+                KisGpuProfiler::log("DAB_GPU #%u kind=%d rect=%dx%d tiles=%d prep=%.2fms grid=%.2fms launch=%.2fms total=%.2fms",
+                                    dabCounter, dp.dabKind, clipped.width(), clipped.height(), jobs.size(),
+                                    prepMs, gridMs, launchMs, totMs);
+            }
         }
         return true;
     }
@@ -793,6 +874,8 @@ struct KisGpuStrokeSession::Private {
         dp.strokeBlendMode = strokeBlendMode;
         dp.strokeOpacity = strokeOpacity;
         dp.strokeChannelMask = strokeChannelMask;
+        dp.maskingBrushOp = maskingBrushOp;
+        dp.stampToMaskingTile = 0;
 
         dp.layerBlendMode = layerBlendMode;
         dp.layerOpacity = layerOpacity;
@@ -979,6 +1062,14 @@ KisGpuStrokeSession *KisGpuStrokeSession::forTargetDevice(const KisPaintDevice *
     return reg->targetDevices.value(targetDevice, nullptr);
 }
 
+KisGpuStrokeSession *KisGpuStrokeSession::forMaskTargetDevice(const KisPaintDevice *maskDevice)
+{
+    if (!maskDevice || !hasActiveSessions()) return nullptr;
+    GpuSessionRegistry *reg = GpuSessionRegistry::instance();
+    QMutexLocker l(&reg->mutex);
+    return reg->maskTargetDevices.value(maskDevice, nullptr);
+}
+
 const KisGpuLayerMirror *KisGpuStrokeSession::validProjectionMirror(KisImageSP image, const QRect &rect)
 {
     if (!image || rect.isEmpty()) return nullptr;
@@ -1053,6 +1144,194 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     return KisCuda::BlendUnsupported;
 }
 
+static bool canFlattenAncestorGroup(KisGroupLayer *group, const KoColorSpace *imageCs, bool *outHasUnsupportedMask)
+{
+    *outHasUnsupportedMask = false;
+    if (!group || !group->visible() || group->hasClones() || group->layerStyle()) return false;
+    if (group->colorSpace() && *group->colorSpace() != *imageCs) return false;
+    findSingleTransparencyMask(group, outHasUnsupportedMask);
+    if (*outHasUnsupportedMask) return false;
+    if (group->passThroughMode()) return true;
+    // Non-passthrough group flattens identically when Normal 100% with no transparency mask & all channels
+    bool dummy = false;
+    if (findSingleTransparencyMask(group, &dummy)) return false;
+    if (group->compositeOpId() != COMPOSITE_OVER) return false;
+    if (group->projectionLeaf()->opacity() < 255) return false;
+    const QBitArray cf = group->projectionLeaf()->channelFlags();
+    if (!cf.isEmpty() && cf.count(false) > 0) return false;
+    return true;
+}
+
+bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId)
+{
+    if (isForceDisabledForTesting() || !KisCudaContext::instance()->isAvailable() || !image || !targetNode) {
+        return false;
+    }
+    if (image->wrapAroundModePermitted()) {
+        return false;
+    }
+    if (paintOpId == QLatin1String("duplicate") ||
+        paintOpId == QLatin1String("deformBrush") ||
+        paintOpId == QLatin1String("filter") ||
+        paintOpId == QLatin1String("mypaintbrush") ||
+        paintOpId == QLatin1String("experimentBrush")) {
+        return false;
+    }
+    KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
+    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones() || paintLayer->layerStyle()) {
+        return false;
+    }
+    if (*paintLayer->colorSpace() != *image->colorSpace()) {
+        return false;
+    }
+    if (toCudaColorFmt(kisGpuFormatFromColorSpace(image->colorSpace())) < 0) {
+        return false;
+    }
+    bool unsupportedMask = false;
+    findSingleTransparencyMask(paintLayer, &unsupportedMask);
+    if (unsupportedMask) return false;
+
+    if (image->isolationRootNode()) {
+        return image->isolationRootNode().data() == paintLayer;
+    }
+
+    // Verify all ancestor groups up to rootLayer can be flattened cleanly on GPU
+    KisNode *p = paintLayer->parent().data();
+    while (p && p != image->rootLayer().data()) {
+        KisGroupLayer *g = qobject_cast<KisGroupLayer *>(p);
+        if (!canFlattenAncestorGroup(g, image->colorSpace(), &unsupportedMask)) {
+            return false;
+        }
+        p = g->parent().data();
+    }
+    return p == image->rootLayer().data();
+}
+
+static int mapMaskingBrushOp(const QString &id)
+{
+    if (id == COMPOSITE_MULT) return KisCuda::MaskingMult;
+    if (id == COMPOSITE_DARKEN) return KisCuda::MaskingDarken;
+    if (id == COMPOSITE_OVERLAY) return KisCuda::MaskingOverlay;
+    if (id == COMPOSITE_DODGE) return KisCuda::MaskingDodge;
+    if (id == COMPOSITE_BURN) return KisCuda::MaskingBurn;
+    if (id == COMPOSITE_LINEAR_BURN) return KisCuda::MaskingLinearBurn;
+    if (id == COMPOSITE_LINEAR_DODGE) return KisCuda::MaskingLinearDodge;
+    if (id == COMPOSITE_HARD_MIX_PHOTOSHOP) return KisCuda::MaskingHardMix;
+    if (id == COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP) return KisCuda::MaskingHardMixSofter;
+    if (id == COMPOSITE_SUBTRACT) return KisCuda::MaskingSubtract;
+    if (id == QLatin1String("height")) return KisCuda::MaskingHeight;
+    if (id == QLatin1String("linear_height")) return KisCuda::MaskingLinearHeight;
+    if (id == QLatin1String("height_photoshop")) return KisCuda::MaskingHeightPs;
+    if (id == QLatin1String("linear_height_photoshop")) return KisCuda::MaskingLinearHeightPs;
+    return KisCuda::MaskingMult;
+}
+
+class PatternTextureCache
+{
+public:
+    static PatternTextureCache *instance()
+    {
+        static PatternTextureCache s_cache;
+        return &s_cache;
+    }
+
+    cudaTextureObject_t getOrUpload(KisPaintDeviceSP maskDev, const QRect &bounds, int *outW, int *outH)
+    {
+        if (!maskDev || bounds.isEmpty()) return 0;
+        const QString key = QStringLiteral("%1|%2|%3x%4@%5,%6")
+                                .arg(reinterpret_cast<quintptr>(maskDev.data()))
+                                .arg(maskDev->sequenceNumber())
+                                .arg(bounds.width()).arg(bounds.height())
+                                .arg(bounds.x()).arg(bounds.y());
+        QMutexLocker lock(&m_mutex);
+        auto it = m_entries.find(key);
+        if (it != m_entries.end()) {
+            *outW = it->width;
+            *outH = it->height;
+            return it->texObj;
+        }
+
+        const int w = bounds.width();
+        const int h = bounds.height();
+        const KoColorSpace *cs = maskDev->colorSpace();
+        const int bpp = int(cs->pixelSize());
+        std::vector<uint8_t> raw(size_t(w) * size_t(h) * size_t(bpp));
+        maskDev->readBytes(raw.data(), bounds.x(), bounds.y(), w, h);
+
+        std::vector<float> texels(size_t(w) * size_t(h));
+        if (bpp == 1) {
+            for (size_t i = 0; i < texels.size(); ++i) {
+                texels[i] = float(raw[i]) * (1.0f / 255.0f);
+            }
+        } else if (bpp == 2) {
+            for (size_t i = 0; i < texels.size(); ++i) {
+                texels[i] = (float(raw[i * 2]) * (1.0f / 255.0f)) * (float(raw[i * 2 + 1]) * (1.0f / 255.0f));
+            }
+        } else {
+            for (size_t i = 0; i < texels.size(); ++i) {
+                texels[i] = float(cs->opacityU8(&raw[i * size_t(bpp)])) * (1.0f / 255.0f);
+            }
+        }
+
+        cudaSetDevice(KisCudaContext::instance()->primaryDevice());
+        const cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+        cudaArray_t arr = nullptr;
+        if (cudaMallocArray(&arr, &desc, size_t(w), size_t(h)) != cudaSuccess) {
+            return 0;
+        }
+        if (cudaMemcpy2DToArray(arr, 0, 0, texels.data(), size_t(w) * sizeof(float),
+                                size_t(w) * sizeof(float), size_t(h), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFreeArray(arr);
+            return 0;
+        }
+        cudaResourceDesc res{};
+        res.resType = cudaResourceTypeArray;
+        res.res.array.array = arr;
+        cudaTextureDesc td{};
+        td.addressMode[0] = cudaAddressModeWrap;
+        td.addressMode[1] = cudaAddressModeWrap;
+        td.filterMode = cudaFilterModePoint;
+        td.readMode = cudaReadModeElementType;
+        td.normalizedCoords = 1;
+        cudaTextureObject_t texObj = 0;
+        if (cudaCreateTextureObject(&texObj, &res, &td, nullptr) != cudaSuccess) {
+            cudaFreeArray(arr);
+            return 0;
+        }
+
+        if (m_entries.size() > 32) {
+            for (auto &e : m_entries) {
+                if (e.texObj) cudaDestroyTextureObject(e.texObj);
+                if (e.array) cudaFreeArray(e.array);
+            }
+            m_entries.clear();
+        }
+        CachedBrushTipTexture entry;
+        entry.array = arr;
+        entry.texObj = texObj;
+        entry.width = w;
+        entry.height = h;
+        m_entries.insert(key, entry);
+        *outW = w;
+        *outH = h;
+        return texObj;
+    }
+
+    ~PatternTextureCache()
+    {
+        if (KisCudaContext::instance()->isAvailable()) {
+            for (auto &e : m_entries) {
+                if (e.texObj) cudaDestroyTextureObject(e.texObj);
+                if (e.array) cudaFreeArray(e.array);
+            }
+        }
+    }
+
+private:
+    QMutex m_mutex;
+    QHash<QString, CachedBrushTipTexture> m_entries;
+};
+
 std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImageSP image,
                                                                          KisNodeSP targetNode,
                                                                          KisPaintDeviceSP targetDevice,
@@ -1062,13 +1341,33 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
                                                                          const QString &strokeCompositeOp,
                                                                          qreal strokeOpacity,
                                                                          const QBitArray &channelLockFlags,
-                                                                         const QString &paintOpId)
+                                                                         const QString &paintOpId,
+                                                                         KisPaintDeviceSP maskTargetDevice,
+                                                                         const QString &maskingCompositeOp)
 {
+    auto reject = [&](const char *reason) -> std::shared_ptr<KisGpuStrokeSession> {
+        if (KisGpuProfiler::enabled()) {
+            KisGpuProfiler::log("STROKE_REJECT reason=%s paintOp=%s layer=%s parent=%s lod=%d img=%dx%d cs=%s",
+                                reason,
+                                qPrintable(paintOpId),
+                                targetNode ? qPrintable(targetNode->name()) : "null",
+                                (targetNode && targetNode->parent()) ? targetNode->parent()->metaObject()->className() : "null",
+                                image ? image->currentLevelOfDetail() : -1,
+                                image ? image->width() : 0,
+                                image ? image->height() : 0,
+                                (image && image->colorSpace()) ? qPrintable(image->colorSpace()->id()) : "null");
+        }
+        return nullptr;
+    };
+
     if (isForceDisabledForTesting() || !KisCudaContext::instance()->isAvailable() || !image || !targetNode || !targetDevice) {
-        return nullptr;
+        return reject("cuda_unavailable_or_null");
     }
-    if (image->currentLevelOfDetail() != 0 || image->wrapAroundModePermitted()) {
-        return nullptr;
+    if (image->currentLevelOfDetail() != 0) {
+        return reject("lod_nonzero_instant_preview");
+    }
+    if (image->wrapAroundModePermitted()) {
+        return reject("wrap_around_mode");
     }
 
     // PaintOps that read back or QPainter-rasterize CPU KisPaintDevice directly during paintAt
@@ -1077,91 +1376,118 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
         paintOpId == QLatin1String("filter") ||
         paintOpId == QLatin1String("mypaintbrush") ||
         paintOpId == QLatin1String("experimentBrush")) {
-        return nullptr;
+        return reject("unsupported_paintop");
     }
 
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones() || paintLayer->layerStyle()) {
-        return nullptr;
-    }
-    if (paintLayer->parent().data() != image->rootLayer().data() || image->isolationRootNode()) {
-        return nullptr;
-    }
-    if (*paintLayer->colorSpace() != *image->colorSpace()) {
-        return nullptr;
-    }
+    if (!paintLayer) return reject("not_paint_layer");
+    if (!paintLayer->visible()) return reject("layer_hidden");
+    if (paintLayer->hasClones()) return reject("layer_has_clones");
+    if (paintLayer->layerStyle()) return reject("layer_has_style");
+    const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
+    if (image->isolationRootNode() && !isolatedSelf) return reject("isolation_other_node");
+    if (*paintLayer->colorSpace() != *image->colorSpace()) return reject("layer_cs_mismatch");
 
     const KisGpuPixelFormat gpuFmt = kisGpuFormatFromColorSpace(image->colorSpace());
     const int cudaFmt = toCudaColorFmt(gpuFmt);
-    if (cudaFmt < 0) {
-        return nullptr;
-    }
+    if (cudaFmt < 0) return reject("unsupported_colorspace");
 
     const KisCuda::GpuBlendMode indMode = mapBlendMode(indirectCompositeOp);
     const KisCuda::GpuBlendMode strMode = mapBlendMode(strokeCompositeOp);
-    const KisCuda::GpuBlendMode layMode = mapBlendMode(paintLayer->compositeOpId());
+    const KisCuda::GpuBlendMode layMode = isolatedSelf ? KisCuda::BlendOver : mapBlendMode(paintLayer->compositeOpId());
     if ((hasIndirectPainting && indMode == KisCuda::BlendUnsupported) ||
         strMode == KisCuda::BlendUnsupported ||
         layMode == KisCuda::BlendUnsupported) {
-        return nullptr;
+        return reject("unsupported_blend_mode");
     }
 
     bool unsupportedMask = false;
     KisTransparencyMaskSP activeTM = findSingleTransparencyMask(paintLayer, &unsupportedMask);
-    if (unsupportedMask) return nullptr;
+    if (unsupportedMask) return reject("unsupported_mask_on_active");
 
     GpuSessionRegistry *reg = GpuSessionRegistry::instance();
     std::shared_ptr<GpuImageResidency> imgRes = reg->getOrCreateImage(image.data());
 
     QVector<LayerStackEntry> below;
     QVector<LayerStackEntry> above;
-    bool seenTarget = false;
+    QVector<KisGroupLayerSP> ancestorGroups;
 
-    for (KisNodeSP node = image->rootLayer()->firstChild(); node; node = node->nextSibling()) {
-        if (node.data() == paintLayer) {
-            seenTarget = true;
-            continue;
+    if (!isolatedSelf) {
+        // Build ancestor chain from paintLayer up to rootLayer: chain[0] = paintLayer, chain.last() = direct child of rootLayer
+        QVector<KisNode *> chain;
+        chain.append(paintLayer);
+        KisNode *curParent = paintLayer->parent().data();
+        while (curParent && curParent != image->rootLayer().data()) {
+            KisGroupLayer *g = qobject_cast<KisGroupLayer *>(curParent);
+            bool badGroupMask = false;
+            if (!canFlattenAncestorGroup(g, image->colorSpace(), &badGroupMask)) {
+                return reject("unsupported_ancestor_group");
+            }
+            ancestorGroups.append(KisGroupLayerSP(g));
+            chain.append(g);
+            curParent = g->parent().data();
         }
-        KisLayer *layer = qobject_cast<KisLayer *>(node.data());
-        if (!layer || !layer->visible() || layer->isFakeNode()) continue;
-        if (layer->layerStyle()) return nullptr;
-        if (seenTarget && layer->projectionLeaf()->dependsOnLowerNodes()) {
-            // e.g. Adjustment layer above active paint layer
+        if (curParent != image->rootLayer().data()) {
+            return reject("detached_layer");
+        }
+
+        // Collect below layers from outermost (rootLayer) down to paintLayer's parent (bottom-to-top)
+        // and above layers from paintLayer's parent up to rootLayer (bottom-to-top).
+        auto makeEntry = [&](KisLayer *layer, bool isAbove, LayerStackEntry *out) -> const char * {
+            if (isAbove && layer->projectionLeaf()->dependsOnLowerNodes()) {
+                return "adjustment_layer_above";
+            }
+            KisPaintDeviceSP ldev = layer->projection();
+            if (!ldev || *ldev->colorSpace() != *image->colorSpace()) {
+                return "other_layer_cs_mismatch";
+            }
+            const KisCuda::GpuBlendMode bm = mapBlendMode(layer->compositeOpId());
+            if (bm == KisCuda::BlendUnsupported) {
+                return "other_layer_unsupported_blend";
+            }
+            out->device = ldev;
+            out->mirror = imgRes->mirrorForDevice(ldev);
+            if (!out->mirror) return "mirror_alloc_failed";
+            out->blendMode = bm;
+            out->opacity = layer->projectionLeaf()->opacity() / 255.0f;
+            out->channelMask = channelMaskFromFlags(layer->projectionLeaf()->channelFlags(), cudaFmt, false);
+            out->extent = ldev->extent();
             return nullptr;
+        };
+
+        // Pass 1 (outermost -> innermost): gather below siblings
+        for (int ci = chain.size() - 1; ci >= 0; --ci) {
+            KisNode *childOnPath = chain[ci];
+            KisNode *container = childOnPath->parent().data();
+            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
+                if (node.data() == childOnPath) break;
+                KisLayer *layer = qobject_cast<KisLayer *>(node.data());
+                if (!layer || !layer->visible() || layer->isFakeNode()) continue;
+                LayerStackEntry entry;
+                if (const char *err = makeEntry(layer, false, &entry)) return reject(err);
+                below.append(entry);
+            }
         }
 
-        KisPaintDeviceSP ldev = layer->projection();
-        if (!ldev || *ldev->colorSpace() != *image->colorSpace()) {
-            return nullptr;
-        }
-        const KisCuda::GpuBlendMode bm = mapBlendMode(layer->compositeOpId());
-        if (bm == KisCuda::BlendUnsupported) return nullptr;
-
-        bool badMask = false;
-        KisTransparencyMaskSP tm = findSingleTransparencyMask(layer, &badMask);
-        // Note: if a non-active layer already has its masks baked into layer->projection(), we only
-        // need tm if layer->projection() == layer->original(); KisLayer::projection() already includes effect masks!
-        Q_UNUSED(tm);
-        Q_UNUSED(badMask);
-
-        LayerStackEntry entry;
-        entry.device = ldev;
-        entry.mirror = imgRes->mirrorForDevice(ldev);
-        if (!entry.mirror) return nullptr;
-        entry.blendMode = bm;
-        entry.opacity = layer->projectionLeaf()->opacity() / 255.0f;
-        entry.channelMask = channelMaskFromFlags(layer->projectionLeaf()->channelFlags(), cudaFmt, false);
-        entry.extent = ldev->extent();
-
-        if (!seenTarget) {
-            below.append(entry);
-        } else {
-            if (above.size() >= KisCuda::MAX_ABOVE_LAYERS) return nullptr;
-            above.append(entry);
+        // Pass 2 (innermost -> outermost): gather above siblings
+        for (int ci = 0; ci < chain.size(); ++ci) {
+            KisNode *childOnPath = chain[ci];
+            KisNode *container = childOnPath->parent().data();
+            bool passed = false;
+            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
+                if (node.data() == childOnPath) {
+                    passed = true;
+                    continue;
+                }
+                if (!passed) continue;
+                KisLayer *layer = qobject_cast<KisLayer *>(node.data());
+                if (!layer || !layer->visible() || layer->isFakeNode()) continue;
+                LayerStackEntry entry;
+                if (const char *err = makeEntry(layer, true, &entry)) return reject(err);
+                above.append(entry);
+            }
         }
     }
-
-    if (!seenTarget) return nullptr;
 
     auto session = std::make_shared<KisGpuStrokeSession>();
     Private *d = session->m_d;
@@ -1182,14 +1508,20 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     d->strokeChannelMask = channelMaskFromFlags(channelLockFlags, cudaFmt, paintLayer->alphaLocked());
 
     d->layerBlendMode = layMode;
-    d->layerOpacity = paintLayer->projectionLeaf()->opacity() / 255.0f;
-    d->layerChannelMask = channelMaskFromFlags(paintLayer->projectionLeaf()->channelFlags(), cudaFmt, false);
+    d->layerOpacity = isolatedSelf ? 1.0f : (paintLayer->projectionLeaf()->opacity() / 255.0f);
+    d->layerChannelMask = isolatedSelf ? KisCuda::CHANNEL_MASK_ALL
+                                       : channelMaskFromFlags(paintLayer->projectionLeaf()->channelFlags(), cudaFmt, false);
 
     d->activeMirror = imgRes->mirrorForDevice(paintLayer->paintDevice());
     if (!d->activeMirror) return nullptr;
 
     if (hasIndirectPainting) {
         d->indirectMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
+    }
+    if (hasIndirectPainting && maskTargetDevice) {
+        d->registeredMaskTargetKey = maskTargetDevice.data();
+        d->maskingBrushMirror = std::make_unique<KisGpuLayerMirror>(KoColorSpaceRegistry::instance()->alpha8());
+        d->maskingBrushOp = mapMaskingBrushOp(maskingCompositeOp);
     }
     if (below.size() >= 1) {
         d->backdropMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
@@ -1205,12 +1537,26 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
 
     d->belowLayers = std::move(below);
     d->aboveLayers = std::move(above);
+    d->ancestorGroups = std::move(ancestorGroups);
     d->active = true;
+
+    if (KisGpuProfiler::enabled()) {
+        KisGpuProfiler::log("STROKE_BEGIN paintOp=%s layer=%s img=%dx%d cs=%s mode=%s below=%d above=%d sel=%d tm=%d",
+                            qPrintable(paintOpId), qPrintable(paintLayer->name()),
+                            image->width(), image->height(),
+                            qPrintable(image->colorSpace()->id()),
+                            hasIndirectPainting ? "wash" : "buildup",
+                            d->belowLayers.size(), d->aboveLayers.size(),
+                            d->selectionMirror ? 1 : 0, d->activeTransMaskMirror ? 1 : 0);
+    }
 
     {
         QMutexLocker l(&reg->mutex);
         imgRes->activeSession = session;
         reg->targetDevices.insert(d->registeredTargetKey, session.get());
+        if (d->registeredMaskTargetKey) {
+            reg->maskTargetDevices.insert(d->registeredMaskTargetKey, session.get());
+        }
         reg->activeCount.fetch_add(1, std::memory_order_release);
     }
     return session;
@@ -1239,7 +1585,11 @@ bool KisGpuStrokeSession::stampBrushDab(const KisBrushSP &brush,
                                         bool mirrorHoriz,
                                         bool mirrorVert,
                                         const QPointF &axesCenter,
-                                        QRect *outDirtyRect)
+                                        QRect *outDirtyRect,
+                                        bool isMaskingBrush,
+                                        bool dabFlipH,
+                                        bool dabFlipV,
+                                        const GpuPatternTextureInput *patternTex)
 {
     if (!m_d->active || !brush) return false;
     QMutexLocker lock(&m_d->strokeMutex);
@@ -1250,15 +1600,25 @@ bool KisGpuStrokeSession::stampBrushDab(const KisBrushSP &brush,
         bool flipV;
     };
     QVector<Instance> instances;
-    instances.append({cursorPos, false, false});
+    instances.append({cursorPos, dabFlipH, dabFlipV});
     if (mirrorHoriz) {
-        instances.append({QPointF(2.0 * axesCenter.x() - cursorPos.x(), cursorPos.y()), true, false});
+        instances.append({QPointF(2.0 * axesCenter.x() - cursorPos.x(), cursorPos.y()), !dabFlipH, dabFlipV});
     }
     if (mirrorVert) {
-        instances.append({QPointF(cursorPos.x(), 2.0 * axesCenter.y() - cursorPos.y()), false, true});
+        instances.append({QPointF(cursorPos.x(), 2.0 * axesCenter.y() - cursorPos.y()), dabFlipH, !dabFlipV});
     }
     if (mirrorHoriz && mirrorVert) {
-        instances.append({QPointF(2.0 * axesCenter.x() - cursorPos.x(), 2.0 * axesCenter.y() - cursorPos.y()), true, true});
+        instances.append({QPointF(2.0 * axesCenter.x() - cursorPos.x(), 2.0 * axesCenter.y() - cursorPos.y()), !dabFlipH, !dabFlipV});
+    }
+
+    cudaTextureObject_t patTexObj = 0;
+    int patW = 0, patH = 0;
+    int patOp = KisCuda::MaskingNone;
+    if (patternTex && patternTex->maskDev && !patternTex->maskBounds.isEmpty()) {
+        patTexObj = PatternTextureCache::instance()->getOrUpload(patternTex->maskDev, patternTex->maskBounds, &patW, &patH);
+        if (patTexObj && patW > 0 && patH > 0) {
+            patOp = mapMaskingBrushOp(patternTex->modeId);
+        }
     }
 
     cudaStream_t st = KisCudaContext::instance()->computeStream();
@@ -1268,6 +1628,19 @@ bool KisGpuStrokeSession::stampBrushDab(const KisBrushSP &brush,
         KisCuda::GpuDabParams dp{};
         QRect dabRect;
         m_d->fillCommonDabParams(dp, paintColor, m_d->imageBounds, dabOpacity, dabFlow);
+        if (isMaskingBrush) {
+            dp.stampToMaskingTile = 1;
+        }
+        if (patOp != KisCuda::MaskingNone && patTexObj != 0) {
+            dp.patternTex = patTexObj;
+            dp.patternOp = patOp;
+            dp.patternW = patW;
+            dp.patternH = patH;
+            dp.patternOffX = patternTex->offsetX;
+            dp.patternOffY = patternTex->offsetY;
+            dp.patternStrength = patternTex->strength;
+            dp.patternSoftTexturing = patternTex->softTexturing ? 1 : 0;
+        }
         if (!m_d->setupBrushShapeInParams(brush, inst.pos, shape, info, softnessFactor,
                                           lightnessStrength, sharpnessThreshold,
                                           inst.flipH, inst.flipV, dp, &dabRect)) {
@@ -1576,6 +1949,9 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         GpuSessionRegistry *reg = GpuSessionRegistry::instance();
         QMutexLocker l(&reg->mutex);
         reg->targetDevices.remove(m_d->registeredTargetKey);
+        if (m_d->registeredMaskTargetKey) {
+            reg->maskTargetDevices.remove(m_d->registeredMaskTargetKey);
+        }
         if (m_d->imgRes && m_d->imgRes->activeSession.lock().get() == this) {
             m_d->imgRes->activeSession.reset();
         }
@@ -1606,6 +1982,10 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         return;
     }
 
+    const bool prof = KisGpuProfiler::enabled();
+    QElapsedTimer tCommit;
+    if (prof) tCommit.start();
+
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = ctx->computeStream();
@@ -1627,6 +2007,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
                     KisCuda::GpuCommitIndirectJob j{};
                     j.activeTile = act;
                     j.indirectTile = ind;
+                    j.maskingBrushTile = m_d->maskingBrushMirror ? m_d->maskingBrushMirror->tileDevicePtr(c, r) : nullptr;
                     j.selectionTile = m_d->selectionMirror ? m_d->selectionMirror->tileDevicePtr(c, r) : nullptr;
                     jobs.append(j);
                 }
@@ -1638,7 +2019,8 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             cudaMemcpyAsync(d_jobs, jobs.constData(), jb, cudaMemcpyHostToDevice, st);
             KisCuda::launchCommitIndirectToActive(
                 reinterpret_cast<const KisCuda::GpuCommitIndirectJob *>(d_jobs),
-                jobs.size(), m_d->cudaColorFmt, m_d->strokeBlendMode, m_d->strokeOpacity, m_d->strokeChannelMask, st);
+                jobs.size(), m_d->cudaColorFmt, m_d->strokeBlendMode, m_d->strokeOpacity, m_d->strokeChannelMask,
+                m_d->maskingBrushOp, st);
             m_d->activeMirror->markGpuDirty(dirty);
         }
 
@@ -1652,6 +2034,9 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             wrapper->addCommand(layerTrans->endAndTake());
         }
         m_d->indirectMirror->releaseAllTiles();
+        if (m_d->maskingBrushMirror) {
+            m_d->maskingBrushMirror->releaseAllTiles();
+        }
         releaseIndirectOnLayer();
         m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
     } else {
@@ -1663,6 +2048,13 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         }
     }
 
+    // Recompute any ancestor group projections so CPU readers / subsequent strokes on sibling layers stay coherent
+    for (KisGroupLayerSP &grp : m_d->ancestorGroups) {
+        if (grp && grp->projectionPlane()) {
+            grp->projectionPlane()->recalculate(dirty, grp, KisRenderPassFlag::None);
+        }
+    }
+
     // Also flush dirty projection tiles to image->projection() while activeSession is still registered
     // (holding strokeMutex), so any in-flight KisAsyncMerger worker from the final dab cannot fall back
     // to CPU and clobber image->projection() with pre-flush pixels!
@@ -1671,6 +2063,12 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         m_d->imgRes->projectionMirror->flushToCpu(imgProj, dirty);
     } else if (imgProj) {
         m_d->imgRes->projectionMirror->recordSequenceNumber(imgProj);
+    }
+
+    if (prof) {
+        KisGpuProfiler::log("STROKE_END dabs=%u dirty=%dx%d commitAndFlush=%.2fms",
+                            m_d->dabCounter, dirty.width(), dirty.height(),
+                            tCommit.nsecsElapsed() * 1e-6);
     }
 
     m_d->active = false;
@@ -1690,6 +2088,9 @@ void KisGpuStrokeSession::cancelStroke()
     {
         QMutexLocker l(&reg->mutex);
         reg->targetDevices.remove(m_d->registeredTargetKey);
+        if (m_d->registeredMaskTargetKey) {
+            reg->maskTargetDevices.remove(m_d->registeredMaskTargetKey);
+        }
         if (m_d->imgRes && m_d->imgRes->activeSession.lock().get() == this) {
             m_d->imgRes->activeSession.reset();
         }
@@ -1706,6 +2107,9 @@ void KisGpuStrokeSession::cancelStroke()
     }
     if (m_d->indirectMirror) {
         m_d->indirectMirror->releaseAllTiles();
+    }
+    if (m_d->maskingBrushMirror) {
+        m_d->maskingBrushMirror->releaseAllTiles();
     }
     if (m_d->imgRes) {
         QMutexLocker rl(&m_d->imgRes->mutex);

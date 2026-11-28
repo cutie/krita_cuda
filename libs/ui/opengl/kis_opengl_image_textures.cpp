@@ -903,13 +903,33 @@ bool KisOpenGLImageTextures::isGpuPresentActive() const
     return m_gpuPresentActive;
 }
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include "KisGpuProfiler.h"
+#endif
+
 void KisOpenGLImageTextures::setupGpuPresenter()
 {
     m_gpuPresentActive = false;
 #ifdef HAVE_KRITA_CUDA_CANVAS
-    if (!m_gpuPresentAllowed || !m_image || KisOpenGL::hasOpenGLES()) return;
-    if (m_texturesInfo.width != m_texturesInfo.height) return;
-    if (!KisGpuCanvasPresenter::isAvailableForCurrentGLContext()) return;
+    if (!m_gpuPresentAllowed || !m_image || KisOpenGL::hasOpenGLES()) {
+        if (KisGpuProfiler::enabled()) {
+            KisGpuProfiler::log("GL_SETUP inactive allowed=%d img=%d hasGLES=%d",
+                                m_gpuPresentAllowed ? 1 : 0, m_image ? 1 : 0, KisOpenGL::hasOpenGLES() ? 1 : 0);
+        }
+        return;
+    }
+    if (m_texturesInfo.width != m_texturesInfo.height) {
+        if (KisGpuProfiler::enabled()) {
+            KisGpuProfiler::log("GL_SETUP inactive non_square_tex %dx%d", m_texturesInfo.width, m_texturesInfo.height);
+        }
+        return;
+    }
+    if (!KisGpuCanvasPresenter::isAvailableForCurrentGLContext()) {
+        if (KisGpuProfiler::enabled()) {
+            KisGpuProfiler::log("GL_SETUP inactive cudaGLGetDevices_mismatch");
+        }
+        return;
+    }
 
     if (!m_gpuPresenter) {
         m_gpuPresenter = new KisGpuCanvasPresenter();
@@ -922,6 +942,15 @@ void KisOpenGLImageTextures::setupGpuPresenter()
                                                    m_texturesInfo.width,
                                                    m_texturesInfo.height,
                                                    m_tileMipmapLevels);
+    if (KisGpuProfiler::enabled()) {
+        KisGpuProfiler::log("GL_SETUP active=%d lut=%d tex=%dx%d mips=%d fmt=0x%x imgCs=%s dstCs=%s",
+                            m_gpuPresentActive ? 1 : 0,
+                            (m_gpuPresentActive && m_gpuPresenter->usesColorLut()) ? 1 : 0,
+                            m_texturesInfo.width, m_texturesInfo.height, m_tileMipmapLevels,
+                            m_texturesInfo.internalFormat,
+                            qPrintable(m_image->projection()->colorSpace()->id()),
+                            qPrintable(m_updateInfoBuilder.destinationColorSpace()->id()));
+    }
     dbgUI << "CUDA GPU canvas present path:" << (m_gpuPresentActive ? "active" : "unavailable")
           << (m_gpuPresentActive && m_gpuPresenter->usesColorLut() ? "(3D LUT colour transform)" : "");
 #endif
@@ -929,7 +958,8 @@ void KisOpenGLImageTextures::setupGpuPresenter()
 
 bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &projection,
                                                       const QRect &dirtyImageRect,
-                                                      const quint8 *defaultPixel)
+                                                      const quint8 *defaultPixel,
+                                                      bool generateMips)
 {
 #ifdef HAVE_KRITA_CUDA_CANVAS
     if (!m_initialized || !m_gpuPresentActive || !m_gpuPresenter || m_textureTiles.isEmpty()) return false;
@@ -974,7 +1004,7 @@ bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &p
             const QRect hit = texRect & affected;
             if (hit.isEmpty()) continue;
 
-            if (hit != texRect) {
+            if (generateMips && hit != texRect) {
                 // If an earlier CPU update left mipmaps dirty, flush them before a partial GPU mip update
                 tile->bindToActiveTexture(false);
             }
@@ -988,17 +1018,18 @@ bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &p
         }
     }
 
-    if (!m_gpuPresenter->present(projection, bounds, targets, defaultPixel)) {
+    if (!m_gpuPresenter->present(projection, bounds, targets, defaultPixel, generateMips)) {
         return false;
     }
     Q_FOREACH (KisTextureTile *tile, touched) {
-        tile->markUpdatedExternally();
+        tile->markUpdatedExternally(generateMips);
     }
     return true;
 #else
     Q_UNUSED(projection);
     Q_UNUSED(dirtyImageRect);
     Q_UNUSED(defaultPixel);
+    Q_UNUSED(generateMips);
     return false;
 #endif
 }

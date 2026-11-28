@@ -42,6 +42,9 @@
 #include <QThread>
 #include "kis_image_config.h"
 #include "kis_wrapped_rect.h"
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include "KisGpuProfiler.h"
+#endif
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
 #include <KisCudaContext.h>
@@ -148,61 +151,102 @@ KisSpacingInformation KisBrushOp::paintAt(const KisPaintInformation& info)
     const qreal lightnessStrength = m_lightnessStrengthOption.apply(info);
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
-    if (KisGpuStrokeSession *gpu = KisGpuStrokeSession::forTargetDevice(painter()->device().data())) {
-        if (m_gpuResources &&
-            !m_mirrorOption.isChecked() &&
-            (!m_gpuResources->textureOption || !m_gpuResources->textureOption->m_enabled) &&
-            !m_brush->applyingGradient()) {
-            if (KisUniformColorSource *uniformCs = dynamic_cast<KisUniformColorSource *>(m_gpuResources->colorSource.get())) {
-                m_gpuResources->syncResourcesToSeqNo(m_gpuSeqNo++, info);
-                QPointF gpuPos = cursorPos;
-                qreal sharpnessThreshold = -1.0;
-                if (m_sharpnessOption.isChecked()) {
-                    qint32 sx = 0, sy = 0;
-                    qreal sfx = 0.0, sfy = 0.0;
-                    m_sharpnessOption.apply(info, cursorPos, sx, sy, sfx, sfy);
-                    gpuPos = QPointF(qreal(sx) + sfx, qreal(sy) + sfy);
-                    sharpnessThreshold = 1.0 - m_sharpnessOption.computeSizeLikeValue(info);
-                }
+    bool isMaskingBrushDevice = false;
+    KisGpuStrokeSession *gpu = KisGpuStrokeSession::forTargetDevice(painter()->device().data());
+    if (!gpu) {
+        gpu = KisGpuStrokeSession::forMaskTargetDevice(painter()->device().data());
+        isMaskingBrushDevice = (gpu != nullptr);
+    }
+    if (gpu) {
+        const char *fallbackReason = nullptr;
+        KisGpuStrokeSession::GpuPatternTextureInput patInput;
+        bool hasPatInput = false;
 
-                QPointF mirrorCenter(0.0, 0.0);
-                if (painter()->hasMirroring()) {
-                    const QVector<QPointF> mpts = painter()->calculateAllMirroredPoints(QPointF(0.0, 0.0));
-                    if (painter()->hasHorizontalMirroring() && mpts.size() >= 2) {
-                        mirrorCenter.setX(0.5 * mpts[1].x());
-                    }
-                    if (painter()->hasVerticalMirroring()) {
-                        const int vIdx = painter()->hasHorizontalMirroring() ? 2 : 1;
-                        if (mpts.size() > vIdx) {
-                            mirrorCenter.setY(0.5 * mpts[vIdx].y());
-                        }
-                    }
-                }
+        if (!m_gpuResources) {
+            fallbackReason = "no_gpu_resources";
+        } else if (m_brush->applyingGradient()) {
+            fallbackReason = "brush_applying_gradient";
+        } else if (!dynamic_cast<KisUniformColorSource *>(m_gpuResources->colorSource.get())) {
+            fallbackReason = "non_uniform_color_source";
+        } else if (m_gpuResources->textureOption && m_gpuResources->textureOption->m_enabled) {
+            hasPatInput = m_gpuResources->textureOption->extractGpuTextureMask(
+                &patInput.maskDev, &patInput.maskBounds,
+                &patInput.offsetX, &patInput.offsetY,
+                &patInput.modeId, &patInput.strength, &patInput.softTexturing, info);
+            if (!hasPatInput) {
+                fallbackReason = "brush_texture_lightness_or_gradient";
+            }
+        }
 
-                QRect gpuDirty;
-                if (gpu->stampBrushDab(m_gpuResources->brush,
-                                       uniformCs->uniformColor(),
-                                       gpuPos,
-                                       shape,
-                                       info,
-                                       softnessFactor,
-                                       lightnessStrength,
-                                       dabOpacity,
-                                       dabFlow,
-                                       sharpnessThreshold,
-                                       painter()->hasHorizontalMirroring(),
-                                       painter()->hasVerticalMirroring(),
-                                       mirrorCenter,
-                                       &gpuDirty)) {
-                    if (!gpuDirty.isEmpty()) {
-                        m_gpuPendingDirtyRects.append(gpuDirty);
+        if (!fallbackReason) {
+            KisUniformColorSource *uniformCs = static_cast<KisUniformColorSource *>(m_gpuResources->colorSource.get());
+            m_gpuResources->syncResourcesToSeqNo(m_gpuSeqNo++, info);
+            QPointF gpuPos = cursorPos;
+            qreal sharpnessThreshold = -1.0;
+            if (m_sharpnessOption.isChecked()) {
+                qint32 sx = 0, sy = 0;
+                qreal sfx = 0.0, sfy = 0.0;
+                m_sharpnessOption.apply(info, cursorPos, sx, sy, sfx, sfy);
+                gpuPos = QPointF(qreal(sx) + sfx, qreal(sy) + sfy);
+                sharpnessThreshold = 1.0 - m_sharpnessOption.computeSizeLikeValue(info);
+            }
+
+            bool dabFlipH = false;
+            bool dabFlipV = false;
+            if (m_mirrorOption.isChecked()) {
+                const MirrorProperties mp = m_mirrorOption.apply(info);
+                dabFlipH = mp.horizontalMirror;
+                dabFlipV = mp.verticalMirror;
+            }
+
+            QPointF mirrorCenter(0.0, 0.0);
+            if (painter()->hasMirroring()) {
+                const QVector<QPointF> mpts = painter()->calculateAllMirroredPoints(QPointF(0.0, 0.0));
+                if (painter()->hasHorizontalMirroring() && mpts.size() >= 2) {
+                    mirrorCenter.setX(0.5 * mpts[1].x());
+                }
+                if (painter()->hasVerticalMirroring()) {
+                    const int vIdx = painter()->hasHorizontalMirroring() ? 2 : 1;
+                    if (mpts.size() > vIdx) {
+                        mirrorCenter.setY(0.5 * mpts[vIdx].y());
                     }
-                    KisSpacingInformation spacingInfo =
-                        effectiveSpacing(scale, rotation, &m_airbrushData, &m_spacingOption, info);
-                    m_avgSpacing(spacingInfo.scalarApprox());
-                    return spacingInfo;
                 }
             }
+
+            QRect gpuDirty;
+            if (gpu->stampBrushDab(m_gpuResources->brush,
+                                   uniformCs->uniformColor(),
+                                   gpuPos,
+                                   shape,
+                                   info,
+                                   softnessFactor,
+                                   lightnessStrength,
+                                   dabOpacity,
+                                   dabFlow,
+                                   sharpnessThreshold,
+                                   painter()->hasHorizontalMirroring(),
+                                   painter()->hasVerticalMirroring(),
+                                   mirrorCenter,
+                                   &gpuDirty,
+                                   isMaskingBrushDevice,
+                                   dabFlipH,
+                                   dabFlipV,
+                                   hasPatInput ? &patInput : nullptr)) {
+                if (!gpuDirty.isEmpty()) {
+                    m_gpuPendingDirtyRects.append(gpuDirty);
+                }
+                KisSpacingInformation spacingInfo =
+                    effectiveSpacing(scale, rotation, &m_airbrushData, &m_spacingOption, info);
+                m_avgSpacing(spacingInfo.scalarApprox());
+                return spacingInfo;
+            }
+            fallbackReason = "stampBrushDab_returned_false";
+        }
+        if (KisGpuProfiler::enabled() && m_gpuSeqNo < 3) {
+            KisGpuProfiler::log("BRUSHOP_CPU_FALLBACK reason=%s masked=%d size=%.1f",
+                                fallbackReason, isMaskingBrushDevice ? 1 : 0,
+                                brush->maskWidth(shape, 0, 0, info) * 1.0);
+            ++m_gpuSeqNo;
         }
     }
 #endif

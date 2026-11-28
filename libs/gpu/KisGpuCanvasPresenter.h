@@ -66,7 +66,8 @@ public:
     bool present(const KisGpuLayerMirror &projection,
                  const QRect &imageBounds,
                  const QVector<KisGpuGLTileTarget> &targets,
-                 const quint8 *defaultPixel = nullptr);
+                 const quint8 *defaultPixel = nullptr,
+                 bool generateMips = true);
 
     /// Pre-register a GL texture at tile-creation time to avoid first-stroke registration latency.
     bool preRegisterTexture(unsigned int textureId);

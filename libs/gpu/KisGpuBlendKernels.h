@@ -73,6 +73,24 @@ enum GpuDabKind : int {
     DabUploadedBuffer = 3,
 };
 
+enum GpuMaskingBrushOp : int {
+    MaskingNone = 0,
+    MaskingMult = 1,
+    MaskingDarken = 2,
+    MaskingOverlay = 3,
+    MaskingDodge = 4,
+    MaskingBurn = 5,
+    MaskingLinearBurn = 6,
+    MaskingLinearDodge = 7,
+    MaskingHardMix = 8,
+    MaskingHardMixSofter = 9,
+    MaskingSubtract = 10,
+    MaskingHeight = 11,
+    MaskingLinearHeight = 12,
+    MaskingHeightPs = 13,
+    MaskingLinearHeightPs = 14,
+};
+
 struct GpuAboveLayerRef {
     const uint8_t *tile;       // 256x256 macro-tile in GpuColorFormat (nullable => transparent)
     const uint8_t *transMask;  // Optional Alpha8 transparency mask tile
@@ -86,6 +104,7 @@ struct GpuMacroTileStrokeJob {
     int originY;
     uint8_t *activeTile;             // Active layer original 256x256 macro-tile (read/write in Build-up, read-only in Wash)
     uint8_t *indirectTile;           // Wash temporaryTarget 256x256 macro-tile (read/write in Wash, null in Build-up)
+    uint8_t *maskingBrushTile;       // Optional Dual/Masking brush Alpha8 macro-tile (read/write in Masked Brush mode)
     const uint8_t *selectionTile;    // Optional active selection Alpha8 macro-tile (nullptr => 255 everywhere)
     const uint8_t *layerTransMask;   // Optional active layer transparency mask Alpha8 macro-tile
     const uint8_t *belowTile;        // Pre-baked backdrop below active layer (nullptr => defaultBgPixel)
@@ -120,6 +139,8 @@ struct GpuDabParams {
     int strokeBlendMode;    // PaintOp / Indirect blend mode onto active layer
     float strokeOpacity;    // Indirect opacity (1.0 in Build-up since dabOpacity carries it)
     uint8_t strokeChannelMask;
+    int maskingBrushOp;     // GpuMaskingBrushOp (MaskingNone when not a masked brush)
+    int stampToMaskingTile; // 1 = stamp dab into maskingBrushTile (Alpha8) instead of indirectTile
 
     // Active layer -> Image projection composition params
     int layerBlendMode;
@@ -170,6 +191,16 @@ struct GpuDabParams {
     int uploadedY;
     int uploadedW;
     int uploadedH;
+
+    // Optional Brush Pattern Texture (wrapping Alpha8/float CUDA texture)
+    cudaTextureObject_t patternTex;
+    int patternOp;           // GpuMaskingBrushOp (MaskingNone = disabled)
+    int patternW;
+    int patternH;
+    int patternOffX;
+    int patternOffY;
+    float patternStrength;
+    int patternSoftTexturing;
 };
 
 struct GpuBackdropComposeJob {
@@ -181,6 +212,7 @@ struct GpuBackdropComposeJob {
 struct GpuCommitIndirectJob {
     uint8_t *activeTile;
     const uint8_t *indirectTile;
+    const uint8_t *maskingBrushTile;
     const uint8_t *selectionTile;
 };
 
@@ -219,6 +251,7 @@ void launchCommitIndirectToActive(const GpuCommitIndirectJob *d_jobs,
                                   int blendMode,
                                   float opacity,
                                   uint8_t channelMask,
+                                  int maskingBrushOp,
                                   cudaStream_t stream);
 
 void launchColorSmudgeCarryUpdate(float4 *d_carryBuf,

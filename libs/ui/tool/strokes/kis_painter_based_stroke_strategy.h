@@ -101,6 +101,7 @@ protected:
 
     bool supportsTimedMergeId() const;
     void setSupportsTimedMergeId(bool value);
+    bool isGpuStrokeActive() const;
 
 protected:
     KisPainterBasedStrokeStrategy(const KisPainterBasedStrokeStrategy &rhs, int levelOfDetail);

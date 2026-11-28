@@ -48,12 +48,17 @@ public:
 
     /// Lookup active GPU stroke session owning @p targetDevice (either temporaryTarget in Wash mode or paintDevice in Build-up).
     static KisGpuStrokeSession *forTargetDevice(const KisPaintDevice *targetDevice);
+    /// Lookup active GPU stroke session owning @p maskDevice (Masked/Dual Brush secondary mask device).
+    static KisGpuStrokeSession *forMaskTargetDevice(const KisPaintDevice *maskDevice);
 
     /// Returns the VRAM projection mirror if @p image currently has an authoritative GPU projection covering @p rect.
     static const KisGpuLayerMirror *validProjectionMirror(KisImageSP image, const QRect &rect);
 
     /// Map a Krita KoCompositeOp ID string to KisCuda::GpuBlendMode (or BlendUnsupported).
     static KisCuda::GpuBlendMode mapBlendMode(const QString &compositeOpId);
+
+    /// Fast pre-check (ignoring LoD) to decide whether a stroke should bypass CPU Instant Preview (LoD) and run directly on GPU at full resolution.
+    static bool canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId);
 
     /**
      * Attempt to activate a VRAM-authoritative GPU stroke for @p targetNode on @p image.
@@ -69,14 +74,27 @@ public:
                                                                const QString &strokeCompositeOp,
                                                                qreal strokeOpacity,
                                                                const QBitArray &channelLockFlags,
-                                                               const QString &paintOpId);
+                                                               const QString &paintOpId,
+                                                               KisPaintDeviceSP maskTargetDevice = nullptr,
+                                                               const QString &maskingCompositeOp = QString());
 
     bool isActive() const;
     KisImageSP image() const;
 
+    struct GpuPatternTextureInput {
+        KisPaintDeviceSP maskDev;
+        QRect maskBounds;
+        int offsetX = 0;
+        int offsetY = 0;
+        QString modeId;
+        float strength = 1.0f;
+        bool softTexturing = false;
+    };
+
     /**
      * Pure-GPU KisBrushOp dab stamp (supports KisAutoBrush circle/rect/gauss/soft-curve
-     * AND predefined .gbr/.png/.svg/.abr/.gih brush tips, plus H/V canvas symmetry mirroring).
+     * AND predefined .gbr/.png/.svg/.abr/.gih brush tips, pattern texture, dab mirror,
+     * masked/dual brush, and H/V canvas symmetry mirroring).
      */
     bool stampBrushDab(const KisBrushSP &brush,
                        const KoColor &paintColor,
@@ -91,7 +109,11 @@ public:
                        bool mirrorHoriz,
                        bool mirrorVert,
                        const QPointF &axesCenter,
-                       QRect *outDirtyRect);
+                       QRect *outDirtyRect,
+                       bool isMaskingBrush = false,
+                       bool dabFlipH = false,
+                       bool dabFlipV = false,
+                       const GpuPatternTextureInput *patternTex = nullptr);
 
     /**
      * Pure-GPU Color Smudge dab (Smearing & Dulling + Color Rate + persistent VRAM carry buffer).
