@@ -32,12 +32,21 @@
 #include "brushengine/kis_paintop_utils.h"
 #include "KisAsynchronousStrokeUpdateHelper.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisCudaContext.h>
+#endif
+
 struct FreehandStrokeStrategy::Private
 {
     Private(KisResourcesSnapshotSP _resources)
         : resources(_resources),
           needsAsynchronousUpdates(_resources->presetNeedsAsynchronousUpdates())
     {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (KisCudaContext::instance()->isAvailable()) {
+            currentUpdatePeriod = 4;
+        }
+#endif
         if (needsAsynchronousUpdates) {
             timeSinceLastUpdate.start();
         }

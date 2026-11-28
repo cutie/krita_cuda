@@ -40,6 +40,12 @@
 #include "kis_painting_tweaks.h"
 #include <KisOptimizedBrushOutline.h>
 #include <KisDisplayConfig.h>
+#include "kis_image.h"
+#include "kis_paint_device.h"
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuStrokeSession.h>
+#endif
 
 #include <config-ocio.h>
 
@@ -1114,18 +1120,58 @@ void KisOpenGLCanvasRenderer::finishResizingImage(qint32 w, qint32 h)
     }
 }
 
+namespace {
+class KisGpuCanvasUpdateInfo : public KisUpdateInfo
+{
+public:
+    explicit KisGpuCanvasUpdateInfo(const QRect &rc)
+        : m_dirtyRect(rc)
+    {
+    }
+    QRect dirtyImageRect() const override { return m_dirtyRect; }
+    int levelOfDetail() const override { return 0; }
+private:
+    QRect m_dirtyRect;
+};
+} // namespace
+
 KisUpdateInfoSP KisOpenGLCanvasRenderer::startUpdateCanvasProjection(const QRect & rc)
 {
     if (canvas()->proofingConfigUpdated()) {
         d->openGLImageTextures->setProofingConfig(canvas()->proofingConfiguration());
         canvas()->setProofingConfigUpdated(false);
     }
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (!d->lodSwitchInProgress && d->openGLImageTextures->isGpuPresentActive()) {
+        KisImageSP img = d->openGLImageTextures->image();
+        if (img && KisGpuStrokeSession::validProjectionMirror(img, rc) != nullptr) {
+            return new KisGpuCanvasUpdateInfo(rc);
+        }
+    }
+#endif
     return d->openGLImageTextures->updateCache(rc, d->openGLImageTextures->image());
 }
 
 
 QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
 {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (const KisGpuCanvasUpdateInfo *gpuInfo = dynamic_cast<const KisGpuCanvasUpdateInfo *>(info.data())) {
+        KisImageSP img = d->openGLImageTextures->image();
+        const QRect rc = gpuInfo->dirtyImageRect();
+        const KisGpuLayerMirror *mirror = img ? KisGpuStrokeSession::validProjectionMirror(img, rc) : nullptr;
+        const KoColor defColor = (img && img->projection()) ? img->projection()->defaultPixel() : KoColor();
+        const quint8 *defPx = (img && img->projection()) ? defColor.data() : nullptr;
+        if (!mirror || !d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx)) {
+            if (img) {
+                KisOpenGLUpdateInfoSP fallback = d->openGLImageTextures->updateCache(rc, img);
+                d->openGLImageTextures->recalculateCache(fallback, d->lodSwitchInProgress);
+            }
+        }
+        return kisGrowRect(coordinatesConverter()->imageToWidget(rc).toAlignedRect(), 2);
+    }
+#endif
+
     // See KisQPainterCanvas::updateCanvasProjection for more info
     bool isOpenGLUpdateInfo = dynamic_cast<KisOpenGLUpdateInfo*>(info.data());
     if (isOpenGLUpdateInfo) {
@@ -1134,6 +1180,43 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
 
     const QRect dirty = kisGrowRect(coordinatesConverter()->imageToWidget(info->dirtyImageRect()).toAlignedRect(), 2);
     return dirty;
+}
+
+QVector<QRect> KisOpenGLCanvasRenderer::updateCanvasProjectionBatch(const QVector<KisUpdateInfoSP> &infoObjects)
+{
+    QVector<QRect> dirtyViewRects;
+    dirtyViewRects.reserve(infoObjects.size());
+
+    int i = 0;
+    while (i < infoObjects.size()) {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (const auto *firstGpu = dynamic_cast<const KisGpuCanvasUpdateInfo *>(infoObjects[i].data())) {
+            // Coalesce consecutive overlapping/nearby GPU update rects into a single zero-copy CUDA present pass!
+            QRect merged = firstGpu->dirtyImageRect();
+            qint64 sumArea = qint64(merged.width()) * qint64(merged.height());
+            int j = i + 1;
+            while (j < infoObjects.size()) {
+                const auto *nextGpu = dynamic_cast<const KisGpuCanvasUpdateInfo *>(infoObjects[j].data());
+                if (!nextGpu) break;
+                const QRect candidate = merged | nextGpu->dirtyImageRect();
+                const qint64 nextArea = sumArea + qint64(nextGpu->dirtyImageRect().width()) * qint64(nextGpu->dirtyImageRect().height());
+                if (qint64(candidate.width()) * qint64(candidate.height()) <= nextArea * 2) {
+                    merged = candidate;
+                    sumArea = nextArea;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            dirtyViewRects << updateCanvasProjection(new KisGpuCanvasUpdateInfo(merged));
+            i = j;
+            continue;
+        }
+#endif
+        dirtyViewRects << updateCanvasProjection(infoObjects[i]);
+        ++i;
+    }
+    return dirtyViewRects;
 }
 
 KisOpenGLImageTexturesSP KisOpenGLCanvasRenderer::openGLImageTextures() const

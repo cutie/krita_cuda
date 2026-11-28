@@ -27,6 +27,10 @@ kis_add_library(kritadefaultpaintops_static STATIC ${kritadefaultpaintops_SOURCE
 generate_export_header(kritadefaultpaintops_static BASE_NAME kritadefaultpaintops EXPORT_MACRO_NAME KRITADEFAULTPAINTOPS_EXPORT)
 
 target_link_libraries(kritadefaultpaintops_static kritalibpaintop)
+if (TARGET kritagpu)
+    target_link_libraries(kritadefaultpaintops_static kritagpu)
+    target_compile_definitions(kritadefaultpaintops_static PRIVATE HAVE_KRITA_CUDA_CANVAS)
+endif()
 
 kis_add_library(kritadefaultpaintops MODULE defaultpaintops_plugin.cc)
 

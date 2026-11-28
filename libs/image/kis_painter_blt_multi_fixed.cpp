@@ -7,6 +7,7 @@
 #include "kis_painter.h"
 #include "kis_painter_p.h"
 
+#include "KisGpuMergeHook.h"
 #include "kis_paint_device.h"
 #include "kis_fixed_paint_device.h"
 #include "kis_random_accessor_ng.h"
@@ -163,6 +164,37 @@ void KisPainter::bltFixed(const QRect &applyRect, const QList<KisRenderedDab> al
     rc &= totalDevicesRect;
 
     if (devices.isEmpty() || rc.isEmpty()) return;
+
+    if (KisGpuMergeHook::isGpuTargetDevice(d->device.data())) {
+        const int srcPixelSize = int(srcColorSpace->pixelSize());
+        bool allOnGpu = true;
+        Q_FOREACH (const KisRenderedDab &dab, devices) {
+            const QRect dabBounds = dab.realBounds();
+            const QRect sub = rc & dabBounds;
+            if (sub.isEmpty()) continue;
+            const int dabRowStride = dabBounds.width() * srcPixelSize;
+            const uint8_t *srcStart = dab.device->constData()
+                + (sub.y() - dabBounds.y()) * dabRowStride
+                + (sub.x() - dabBounds.x()) * srcPixelSize;
+            if (!KisGpuMergeHook::tryStampDab(d->device.data(),
+                                              srcColorSpace,
+                                              srcStart,
+                                              dabRowStride,
+                                              nullptr,
+                                              0,
+                                              sub,
+                                              dab.opacity,
+                                              dab.flow,
+                                              dab.averageOpacity,
+                                              d->compositeOpId)) {
+                allOnGpu = false;
+                break;
+            }
+        }
+        if (allOnGpu) {
+            return;
+        }
+    }
 
     KoCompositeOp::ParameterInfo localParamInfo = d->paramInfo;
     KisRandomAccessorSP dstIt = d->device->createRandomAccessorNG();

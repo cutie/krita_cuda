@@ -444,7 +444,7 @@ QRect KisOpenGLCanvas2::updateCanvasProjection(KisUpdateInfoSP info)
 QVector<QRect> KisOpenGLCanvas2::updateCanvasProjection(const QVector<KisUpdateInfoSP> &infoObjects)
 {
     KisOpenGLContextSwitchLockSkipOnQt5 contextLock(this);
-    return KisCanvasWidgetBase::updateCanvasProjection(infoObjects);
+    return d->renderer->updateCanvasProjectionBatch(infoObjects);
 }
 
 void KisOpenGLCanvas2::updateCanvasImage(const QRect &imageUpdateRect)

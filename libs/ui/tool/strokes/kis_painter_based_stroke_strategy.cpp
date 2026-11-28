@@ -37,6 +37,10 @@
 #include <KisStrokeCompatibilityInfo.h>
 #include "KisAnimAutoKey.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuStrokeSession.h>
+#endif
+
 
 KisPainterBasedStrokeStrategy::KisPainterBasedStrokeStrategy(const QLatin1String &id,
                                                              const KUndo2MagicString &name,
@@ -338,6 +342,25 @@ void KisPainterBasedStrokeStrategy::initStrokeCallback()
         m_targetDevice = targetDevice;
         m_activeSelection = selection;
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (!m_maskingBrushRenderer) {
+            const QString paintOpId = m_resources->currentPaintOpPreset()
+                ? m_resources->currentPaintOpPreset()->paintOp().id()
+                : QString();
+            m_gpuStrokeSession = KisGpuStrokeSession::tryBeginStroke(
+                m_resources->image(),
+                node,
+                targetDevice,
+                selection,
+                hasIndirectPainting,
+                indirectCompositeOp,
+                m_resources->compositeOpId(),
+                m_resources->opacity(),
+                m_resources->channelLockFlags(),
+                paintOpId);
+        }
+#endif
+
         // sanity check: selection should be applied only once
         if (selection && !m_strokeInfos.isEmpty()) {
             KisIndirectPaintingSupport *indirect =
@@ -419,6 +442,28 @@ void KisPainterBasedStrokeStrategy::finishStrokeCallback()
         wrapper->addCommand(m_autokeyCommand.release());
     }
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_gpuStrokeSession && m_gpuStrokeSession->isActive()) {
+        if (indirect && indirect->hasTemporaryTarget()) {
+            m_transaction->end();
+            m_transaction.reset();
+            deletePainters();
+
+            m_gpuStrokeSession->commitStrokeToCpu(nullptr, parentCommand.data());
+            m_gpuStrokeSession.reset();
+
+            if (undoAdapter) {
+                parentCommand->redo();
+                undoAdapter->addCommand(parentCommand);
+            }
+            return;
+        } else {
+            m_gpuStrokeSession->commitStrokeToCpu(m_transaction.data(), nullptr);
+            m_gpuStrokeSession.reset();
+        }
+    }
+#endif
+
     if (indirect && indirect->hasTemporaryTarget()) {
         KUndo2MagicString transactionText = m_transaction->text();
         m_transaction->end();
@@ -471,6 +516,13 @@ void KisPainterBasedStrokeStrategy::finishStrokeCallback()
 void KisPainterBasedStrokeStrategy::cancelStrokeCallback()
 {
     if (!m_transaction) return;
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_gpuStrokeSession) {
+        m_gpuStrokeSession->cancelStroke();
+        m_gpuStrokeSession.reset();
+    }
+#endif
 
     if (m_autokeyCommand) {
         m_autokeyCommand->undo();

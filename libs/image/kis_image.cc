@@ -6,6 +6,7 @@
  */
 
 #include "kis_image.h"
+#include "KisGpuMergeHook.h"
 
 #include <KoConfig.h> // WORDS_BIGENDIAN
 
@@ -334,6 +335,7 @@ KisImage::~KisImage()
      * Request the tools to end currently running strokes
      */
     waitForDone();
+    KisGpuMergeHook::notifyImageDestroyed(this);
 
     delete m_d;
     disconnect(); // in case Qt gets confused
@@ -760,6 +762,7 @@ void KisImage::barrierLock(bool readOnly)
         requestStrokeEnd();
         KisBusyWaitBroker::instance()->notifyWaitOnImageStarted(this);
         m_d->scheduler.barrierLock();
+        KisGpuMergeHook::flushImageBarrier(this);
         KisBusyWaitBroker::instance()->notifyWaitOnImageEnded(this);
         m_d->lockedForReadOnly = readOnly;
     } else {
@@ -1749,6 +1752,7 @@ QImage KisImage::convertToQImage(qint32 x,
                                  qint32 h,
                                  const KoColorProfile * profile)
 {
+    KisGpuMergeHook::flushImageBarrier(this);
     KisPaintDeviceSP dev = projection();
     if (!dev) return QImage();
     QImage image = dev->convertToQImage(const_cast<KoColorProfile*>(profile), x, y, w, h,

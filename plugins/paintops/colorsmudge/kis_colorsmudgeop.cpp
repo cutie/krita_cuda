@@ -30,6 +30,10 @@
 #include "KisColorSmudgeStrategyStamp.h"
 #include "KisColorSmudgeStrategyMaskLegacy.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuStrokeSession.h>
+#endif
+
 struct ColorSmudgeInterstrokeDataFactory : public KisInterstrokeDataFactory
 {
     bool isCompatible(KisInterstrokeData *data) override {
@@ -177,6 +181,65 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
 
     KIS_SAFE_ASSERT_RECOVER_RETURN_VALUE(m_strategy, spacingInfo);
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (KisGpuStrokeSession *gpu = KisGpuStrokeSession::forTargetDevice(painter()->device().data())) {
+        if (!painter()->hasMirroring() &&
+            brush->brushApplication() != GRADIENTMAP &&
+            !m_paintThicknessOption.isChecked() &&
+            !m_smudgeRadiusOption.isChecked()) {
+            const int dstW = std::max(1, brush->maskWidth(shape, 0.0, 0.0, info));
+            const int dstH = std::max(1, brush->maskHeight(shape, 0.0, 0.0, info));
+            const QRect gpuDabRect(qRound(scatteredPos.x() - dstW * 0.5),
+                                   qRound(scatteredPos.y() - dstH * 0.5),
+                                   dstW, dstH);
+            const QPointF newCenterPos = QRectF(gpuDabRect).center();
+            const QPointF prevPos = m_firstRun ? newCenterPos : m_lastPaintPos;
+            m_dstDabRect = gpuDabRect;
+            m_lastPaintPos = newCenterPos;
+
+            if (m_firstRun) {
+                m_firstRun = false;
+                return spacingInfo;
+            }
+
+            const qreal colorRate = m_colorRateOption.isChecked() ? m_colorRateOption.computeSizeLikeValue(info) : 0.0;
+            const qreal smudgeRate = m_smudgeRateOption.isChecked()
+                ? m_smudgeRateOption.computeSizeLikeValue(info)
+                : m_smudgeRateOption.strengthValue();
+            const qreal fpOpacity = m_opacityOption.apply(info);
+
+            KoColor paintColor = m_paintColor;
+            m_gradientOption.apply(paintColor, m_gradient, info);
+            if (m_hsvTransform) {
+                Q_FOREACH (KisHSVOption *option, m_hsvOptions) {
+                    option->apply(m_hsvTransform, info);
+                }
+                m_hsvTransform->transform(paintColor.data(), paintColor.data(), 1);
+            }
+
+            QRect gpuDirty;
+            const bool isDulling = (m_smudgeRateOption.mode() == KisSmudgeLengthOptionData::DULLING_MODE);
+            if (gpu->stampColorSmudgeDab(brush,
+                                         prevPos,
+                                         newCenterPos,
+                                         shape,
+                                         info,
+                                         paintColor,
+                                         fpOpacity,
+                                         smudgeRate,
+                                         colorRate,
+                                         isDulling,
+                                         m_smudgeRateOption.smearAlpha(),
+                                         m_overlayModeData.isChecked,
+                                         &gpuDirty)) {
+                if (!gpuDirty.isEmpty()) {
+                    painter()->addDirtyRect(gpuDirty);
+                }
+                return spacingInfo;
+            }
+        }
+    }
+#endif
 
     const qreal paintThickness = m_paintThicknessOption.apply(info);
     m_strategy->updateMask(m_dabCache, info, shape, scatteredPos, &m_dstDabRect, paintThickness);

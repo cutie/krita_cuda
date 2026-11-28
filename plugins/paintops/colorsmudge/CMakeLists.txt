@@ -32,6 +32,10 @@ set(kritacolorsmudgepaintop_SOURCES
 kis_add_library(kritacolorsmudgepaintop MODULE ${kritacolorsmudgepaintop_SOURCES})
 
 target_link_libraries(kritacolorsmudgepaintop kritalibpaintop)
+if (TARGET kritagpu)
+    target_link_libraries(kritacolorsmudgepaintop kritagpu)
+    target_compile_definitions(kritacolorsmudgepaintop PRIVATE HAVE_KRITA_CUDA_CANVAS)
+endif()
 
 install(TARGETS kritacolorsmudgepaintop DESTINATION ${KRITA_PLUGIN_INSTALL_DIR})
 install( FILES  krita-colorsmudge.png DESTINATION ${KDE_INSTALL_DATADIR}/krita/images)

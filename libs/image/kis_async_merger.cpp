@@ -32,6 +32,8 @@
 #include "kis_refresh_subtree_walker.h"
 
 #include "kis_abstract_projection_plane.h"
+#include "kis_image.h"
+#include "KisGpuMergeHook.h"
 
 
 //#define DEBUG_MERGER
@@ -170,6 +172,16 @@ private:
 /*********************************************************************/
 
 void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+    if (walker.levelOfDetail() == 0 &&
+        walker.startNode() &&
+        (!notifyClones || walker.cloneNotifications().isEmpty())) {
+        KisImageSP img = walker.startNode()->image();
+        if (img && KisGpuMergeHook::tryFastMerge(img.data(), walker.startNode().data(), walker.changeRect(), 0)) {
+            walker.leafStack().clear();
+            return;
+        }
+    }
+
     KisMergeWalker::LeafStack &leafStack = walker.leafStack();
 
     const bool useTempProjections = walker.needRectVaries();

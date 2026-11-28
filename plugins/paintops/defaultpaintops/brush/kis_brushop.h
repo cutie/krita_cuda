@@ -22,10 +22,12 @@
 #include <KisFlowOpacityOption.h>
 
 #include <KisRollingMeanAccumulatorWrapper.h>
+#include <memory>
 
 
 class KisPainter;
 class KisColorSource;
+class KisBrushOpResources;
 class KisDabRenderingExecutor;
 struct KisRenderedDab;
 class KisRunnableStrokeJobData;
@@ -87,6 +89,12 @@ private:
 
     const int m_minUpdatePeriod;
     const int m_maxUpdatePeriod;
+
+    // NOTE: declared unconditionally so sizeof(KisBrushOp) is identical in every
+    // translation unit (the plugin factory TU is built without HAVE_KRITA_CUDA_CANVAS).
+    std::unique_ptr<KisBrushOpResources> m_gpuResources;
+    int m_gpuSeqNo = 0;
+    QVector<QRect> m_gpuPendingDirtyRects;
 };
 
 #endif // KIS_BRUSHOP_H_

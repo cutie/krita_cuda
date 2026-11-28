@@ -1,0 +1,86 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "KisGpuMergeHook.h"
+
+#include <atomic>
+
+namespace
+{
+std::atomic<KisGpuMergeCallbacks *> s_callbacks{nullptr};
+KisGpuMergeCallbacks s_storage{};
+} // namespace
+
+namespace KisGpuMergeHook
+{
+
+void registerCallbacks(const KisGpuMergeCallbacks &callbacks)
+{
+    s_storage = callbacks;
+    s_callbacks.store(&s_storage, std::memory_order_release);
+}
+
+bool tryFastMerge(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryFastMerge || !image || !startNode) {
+        return false;
+    }
+    return cb->tryFastMerge(image, startNode, changeRect, lod);
+}
+
+void flushImageBarrier(KisImage *image)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (cb && cb->flushImageBarrier && image) {
+        cb->flushImageBarrier(image);
+    }
+}
+
+void notifyImageDestroyed(KisImage *image)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (cb && cb->notifyImageDestroyed && image) {
+        cb->notifyImageDestroyed(image);
+    }
+}
+
+bool isGpuTargetDevice(const KisPaintDevice *targetDevice)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->isGpuTargetDevice || !targetDevice) {
+        return false;
+    }
+    return cb->isGpuTargetDevice(targetDevice);
+}
+
+bool tryStampDab(KisPaintDevice *targetDevice,
+                 const KoColorSpace *srcColorSpace,
+                 const uint8_t *hostPixels,
+                 int rowStrideBytes,
+                 const uint8_t *hostMaskU8,
+                 int maskRowStrideBytes,
+                 const QRect &dstRect,
+                 float opacity,
+                 float flow,
+                 float averageOpacity,
+                 const QString &compositeOpId)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryStampDab || !targetDevice || !srcColorSpace || !hostPixels) {
+        return false;
+    }
+    return cb->tryStampDab(targetDevice,
+                           srcColorSpace,
+                           hostPixels,
+                           rowStrideBytes,
+                           hostMaskU8,
+                           maskRowStrideBytes,
+                           dstRect,
+                           opacity,
+                           flow,
+                           averageOpacity,
+                           compositeOpId);
+}
+
+} // namespace KisGpuMergeHook

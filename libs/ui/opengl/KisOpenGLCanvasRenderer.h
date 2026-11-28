@@ -84,6 +84,7 @@ public:
     void finishResizingImage(qint32 w, qint32 h);
     KisUpdateInfoSP startUpdateCanvasProjection(const QRect & rc);
     QRect updateCanvasProjection(KisUpdateInfoSP info);
+    QVector<QRect> updateCanvasProjectionBatch(const QVector<KisUpdateInfoSP> &infoObjects);
 
     void setLodResetInProgress(bool value);
 

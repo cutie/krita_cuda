@@ -206,4 +206,8 @@ if (TARGET kritagpu)
         TEST_NAME KisGpuCanvasPresentTest
         LINK_LIBRARIES kritaui kritagpu kritatestsdk OpenGL::GL
         )
+    kis_add_test(KisGpuLiveStrokeTest.cpp
+        TEST_NAME KisGpuLiveStrokeTest
+        LINK_LIBRARIES kritaui kritagpu kritatestsdk OpenGL::GL
+        )
 endif()

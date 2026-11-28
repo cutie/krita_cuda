@@ -239,6 +239,11 @@ void KisOpenGLImageTextures::recreateImageTextureTiles()
                                                           f,
                                                           m_gpuPresentActive);
                 m_textureTiles.append(tile);
+#ifdef HAVE_KRITA_CUDA_CANVAS
+                if (m_gpuPresentActive && m_gpuPresenter && tile->hasImmutableStorage()) {
+                    m_gpuPresenter->preRegisterTexture(tile->textureId());
+                }
+#endif
                 tileImageRect.append(tile->tileRectInImagePixels());
                 tileTextureRect.append(tile->tileRectInTexturePixels());
             }

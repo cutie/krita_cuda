@@ -68,6 +68,9 @@ public:
                  const QVector<KisGpuGLTileTarget> &targets,
                  const quint8 *defaultPixel = nullptr);
 
+    /// Pre-register a GL texture at tile-creation time to avoid first-stroke registration latency.
+    bool preRegisterTexture(unsigned int textureId);
+
     /// Must be called before the GL texture is deleted or re-specified.
     void releaseTexture(unsigned int textureId);
     void releaseAllTextures();

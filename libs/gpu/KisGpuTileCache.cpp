@@ -7,7 +7,9 @@
 #include <QHash>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QReadWriteLock>
 #include <QVector>
+#include <QtConcurrent>
 
 #include <KoColor.h>
 #include <KoColorModelStandardIds.h>
@@ -16,6 +18,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 KisGpuPixelFormat kisGpuFormatFromColorSpace(const KoColorSpace *cs)
 {
@@ -25,7 +28,9 @@ KisGpuPixelFormat kisGpuFormatFromColorSpace(const KoColorSpace *cs)
     const QString model = cs->colorModelId().id();
     const QString depth = cs->colorDepthId().id();
 
-    if (model == RGBAColorModelID.id()) {
+    if (model == AlphaColorModelID.id() && depth == Integer8BitsColorDepthID.id()) {
+        return KisGpuPixelFormat::Alpha8;
+    } else if (model == RGBAColorModelID.id()) {
         if (depth == Integer8BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA8;
         if (depth == Integer16BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA16;
         if (depth == Float16BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA16F;
@@ -45,6 +50,7 @@ KisGpuPixelFormat kisGpuFormatFromColorSpace(const KoColorSpace *cs)
 int kisGpuBytesPerPixel(KisGpuPixelFormat fmt)
 {
     switch (fmt) {
+    case KisGpuPixelFormat::Alpha8:   return 1;
     case KisGpuPixelFormat::GrayA8:   return 2;
     case KisGpuPixelFormat::RGBA8:    return 4;
     case KisGpuPixelFormat::GrayA16:  return 4;
@@ -175,8 +181,11 @@ struct MacroTileRecord {
 };
 
 struct KisGpuLayerMirror::Private {
+    mutable QReadWriteLock rwLock;
     KisGpuPixelFormat format = KisGpuPixelFormat::Unsupported;
     int bpp = 0;
+    int syncedSeqNo = -1;
+    bool hasSyncedSeqNo = false;
     QHash<uint64_t, MacroTileRecord> tiles;
 };
 
@@ -201,16 +210,34 @@ KisGpuLayerMirror::~KisGpuLayerMirror()
 KisGpuPixelFormat KisGpuLayerMirror::format() const { return m_d->format; }
 int KisGpuLayerMirror::bytesPerPixel() const { return m_d->bpp; }
 bool KisGpuLayerMirror::isSupported() const { return m_d->bpp > 0 && KisCudaContext::instance()->isAvailable(); }
-int KisGpuLayerMirror::residentTileCount() const { return m_d->tiles.size(); }
+int KisGpuLayerMirror::residentTileCount() const
+{
+    QReadLocker l(&m_d->rwLock);
+    return m_d->tiles.size();
+}
 
 uint8_t *KisGpuLayerMirror::tileDevicePtr(int macroCol, int macroRow) const
 {
+    QReadLocker l(&m_d->rwLock);
     auto it = m_d->tiles.constFind(packCoord(macroCol, macroRow));
     return it != m_d->tiles.constEnd() ? it.value().d_ptr : nullptr;
 }
 
+void KisGpuLayerMirror::fillTilePtrGrid(int c0, int r0, int cols, int rows, uint8_t **outPtrs) const
+{
+    QReadLocker l(&m_d->rwLock);
+    for (int r = 0; r < rows; ++r) {
+        uint8_t **rowOut = outPtrs + size_t(r) * size_t(cols);
+        for (int c = 0; c < cols; ++c) {
+            auto it = m_d->tiles.constFind(packCoord(c0 + c, r0 + r));
+            rowOut[c] = (it != m_d->tiles.constEnd()) ? it.value().d_ptr : nullptr;
+        }
+    }
+}
+
 KisGpuTileState KisGpuLayerMirror::tileState(int macroCol, int macroRow) const
 {
+    QReadLocker l(&m_d->rwLock);
     auto it = m_d->tiles.constFind(packCoord(macroCol, macroRow));
     return it != m_d->tiles.constEnd() ? it.value().state : KisGpuTileState::CpuValid;
 }
@@ -228,26 +255,47 @@ bool KisGpuLayerMirror::ensureGpuValid(KisPaintDeviceSP dev, const QRect &rect, 
     const int r0 = pixelToMacroCoord(rect.top());
     const int r1 = pixelToMacroCoord(rect.bottom());
 
+    // Fast path: check under shared read lock first so hot interactive dabs avoid write-lock & hash mutation
+    {
+        QReadLocker l(&m_d->rwLock);
+        bool allValid = true;
+        for (int r = r0; r <= r1 && allValid; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                auto it = m_d->tiles.constFind(packCoord(c, r));
+                if (it == m_d->tiles.constEnd() || !it.value().d_ptr || it.value().state == KisGpuTileState::CpuValid) {
+                    allValid = false;
+                    break;
+                }
+            }
+        }
+        if (allValid) {
+            return true;
+        }
+    }
+
     struct PendingUpload {
         int col;
         int row;
         uint8_t *d_ptr;
     };
     QVector<PendingUpload> uploads;
-    for (int r = r0; r <= r1; ++r) {
-        for (int c = c0; c <= c1; ++c) {
-            const uint64_t key = packCoord(c, r);
-            MacroTileRecord &rec = m_d->tiles[key];
-            if (!rec.d_ptr) {
-                rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
+    {
+        QWriteLocker l(&m_d->rwLock);
+        for (int r = r0; r <= r1; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                const uint64_t key = packCoord(c, r);
+                MacroTileRecord &rec = m_d->tiles[key];
                 if (!rec.d_ptr) {
-                    return false;
+                    rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
+                    if (!rec.d_ptr) {
+                        return false;
+                    }
+                    rec.state = KisGpuTileState::CpuValid;
                 }
-                rec.state = KisGpuTileState::CpuValid;
-            }
-            if (rec.state == KisGpuTileState::CpuValid) {
-                uploads.append({c, r, rec.d_ptr});
-                rec.state = KisGpuTileState::Synced;
+                if (rec.state == KisGpuTileState::CpuValid) {
+                    uploads.append({c, r, rec.d_ptr});
+                    rec.state = KisGpuTileState::Synced;
+                }
             }
         }
     }
@@ -264,16 +312,27 @@ bool KisGpuLayerMirror::ensureGpuValid(KisPaintDeviceSP dev, const QRect &rect, 
     }
 
     cudaSetDevice(ctx->primaryDevice());
-    for (int i = 0; i < uploads.size(); ++i) {
+    auto readTileFn = [&](int i) {
         uint8_t *hostTile = staging + size_t(i) * tileBytes;
         dev->readBytes(hostTile,
                        uploads[i].col * KisCuda::MACRO_TILE_DIM,
                        uploads[i].row * KisCuda::MACRO_TILE_DIM,
                        KisCuda::MACRO_TILE_DIM,
                        KisCuda::MACRO_TILE_DIM);
-        cudaMemcpyAsync(uploads[i].d_ptr, hostTile, tileBytes, cudaMemcpyHostToDevice, st);
+    };
+    if (uploads.size() >= 8) {
+        QVector<int> indices(uploads.size());
+        for (int i = 0; i < uploads.size(); ++i) indices[i] = i;
+        QtConcurrent::blockingMap(indices, readTileFn);
+    } else {
+        for (int i = 0; i < uploads.size(); ++i) readTileFn(i);
+    }
+    for (int i = 0; i < uploads.size(); ++i) {
+        cudaMemcpyAsync(uploads[i].d_ptr, staging + size_t(i) * tileBytes, tileBytes, cudaMemcpyHostToDevice, st);
     }
     cudaStreamSynchronize(st);
+    m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->hasSyncedSeqNo = true;
     return true;
 }
 
@@ -290,17 +349,38 @@ bool KisGpuLayerMirror::ensureAllocated(const QRect &rect, const uint8_t *defaul
     const int r0 = pixelToMacroCoord(rect.top());
     const int r1 = pixelToMacroCoord(rect.bottom());
 
-    QVector<uint8_t *> newTiles;
-    for (int r = r0; r <= r1; ++r) {
-        for (int c = c0; c <= c1; ++c) {
-            MacroTileRecord &rec = m_d->tiles[packCoord(c, r)];
-            if (!rec.d_ptr) {
-                rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
-                if (!rec.d_ptr) {
-                    return false;
+    // Fast path: check under shared read lock first
+    {
+        QReadLocker l(&m_d->rwLock);
+        bool allAllocated = true;
+        for (int r = r0; r <= r1 && allAllocated; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                auto it = m_d->tiles.constFind(packCoord(c, r));
+                if (it == m_d->tiles.constEnd() || !it.value().d_ptr) {
+                    allAllocated = false;
+                    break;
                 }
-                rec.state = KisGpuTileState::GpuValid;
-                newTiles.append(rec.d_ptr);
+            }
+        }
+        if (allAllocated) {
+            return true;
+        }
+    }
+
+    QVector<uint8_t *> newTiles;
+    {
+        QWriteLocker l(&m_d->rwLock);
+        for (int r = r0; r <= r1; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                MacroTileRecord &rec = m_d->tiles[packCoord(c, r)];
+                if (!rec.d_ptr) {
+                    rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
+                    if (!rec.d_ptr) {
+                        return false;
+                    }
+                    rec.state = KisGpuTileState::Synced;
+                    newTiles.append(rec.d_ptr);
+                }
             }
         }
     }
@@ -323,6 +403,7 @@ bool KisGpuLayerMirror::ensureAllocated(const QRect &rect, const uint8_t *defaul
 void KisGpuLayerMirror::markGpuDirty(const QRect &rect)
 {
     if (rect.isEmpty()) return;
+    QWriteLocker l(&m_d->rwLock);
     const int c0 = pixelToMacroCoord(rect.left());
     const int c1 = pixelToMacroCoord(rect.right());
     const int r0 = pixelToMacroCoord(rect.top());
@@ -340,6 +421,7 @@ void KisGpuLayerMirror::markGpuDirty(const QRect &rect)
 void KisGpuLayerMirror::invalidateFromCpu(const QRect &rect)
 {
     if (rect.isEmpty()) return;
+    QWriteLocker l(&m_d->rwLock);
     const int c0 = pixelToMacroCoord(rect.left());
     const int c1 = pixelToMacroCoord(rect.right());
     const int r0 = pixelToMacroCoord(rect.top());
@@ -352,6 +434,45 @@ void KisGpuLayerMirror::invalidateFromCpu(const QRect &rect)
             }
         }
     }
+}
+
+void KisGpuLayerMirror::invalidateAllFromCpu()
+{
+    QWriteLocker l(&m_d->rwLock);
+    for (auto it = m_d->tiles.begin(); it != m_d->tiles.end(); ++it) {
+        it.value().state = KisGpuTileState::CpuValid;
+    }
+}
+
+void KisGpuLayerMirror::releaseAllTiles()
+{
+    QWriteLocker l(&m_d->rwLock);
+    if (m_d->bpp > 0 && !m_d->tiles.isEmpty()) {
+        KisGpuSlabPool *pool = KisGpuSlabPool::instance();
+        for (auto it = m_d->tiles.begin(); it != m_d->tiles.end(); ++it) {
+            pool->freeTile(it.value().d_ptr, m_d->bpp);
+        }
+    }
+    m_d->tiles.clear();
+    m_d->hasSyncedSeqNo = false;
+}
+
+void KisGpuLayerMirror::syncSequenceNumber(KisPaintDeviceSP dev)
+{
+    if (!dev) return;
+    const int seq = dev->sequenceNumber();
+    if (!m_d->hasSyncedSeqNo || m_d->syncedSeqNo != seq) {
+        invalidateAllFromCpu();
+        m_d->syncedSeqNo = seq;
+        m_d->hasSyncedSeqNo = true;
+    }
+}
+
+void KisGpuLayerMirror::recordSequenceNumber(KisPaintDeviceSP dev)
+{
+    if (!dev) return;
+    m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->hasSyncedSeqNo = true;
 }
 
 bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream)
@@ -373,12 +494,19 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
         uint8_t *d_ptr;
     };
     QVector<PendingReadback> dirty;
-    for (int r = r0; r <= r1; ++r) {
-        for (int c = c0; c <= c1; ++c) {
-            auto it = m_d->tiles.find(packCoord(c, r));
-            if (it != m_d->tiles.end() && it.value().d_ptr && it.value().state == KisGpuTileState::GpuValid) {
-                dirty.append({c, r, it.value().d_ptr});
-                it.value().state = KisGpuTileState::Synced;
+    {
+        QWriteLocker l(&m_d->rwLock);
+        for (int r = r0; r <= r1; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                auto it = m_d->tiles.find(packCoord(c, r));
+                if (it != m_d->tiles.end() && it.value().d_ptr && it.value().state == KisGpuTileState::GpuValid) {
+                    const QRect tileRect(c * KisCuda::MACRO_TILE_DIM, r * KisCuda::MACRO_TILE_DIM,
+                                         KisCuda::MACRO_TILE_DIM, KisCuda::MACRO_TILE_DIM);
+                    dirty.append({c, r, it.value().d_ptr});
+                    if (rect.contains(tileRect)) {
+                        it.value().state = KisGpuTileState::Synced;
+                    }
+                }
             }
         }
     }
@@ -408,13 +536,43 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
     }
     cudaStreamSynchronize(st);
 
-    for (int i = 0; i < dirty.size(); ++i) {
-        dev->writeBytes(staging + size_t(i) * tileBytes,
-                        dirty[i].col * KisCuda::MACRO_TILE_DIM,
-                        dirty[i].row * KisCuda::MACRO_TILE_DIM,
-                        KisCuda::MACRO_TILE_DIM,
-                        KisCuda::MACRO_TILE_DIM);
+    const int bpp = m_d->bpp;
+    auto writeTileFn = [&](int i) {
+        const uint8_t *srcTile = staging + size_t(i) * tileBytes;
+        const QRect tileRect(dirty[i].col * KisCuda::MACRO_TILE_DIM,
+                             dirty[i].row * KisCuda::MACRO_TILE_DIM,
+                             KisCuda::MACRO_TILE_DIM,
+                             KisCuda::MACRO_TILE_DIM);
+        const QRect sub = tileRect & rect;
+        if (sub == tileRect) {
+            dev->writeBytes(srcTile, tileRect.x(), tileRect.y(),
+                            KisCuda::MACRO_TILE_DIM, KisCuda::MACRO_TILE_DIM);
+        } else if (!sub.isEmpty()) {
+            std::vector<uint8_t> subBuf(size_t(sub.width()) * size_t(sub.height()) * size_t(bpp));
+            const int offX = sub.x() - tileRect.x();
+            const int offY = sub.y() - tileRect.y();
+            const size_t dstRowBytes = size_t(sub.width()) * size_t(bpp);
+            const size_t srcRowBytes = size_t(KisCuda::MACRO_TILE_DIM) * size_t(bpp);
+            for (int y = 0; y < sub.height(); ++y) {
+                std::memcpy(subBuf.data() + size_t(y) * dstRowBytes,
+                            srcTile + size_t(offY + y) * srcRowBytes + size_t(offX) * size_t(bpp),
+                            dstRowBytes);
+            }
+            dev->writeBytes(subBuf.data(), sub.x(), sub.y(), sub.width(), sub.height());
+        }
+    };
+
+    // Note: KisTiledDataManager uses fine-grained per-tile RW locks and macro-tiles are 4x4=16
+    // disjoint 64x64 Krita tiles, so parallel writeBytes across macro-tiles is contention-free!
+    if (dirty.size() >= 8) {
+        QVector<int> indices(dirty.size());
+        for (int i = 0; i < dirty.size(); ++i) indices[i] = i;
+        QtConcurrent::blockingMap(indices, writeTileFn);
+    } else {
+        for (int i = 0; i < dirty.size(); ++i) writeTileFn(i);
     }
+    m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->hasSyncedSeqNo = true;
     return true;
 }
 

@@ -17,9 +17,12 @@
 #include <cfloat>
 #include <cmath>
 #include <climits>
+#include <vector>
 #ifndef Q_OS_WIN
 #include <strings.h>
 #endif
+
+#include "KisGpuMergeHook.h"
 
 #include <QImage>
 #include <QRect>
@@ -551,6 +554,29 @@ void KisPainter::bitBltWithFixedSelection(qint32 dstX, qint32 dstY,
     KIS_SAFE_ASSERT_RECOVER_RETURN(selection->bounds().contains(selRect));
     Q_UNUSED(selRect); // only used by the above Q_ASSERT
 
+    if (KisGpuMergeHook::isGpuTargetDevice(d->device.data()) && srcWidth > 0 && srcHeight > 0) {
+        const int ps = int(srcDev->pixelSize());
+        std::vector<uint8_t> tmp(size_t(srcWidth) * size_t(srcHeight) * size_t(ps));
+        srcDev->readBytes(tmp.data(), srcX, srcY, srcWidth, srcHeight);
+        const QRect selBounds = selection->bounds();
+        const quint8 *gpuSelStart = selection->constData() +
+            (selBounds.width() * (selRect.y() - selBounds.top()) + (selRect.x() - selBounds.left())) * selection->pixelSize();
+        const float avgOp = d->paramInfo.lastOpacity ? *d->paramInfo.lastOpacity : d->paramInfo.opacity;
+        if (KisGpuMergeHook::tryStampDab(d->device.data(),
+                                         srcDev->colorSpace(),
+                                         tmp.data(),
+                                         srcWidth * ps,
+                                         gpuSelStart,
+                                         int(selBounds.width() * selection->pixelSize()),
+                                         QRect(dstX, dstY, srcWidth, srcHeight),
+                                         d->paramInfo.opacity,
+                                         d->paramInfo.flow,
+                                         avgOp,
+                                         d->compositeOpId)) {
+            addDirtyRect(QRect(dstX, dstY, srcWidth, srcHeight));
+            return;
+        }
+    }
 
     /* Create an intermediate byte array to hold information before it is written
     to the current paint device (d->device) */
@@ -694,6 +720,31 @@ void KisPainter::bitBltImpl(qint32 dstX, qint32 dstY,
                                    &srcX, &srcY,
                                    &srcWidth, &srcHeight,
                                    &dstX, &dstY)) return;
+    }
+
+    if constexpr (!useOldSrcData) {
+        if (KisGpuMergeHook::isGpuTargetDevice(d->device.data()) &&
+            *srcDev->colorSpace() == *d->colorSpace &&
+            srcWidth > 0 && srcHeight > 0) {
+            const int ps = int(srcDev->pixelSize());
+            std::vector<uint8_t> tmp(size_t(srcWidth) * size_t(srcHeight) * size_t(ps));
+            srcDev->readBytes(tmp.data(), srcX, srcY, srcWidth, srcHeight);
+            const float avgOp = d->paramInfo.lastOpacity ? *d->paramInfo.lastOpacity : d->paramInfo.opacity;
+            if (KisGpuMergeHook::tryStampDab(d->device.data(),
+                                             srcDev->colorSpace(),
+                                             tmp.data(),
+                                             srcWidth * ps,
+                                             nullptr,
+                                             0,
+                                             QRect(dstX, dstY, srcWidth, srcHeight),
+                                             d->paramInfo.opacity,
+                                             d->paramInfo.flow,
+                                             avgOp,
+                                             d->compositeOpId)) {
+                addDirtyRect(QRect(dstX, dstY, srcWidth, srcHeight));
+                return;
+            }
+        }
     }
 
     qint32 dstY_ = dstY;
@@ -966,6 +1017,26 @@ void KisPainter::bltFixed(qint32 dstX, qint32 dstY,
     KIS_SAFE_ASSERT_RECOVER_RETURN(srcBounds.contains(srcRect));
     Q_UNUSED(srcRect); // only used in above assertion
 
+    if (KisGpuMergeHook::isGpuTargetDevice(d->device.data())) {
+        const quint8 *gpuSrcStart = srcDev->constData() +
+            (srcBounds.width() * (srcY - srcBounds.top()) + (srcX - srcBounds.left())) * srcDev->pixelSize();
+        const float avgOp = d->paramInfo.lastOpacity ? *d->paramInfo.lastOpacity : d->paramInfo.opacity;
+        if (KisGpuMergeHook::tryStampDab(d->device.data(),
+                                         srcDev->colorSpace(),
+                                         gpuSrcStart,
+                                         int(srcBounds.width() * srcDev->pixelSize()),
+                                         nullptr,
+                                         0,
+                                         QRect(dstX, dstY, srcWidth, srcHeight),
+                                         d->paramInfo.opacity,
+                                         d->paramInfo.flow,
+                                         avgOp,
+                                         d->compositeOpId)) {
+            addDirtyRect(QRect(dstX, dstY, srcWidth, srcHeight));
+            return;
+        }
+    }
+
     const KoCompositeOp *compositeOp = d->compositeOp(srcDev->colorSpace());
 
     /* Create an intermediate byte array to hold information before it is written
@@ -1056,6 +1127,28 @@ void KisPainter::bltFixedWithFixedSelection(qint32 dstX, qint32 dstY,
     Q_UNUSED(srcRect); // only used in above assertion
     KIS_ASSERT(selBounds.contains(selRect));
     Q_UNUSED(selRect); // only used in above assertion
+
+    if (KisGpuMergeHook::isGpuTargetDevice(d->device.data())) {
+        const quint8 *gpuSrcStart = srcDev->constData() +
+            (srcBounds.width() * (srcY - srcBounds.top()) + (srcX - srcBounds.left())) * srcDev->pixelSize();
+        const quint8 *gpuSelStart = selection->constData() +
+            (selBounds.width() * (selY - selBounds.top()) + (selX - selBounds.left())) * selection->pixelSize();
+        const float avgOp = d->paramInfo.lastOpacity ? *d->paramInfo.lastOpacity : d->paramInfo.opacity;
+        if (KisGpuMergeHook::tryStampDab(d->device.data(),
+                                         srcDev->colorSpace(),
+                                         gpuSrcStart,
+                                         int(srcBounds.width() * srcDev->pixelSize()),
+                                         gpuSelStart,
+                                         int(selBounds.width() * selection->pixelSize()),
+                                         QRect(dstX, dstY, int(srcWidth), int(srcHeight)),
+                                         d->paramInfo.opacity,
+                                         d->paramInfo.flow,
+                                         avgOp,
+                                         d->compositeOpId)) {
+            addDirtyRect(QRect(dstX, dstY, int(srcWidth), int(srcHeight)));
+            return;
+        }
+    }
 
     /* Create an intermediate byte array to hold information before it is written
     to the current paint device (aka: d->device) */

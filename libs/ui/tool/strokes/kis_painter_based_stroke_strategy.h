@@ -8,12 +8,14 @@
 #define __KIS_PAINTER_BASED_STROKE_STRATEGY_H
 
 #include <QVector>
+#include <memory>
 
 #include "KisRunnableBasedStrokeStrategy.h"
 #include "kis_resources_snapshot.h"
 #include "kis_selection.h"
 #include "kis_indirect_painting_support.h"
 
+class KisGpuStrokeSession;
 class KisPainter;
 class KisDistanceInformation;
 class KisTransaction;
@@ -136,6 +138,7 @@ private:
     bool m_supportsContinuedInterstrokeData {false};
 
     KisIndirectPaintingSupport::FinalMergeSuspenderSP m_finalMergeSuspender;
+    std::shared_ptr<KisGpuStrokeSession> m_gpuStrokeSession;
 
     struct FakeUndoData {
         FakeUndoData();

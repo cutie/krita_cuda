@@ -367,6 +367,21 @@ bool KisGpuCanvasPresenter::usesColorLut() const
     return m_d->lutTexture != 0;
 }
 
+bool KisGpuCanvasPresenter::preRegisterTexture(unsigned int textureId)
+{
+    if (!m_d->configured || textureId == 0) return false;
+    if (m_d->textures.contains(textureId)) return true;
+    cudaSetDevice(KisCudaContext::instance()->primaryDevice());
+    TextureEntry e;
+    if (cudaGraphicsGLRegisterImage(&e.resource, textureId, GL_TEXTURE_2D,
+                                    cudaGraphicsRegisterFlagsSurfaceLoadStore) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    m_d->textures.insert(textureId, e);
+    return true;
+}
+
 void KisGpuCanvasPresenter::releaseTexture(unsigned int textureId)
 {
     auto it = m_d->textures.find(textureId);
@@ -484,12 +499,8 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
     uint8_t *h = m_d->hostStaging;
     uint8_t *d = static_cast<uint8_t *>(m_d->deviceStaging);
 
-    const uint8_t **hTable = reinterpret_cast<const uint8_t **>(h);
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
-            hTable[r * cols + c] = projection.tileDevicePtr(c0 + c, r0 + r);
-        }
-    }
+    uint8_t **hTable = reinterpret_cast<uint8_t **>(h);
+    projection.fillTilePtrGrid(c0, r0, cols, rows, hTable);
 
     KisCuda::PresentJob *hJobs = reinterpret_cast<KisCuda::PresentJob *>(h + tableBytes);
     int maxW = 0, maxH = 0;

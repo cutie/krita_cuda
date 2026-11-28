@@ -6,14 +6,16 @@ find_package(OpenGL REQUIRED)
 
 set(kritagpu_LIB_SRCS
     KisCudaKernels.cu
+    KisGpuBlendKernels.cu
     KisCudaContext.cpp
     KisGpuTileCache.cpp
     KisGpuCanvasPresenter.cpp
+    KisGpuStrokeSession.cpp
 )
 
 kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
 
-set_source_files_properties(KisCudaKernels.cu PROPERTIES
+set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     COMPILE_OPTIONS "--use_fast_math;-Xcompiler=-fPIC"
 )
@@ -35,9 +37,11 @@ target_include_directories(kritagpu
 target_link_libraries(kritagpu
     PUBLIC
         kritaimage
+        kritalibbrush
         kritapigment
         kritaglobal
         Qt${QT_MAJOR_VERSION}::Core
+        Qt${QT_MAJOR_VERSION}::Concurrent
         Qt${QT_MAJOR_VERSION}::Gui
         Qt${QT_MAJOR_VERSION}::OpenGL
         CUDA::cudart

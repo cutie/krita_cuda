@@ -1,0 +1,53 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef KIS_GPU_MERGE_HOOK_H
+#define KIS_GPU_MERGE_HOOK_H
+
+#include <QRect>
+#include <QString>
+#include <cstdint>
+#include "kis_types.h"
+#include "kritaimage_export.h"
+
+class KoColorSpace;
+
+struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
+    bool (*tryFastMerge)(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod) = nullptr;
+    void (*flushImageBarrier)(KisImage *image) = nullptr;
+    void (*notifyImageDestroyed)(KisImage *image) = nullptr;
+    bool (*isGpuTargetDevice)(const KisPaintDevice *targetDevice) = nullptr;
+    bool (*tryStampDab)(KisPaintDevice *targetDevice,
+                        const KoColorSpace *srcColorSpace,
+                        const uint8_t *hostPixels,
+                        int rowStrideBytes,
+                        const uint8_t *hostMaskU8,
+                        int maskRowStrideBytes,
+                        const QRect &dstRect,
+                        float opacity,
+                        float flow,
+                        float averageOpacity,
+                        const QString &compositeOpId) = nullptr;
+};
+
+namespace KisGpuMergeHook
+{
+KRITAIMAGE_EXPORT void registerCallbacks(const KisGpuMergeCallbacks &callbacks);
+KRITAIMAGE_EXPORT bool tryFastMerge(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod);
+KRITAIMAGE_EXPORT void flushImageBarrier(KisImage *image);
+KRITAIMAGE_EXPORT void notifyImageDestroyed(KisImage *image);
+KRITAIMAGE_EXPORT bool isGpuTargetDevice(const KisPaintDevice *targetDevice);
+KRITAIMAGE_EXPORT bool tryStampDab(KisPaintDevice *targetDevice,
+                                   const KoColorSpace *srcColorSpace,
+                                   const uint8_t *hostPixels,
+                                   int rowStrideBytes,
+                                   const uint8_t *hostMaskU8,
+                                   int maskRowStrideBytes,
+                                   const QRect &dstRect,
+                                   float opacity,
+                                   float flow,
+                                   float averageOpacity,
+                                   const QString &compositeOpId);
+} // namespace KisGpuMergeHook
+
+#endif // KIS_GPU_MERGE_HOOK_H

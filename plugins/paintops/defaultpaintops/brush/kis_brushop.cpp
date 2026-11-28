@@ -43,6 +43,13 @@
 #include "kis_image_config.h"
 #include "kis_wrapped_rect.h"
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisCudaContext.h>
+#include <KisGpuStrokeSession.h>
+#include <kis_color_source.h>
+#include <kis_texture_option.h>
+#endif
+
 
 KisBrushOp::KisBrushOp(const KisPaintOpSettingsSP settings, KisPainter *painter, KisNodeSP node, KisImageSP image)
     : KisBrushBasedPaintOp(settings, painter, SupportsGradientMode | SupportsLightnessMode)
@@ -94,6 +101,13 @@ KisBrushOp::KisBrushOp(const KisPaintOpSettingsSP settings, KisPainter *painter,
                     painter->runnableStrokeJobsInterface(),
                     &m_mirrorOption,
                     &m_precisionOption));
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (KisCudaContext::instance()->isAvailable()) {
+        m_gpuResources.reset(new KisBrushOpResources(settings, painter));
+        m_gpuResources->brush = baseBrush->clone().dynamicCast<KisBrush>();
+    }
+#endif
 }
 
 KisBrushOp::~KisBrushOp()
@@ -130,12 +144,75 @@ KisSpacingInformation KisBrushOp::paintAt(const KisPaintInformation& info)
 
     m_opacityOption.apply(info, &dabOpacity, &dabFlow);
 
+    const qreal softnessFactor = m_softnessOption.apply(info);
+    const qreal lightnessStrength = m_lightnessStrengthOption.apply(info);
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (KisGpuStrokeSession *gpu = KisGpuStrokeSession::forTargetDevice(painter()->device().data())) {
+        if (m_gpuResources &&
+            !m_mirrorOption.isChecked() &&
+            (!m_gpuResources->textureOption || !m_gpuResources->textureOption->m_enabled) &&
+            !m_brush->applyingGradient()) {
+            if (KisUniformColorSource *uniformCs = dynamic_cast<KisUniformColorSource *>(m_gpuResources->colorSource.get())) {
+                m_gpuResources->syncResourcesToSeqNo(m_gpuSeqNo++, info);
+                QPointF gpuPos = cursorPos;
+                qreal sharpnessThreshold = -1.0;
+                if (m_sharpnessOption.isChecked()) {
+                    qint32 sx = 0, sy = 0;
+                    qreal sfx = 0.0, sfy = 0.0;
+                    m_sharpnessOption.apply(info, cursorPos, sx, sy, sfx, sfy);
+                    gpuPos = QPointF(qreal(sx) + sfx, qreal(sy) + sfy);
+                    sharpnessThreshold = 1.0 - m_sharpnessOption.computeSizeLikeValue(info);
+                }
+
+                QPointF mirrorCenter(0.0, 0.0);
+                if (painter()->hasMirroring()) {
+                    const QVector<QPointF> mpts = painter()->calculateAllMirroredPoints(QPointF(0.0, 0.0));
+                    if (painter()->hasHorizontalMirroring() && mpts.size() >= 2) {
+                        mirrorCenter.setX(0.5 * mpts[1].x());
+                    }
+                    if (painter()->hasVerticalMirroring()) {
+                        const int vIdx = painter()->hasHorizontalMirroring() ? 2 : 1;
+                        if (mpts.size() > vIdx) {
+                            mirrorCenter.setY(0.5 * mpts[vIdx].y());
+                        }
+                    }
+                }
+
+                QRect gpuDirty;
+                if (gpu->stampBrushDab(m_gpuResources->brush,
+                                       uniformCs->uniformColor(),
+                                       gpuPos,
+                                       shape,
+                                       info,
+                                       softnessFactor,
+                                       lightnessStrength,
+                                       dabOpacity,
+                                       dabFlow,
+                                       sharpnessThreshold,
+                                       painter()->hasHorizontalMirroring(),
+                                       painter()->hasVerticalMirroring(),
+                                       mirrorCenter,
+                                       &gpuDirty)) {
+                    if (!gpuDirty.isEmpty()) {
+                        m_gpuPendingDirtyRects.append(gpuDirty);
+                    }
+                    KisSpacingInformation spacingInfo =
+                        effectiveSpacing(scale, rotation, &m_airbrushData, &m_spacingOption, info);
+                    m_avgSpacing(spacingInfo.scalarApprox());
+                    return spacingInfo;
+                }
+            }
+        }
+    }
+#endif
+
     KisDabCacheUtils::DabRequestInfo request(painter()->paintColor(),
                                              cursorPos,
                                              shape,
                                              info,
-                                             m_softnessOption.apply(info),
-                                             m_lightnessStrengthOption.apply(info));
+                                             softnessFactor,
+                                             lightnessStrength);
 
     m_dabExecutor->addDab(request, dabOpacity, dabFlow);
 
@@ -206,6 +283,24 @@ void KisBrushOp::addMirroringJobs(Qt::Orientation direction,
 
 std::pair<int, bool> KisBrushOp::doAsynchronousUpdate(QVector<KisRunnableStrokeJobData*> &jobs)
 {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (!m_gpuPendingDirtyRects.isEmpty() && !m_dabExecutor->hasPreparedDabs()) {
+        QRect bounds;
+        for (const QRect &r : std::as_const(m_gpuPendingDirtyRects)) {
+            bounds |= r;
+        }
+        m_gpuPendingDirtyRects.clear();
+        m_currentUpdatePeriod = 4.0;
+        KisPainter *p = painter();
+        if (!bounds.isEmpty() && p) {
+            KritaUtils::addJobSequential(jobs, [p, bounds]() {
+                p->addDirtyRect(bounds);
+            });
+        }
+        return std::make_pair(4, false);
+    }
+#endif
+
     bool someDabsAreStillInQueue = false;
     const bool hasPreparedDabsAtStart = m_dabExecutor->hasPreparedDabs();
 

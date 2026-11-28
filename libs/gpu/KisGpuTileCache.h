@@ -16,10 +16,11 @@ class KoColorSpace;
 
 enum class KisGpuPixelFormat {
     Unsupported = 0,
+    Alpha8,   // 1 B/px  (KisSelection / KisTransparencyMask)
     RGBA8,    // 4 B/px  (Krita BGRA8)
     RGBA16,   // 8 B/px  (Krita BGRA16)
-    RGBA16F,  // 8 B/px
-    RGBA32F,  // 16 B/px
+    RGBA16F,  // 8 B/px  (Krita RGBA16F)
+    RGBA32F,  // 16 B/px (Krita RGBA32F)
     GrayA8,   // 2 B/px
     GrayA16,  // 4 B/px
     CMYKA8,   // 5 B/px
@@ -85,12 +86,22 @@ public:
 
     // Mark intersecting macro-tiles as modified on CPU (VRAM copy will re-upload on next ensureGpuValid).
     void invalidateFromCpu(const QRect &rect);
+    void invalidateAllFromCpu();
 
-    // Flush all GpuValid macro-tiles intersecting rect back into KisPaintDevice (restoring Synced state).
+    // Recycle all resident VRAM macro-tiles back to KisGpuSlabPool immediately (O(1) per tile).
+    void releaseAllTiles();
+
+    // Track KisPaintDevice::sequenceNumber() so persistent mirrors stay hot in VRAM across strokes
+    // and automatically invalidate when any CPU tool/undo mutates the KisPaintDevice.
+    void syncSequenceNumber(KisPaintDeviceSP dev);
+    void recordSequenceNumber(KisPaintDeviceSP dev);
+
+    // Flush all GpuValid macro-tiles intersecting rect back into KisPaintDevice (clipped to rect).
     bool flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream = nullptr);
 
     // Direct lookup of a resident 256x256 VRAM macro-tile by macro-grid coordinates (col = x >> 8, row = y >> 8).
     uint8_t *tileDevicePtr(int macroCol, int macroRow) const;
+    void fillTilePtrGrid(int c0, int r0, int cols, int rows, uint8_t **outPtrs) const;
     KisGpuTileState tileState(int macroCol, int macroRow) const;
     int residentTileCount() const;
 
