@@ -111,11 +111,21 @@ struct GpuScratchPool {
     size_t capWH = 0;
     float *wV = nullptr;
     size_t capWV = 0;
+    cudaStream_t opsStream = nullptr;
 
     static GpuScratchPool *instance()
     {
         static GpuScratchPool s_pool;
         return &s_pool;
+    }
+
+    cudaStream_t stream()
+    {
+        if (!opsStream && KisCudaContext::instance()->isAvailable()) {
+            cudaSetDevice(KisCudaContext::instance()->primaryDevice());
+            cudaStreamCreateWithFlags(&opsStream, cudaStreamNonBlocking);
+        }
+        return opsStream ? opsStream : KisCudaContext::instance()->computeStream();
     }
 
     template<typename T>
@@ -160,6 +170,7 @@ struct GpuScratchPool {
             if (hostStaging) cudaFreeHost(hostStaging);
             if (wH) cudaFree(wH);
             if (wV) cudaFree(wV);
+            if (opsStream) cudaStreamDestroy(opsStream);
         }
     }
 };
@@ -211,8 +222,10 @@ public:
         return &s_cache;
     }
 
-    cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt, bool allowCache = true)
+    cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt,
+                                    bool allowCache = true, cudaArray_t *outUncachedArray = nullptr)
     {
+        if (outUncachedArray) *outUncachedArray = nullptr;
         QMutexLocker lock(&m_mutex);
         const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
         const int seq = srcDevice->sequenceNumber();
@@ -225,7 +238,7 @@ public:
             if (it->array) cudaFreeArray(it->array);
             m_entries.erase(it);
         }
-        if (m_entries.size() >= 8) {
+        if (allowCache && m_entries.size() >= 8) {
             for (auto &e : m_entries) {
                 if (e.texObj) cudaDestroyTextureObject(e.texObj);
                 if (e.array) cudaFreeArray(e.array);
@@ -241,8 +254,8 @@ public:
 
         KisCudaContext *ctx = KisCudaContext::instance();
         cudaSetDevice(ctx->primaryDevice());
-        cudaStream_t st = ctx->computeStream();
         GpuScratchPool *pool = GpuScratchPool::instance();
+        cudaStream_t st = pool->stream();
 
         uint8_t *staging = pool->ensureHost(rawBytes);
         if (!staging) return 0;
@@ -279,13 +292,17 @@ public:
             return 0;
         }
 
-        CachedTransformTex e;
-        e.array = arr;
-        e.texObj = texObj;
-        e.bounds = srcBounds;
-        e.seqNo = seq;
-        e.cs = srcDevice->colorSpace();
-        m_entries.insert(key, e);
+        if (allowCache) {
+            CachedTransformTex e;
+            e.array = arr;
+            e.texObj = texObj;
+            e.bounds = srcBounds;
+            e.seqNo = seq;
+            e.cs = srcDevice->colorSpace();
+            m_entries.insert(key, e);
+        } else if (outUncachedArray) {
+            *outUncachedArray = arr;
+        }
         return texObj;
     }
 
@@ -348,19 +365,27 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     QMutexLocker opsLock(&s_opsMutex);
 
     const bool allowCache = (srcDevice.data() != dstDevice.data());
-    cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(srcDevice, srcBounds, cudaFmt, allowCache);
+    cudaArray_t uncachedArr = nullptr;
+    cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(
+        srcDevice, srcBounds, cudaFmt, allowCache, &uncachedArr);
     if (!srcTex) return false;
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
     GpuScratchPool *pool = GpuScratchPool::instance();
+    cudaStream_t st = pool->stream();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
     void *d_dst = pool->ensureRaw(dstBytes);
     uint8_t *h_dst = pool->ensureHost(dstBytes);
-    if (!d_dst || !h_dst) return false;
+    if (!d_dst || !h_dst) {
+        if (!allowCache) {
+            cudaDestroyTextureObject(srcTex);
+            if (uncachedArr) cudaFreeArray(uncachedArr);
+        }
+        return false;
+    }
 
     KisCuda::ProjectiveTransformParams p{};
     p.colorFmt = cudaFmt;
@@ -381,6 +406,10 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st);
     cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
+    if (!allowCache) {
+        cudaDestroyTextureObject(srcTex);
+        if (uncachedArr) cudaFreeArray(uncachedArr);
+    }
 
     dstDevice->clear();
     parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
@@ -452,7 +481,7 @@ bool KisGpuImageOps::transformDeviceWarp(KisPaintDeviceSP srcDevice,
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
@@ -557,7 +586,7 @@ bool KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP device,
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
@@ -662,7 +691,7 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
                 QMutexLocker opsLock(&s_opsMutex);
                 KisCudaContext *ctx = KisCudaContext::instance();
                 cudaSetDevice(ctx->primaryDevice());
-                cudaStream_t st = ctx->computeStream();
+                cudaStream_t st = GpuScratchPool::instance()->stream();
                 GpuScratchPool *pool = GpuScratchPool::instance();
 
                 const int bpp = kisGpuBytesPerPixel(fmt);
@@ -744,7 +773,7 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
             QMutexLocker opsLock(&s_opsMutex);
             KisCudaContext *ctx = KisCudaContext::instance();
             cudaSetDevice(ctx->primaryDevice());
-            cudaStream_t st = ctx->computeStream();
+            cudaStream_t st = GpuScratchPool::instance()->stream();
             GpuScratchPool *pool = GpuScratchPool::instance();
 
             const int bpp = kisGpuBytesPerPixel(fmt);
@@ -862,7 +891,7 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
@@ -928,7 +957,7 @@ bool KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
@@ -1025,7 +1054,7 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcRawBytes, dstRawBytes));
@@ -1139,7 +1168,7 @@ bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     uint8_t *staging = GpuScratchPool::instance()->ensureHost(std::max(srcBytes, dstBytes));
@@ -1185,7 +1214,7 @@ bool KisGpuImageOps::applyGradientMap(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
@@ -1240,7 +1269,7 @@ bool KisGpuImageOps::applyGradientFill(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
@@ -1313,7 +1342,7 @@ bool KisGpuImageOps::applyRandomNoise(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t rawBytes = size_t(nPixels) * size_t(bpp);
@@ -1386,7 +1415,7 @@ bool KisGpuImageOps::applyWave(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
@@ -1461,7 +1490,7 @@ bool KisGpuImageOps::applyOilPaint(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
@@ -1528,7 +1557,7 @@ bool KisGpuImageOps::computeHistogram(KisPaintDeviceSP device,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
@@ -1615,7 +1644,7 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
     QMutexLocker opsLock(&s_opsMutex);
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = ctx->computeStream();
+    cudaStream_t st = GpuScratchPool::instance()->stream();
     GpuScratchPool *pool = GpuScratchPool::instance();
 
     const int srcBpp = kisGpuBytesPerPixel(srcFmt);

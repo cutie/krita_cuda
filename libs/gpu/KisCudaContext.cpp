@@ -22,6 +22,7 @@ struct KisCudaContext::Private {
     cudaStream_t peerComputeStream = nullptr;
 
     QMutex stagingMutex;
+    QMutex stagingUsageMutex;
     uint8_t *stagingBuffer = nullptr;
     size_t stagingCapacity = 0;
 
@@ -156,6 +157,11 @@ void KisCudaContext::synchronizeAll()
     }
 }
 
+QMutex *KisCudaContext::stagingUsageMutex()
+{
+    return &m_d->stagingUsageMutex;
+}
+
 uint8_t *KisCudaContext::acquireStagingBuffer(size_t minBytes)
 {
     QMutexLocker lock(&m_d->stagingMutex);
@@ -163,12 +169,15 @@ uint8_t *KisCudaContext::acquireStagingBuffer(size_t minBytes)
         return m_d->stagingBuffer;
     }
     const size_t allocBytes = std::max<size_t>(minBytes, 64ull * 1024 * 1024);
+    cudaSetDevice(m_d->primaryDev);
     if (m_d->stagingBuffer) {
+        if (m_d->uploadStream) cudaStreamSynchronize(m_d->uploadStream);
+        if (m_d->readbackStream) cudaStreamSynchronize(m_d->readbackStream);
+        if (m_d->computeStream) cudaStreamSynchronize(m_d->computeStream);
         cudaFreeHost(m_d->stagingBuffer);
         m_d->stagingBuffer = nullptr;
         m_d->stagingCapacity = 0;
     }
-    cudaSetDevice(m_d->primaryDev);
     if (cudaHostAlloc(reinterpret_cast<void **>(&m_d->stagingBuffer), allocBytes, cudaHostAllocPortable) == cudaSuccess) {
         m_d->stagingCapacity = allocBytes;
     }
@@ -182,12 +191,13 @@ void *KisCudaContext::acquireDeviceScratch(size_t minBytes)
         return m_d->deviceScratch;
     }
     const size_t allocBytes = std::max<size_t>(minBytes, 4ull * 1024 * 1024);
+    cudaSetDevice(m_d->primaryDev);
     if (m_d->deviceScratch) {
+        if (m_d->computeStream) cudaStreamSynchronize(m_d->computeStream);
         cudaFree(m_d->deviceScratch);
         m_d->deviceScratch = nullptr;
         m_d->scratchCapacity = 0;
     }
-    cudaSetDevice(m_d->primaryDev);
     if (cudaMalloc(&m_d->deviceScratch, allocBytes) == cudaSuccess) {
         m_d->scratchCapacity = allocBytes;
     }

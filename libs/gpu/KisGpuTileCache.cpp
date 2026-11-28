@@ -306,6 +306,7 @@ bool KisGpuLayerMirror::ensureGpuValid(KisPaintDeviceSP dev, const QRect &rect, 
 
     const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * m_d->bpp;
     const size_t totalBytes = tileBytes * size_t(uploads.size());
+    QMutexLocker stagingLock(ctx->stagingUsageMutex());
     uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
     if (!staging) {
         return false;
@@ -517,6 +518,7 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
 
     const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * m_d->bpp;
     const size_t totalBytes = tileBytes * size_t(dirty.size());
+    QMutexLocker stagingLock(ctx->stagingUsageMutex());
     uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
     if (!staging) {
         return false;
@@ -618,27 +620,30 @@ std::future<void> KisGpuLayerMirror::flushToCpuAsync(KisPaintDeviceSP dev, const
     const int bpp = m_d->bpp;
     const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * size_t(bpp);
     const size_t totalBytes = tileBytes * size_t(dirty.size());
-    uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
-    if (!staging) {
-        return std::future<void>();
-    }
-
-    cudaSetDevice(ctx->primaryDevice());
-    if (st != ctx->computeStream()) {
-        ctx->synchronizeCompute();
-    }
-    for (int i = 0; i < dirty.size(); ++i) {
-        cudaMemcpyAsync(staging + size_t(i) * tileBytes,
-                        dirty[i].d_ptr,
-                        tileBytes,
-                        cudaMemcpyDeviceToHost,
-                        st);
-    }
-    cudaStreamSynchronize(st);
-
-    // Copy out of shared pinned staging buffer so caller can immediately reuse it (e.g. for activeMirror flush)
     auto hostCopy = std::make_shared<std::vector<uint8_t>>(totalBytes);
-    std::memcpy(hostCopy->data(), staging, totalBytes);
+    {
+        QMutexLocker stagingLock(ctx->stagingUsageMutex());
+        uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
+        if (!staging) {
+            return std::future<void>();
+        }
+
+        cudaSetDevice(ctx->primaryDevice());
+        if (st != ctx->computeStream()) {
+            ctx->synchronizeCompute();
+        }
+        for (int i = 0; i < dirty.size(); ++i) {
+            cudaMemcpyAsync(staging + size_t(i) * tileBytes,
+                            dirty[i].d_ptr,
+                            tileBytes,
+                            cudaMemcpyDeviceToHost,
+                            st);
+        }
+        cudaStreamSynchronize(st);
+
+        // Copy out of shared pinned staging buffer before releasing stagingLock
+        std::memcpy(hostCopy->data(), staging, totalBytes);
+    }
 
     return std::async(std::launch::async, [dev, dirty, rect, bpp, tileBytes, hostCopy]() mutable {
         const uint8_t *base = hostCopy->data();

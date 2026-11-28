@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+class QMutex;
+
 struct cudaGraphicsResource;
 
 struct KRITAGPU_EXPORT KisCudaDeviceInfo {
@@ -49,6 +51,7 @@ public:
 
     // Reusable pinned host staging buffer (grows monotonically on demand, zero runtime churn)
     uint8_t *acquireStagingBuffer(size_t minBytes);
+    QMutex *stagingUsageMutex();
 
     // Reusable device job buffer for kernel dispatch metadata
     void *acquireDeviceScratch(size_t minBytes);

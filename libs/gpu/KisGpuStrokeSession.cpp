@@ -907,15 +907,21 @@ struct KisGpuStrokeSession::Private {
 
     ~Private()
     {
-        if (d_curveLut) cudaFree(d_curveLut);
-        if (d_uploadBuf) cudaFree(d_uploadBuf);
-        if (d_smudgeCarry) cudaFree(d_smudgeCarry);
+        if (KisCudaContext::instance()->isAvailable()) {
+            KisCudaContext::instance()->synchronizeCompute();
+            if (d_curveLut) cudaFree(d_curveLut);
+            if (d_uploadBuf) cudaFree(d_uploadBuf);
+            if (d_smudgeCarry) cudaFree(d_smudgeCarry);
+        }
     }
 
     void *acquireUploadBuf(size_t bytes)
     {
         if (bytes <= uploadBufCap) return d_uploadBuf;
-        if (d_uploadBuf) cudaFree(d_uploadBuf);
+        if (d_uploadBuf) {
+            KisCudaContext::instance()->synchronizeCompute();
+            cudaFree(d_uploadBuf);
+        }
         d_uploadBuf = nullptr;
         uploadBufCap = 0;
         const size_t cap = std::max<size_t>(bytes, 16ull * 1024 * 1024);
@@ -1706,6 +1712,7 @@ public:
         }
 
         if (m_entries.size() > 32) {
+            KisCudaContext::instance()->synchronizeCompute();
             for (auto &e : m_entries) {
                 if (e.texObj) cudaDestroyTextureObject(e.texObj);
                 if (e.array) cudaFreeArray(e.array);
@@ -2147,7 +2154,10 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     const int ch = dabRect.height();
     const size_t pixels = size_t(cw) * size_t(ch);
     if (pixels > m_d->smudgeCarryPixelsCap || !m_d->d_smudgeCarry) {
-        if (m_d->d_smudgeCarry) cudaFree(m_d->d_smudgeCarry);
+        if (m_d->d_smudgeCarry) {
+            KisCudaContext::instance()->synchronizeCompute();
+            cudaFree(m_d->d_smudgeCarry);
+        }
         m_d->d_smudgeCarry = nullptr;
         const size_t cap = std::max<size_t>(pixels, 2048ull * 2048ull);
         if (cudaMalloc(reinterpret_cast<void **>(&m_d->d_smudgeCarry), cap * sizeof(float4)) != cudaSuccess) {
@@ -2271,6 +2281,7 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
     const size_t pixTotal = ((pixRowBytes * size_t(h)) + 15u) & ~size_t(15u);
     const size_t maskTotal = hostMaskU8 ? ((size_t(w) * size_t(h) + 15u) & ~size_t(15u)) : 0u;
 
+    QMutexLocker stagingLock(ctx->stagingUsageMutex());
     uint8_t *staging = ctx->acquireStagingBuffer(pixTotal + maskTotal);
     uint8_t *d_buf = static_cast<uint8_t *>(m_d->acquireUploadBuf(pixTotal + maskTotal));
     if (!staging || !d_buf) return false;
