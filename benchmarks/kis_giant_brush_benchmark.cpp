@@ -24,6 +24,9 @@
 #include <kis_transaction.h>
 #include <KisRenderedDab.h>
 
+#include <KisCudaContext.h>
+#include <KisGpuTileCache.h>
+
 namespace {
 
 void runGiantStrokeBench(const KoColorSpace *cs, const char *label)
@@ -148,6 +151,102 @@ void KisGiantBrushBenchmark::benchmark4000pxStrokeAndMergeRgba8()
 void KisGiantBrushBenchmark::benchmark4000pxStrokeAndMergeRgba16()
 {
     runGiantStrokeBench(KoColorSpaceRegistry::instance()->rgb16(), "RGBA16");
+}
+
+namespace {
+
+void runGiantStrokeGpuBench(const KoColorSpace *cs, const char *label)
+{
+    const int imgW = 8192;
+    const int imgH = 8192;
+    const int brushDiameter = 4000;
+    const int numDabs = 20;
+    const QRect bounds(0, 0, imgW, imgH);
+
+    KisCudaContext *ctx = KisCudaContext::instance();
+    QVERIFY(ctx->isAvailable());
+
+    KisPaintDeviceSP belowDev = new KisPaintDevice(cs);
+    KisPaintDeviceSP activeDev = new KisPaintDevice(cs);
+    KisPaintDeviceSP aboveDev = new KisPaintDevice(cs);
+
+    KoColor cBelow(QColor(40, 80, 140, 255), cs);
+    KoColor cActive(QColor(120, 120, 120, 180), cs);
+    KoColor cAbove(QColor(20, 40, 20, 60), cs);
+    belowDev->fill(0, 0, imgW, imgH, cBelow.data());
+    activeDev->fill(0, 0, imgW, imgH, cActive.data());
+    aboveDev->fill(0, 0, imgW, imgH, cAbove.data());
+
+    KisGpuLayerMirror belowGpu(cs);
+    KisGpuLayerMirror activeGpu(cs);
+    KisGpuLayerMirror aboveGpu(cs);
+    KisGpuLayerMirror projGpu(cs);
+
+    QVERIFY(belowGpu.ensureGpuValid(belowDev, bounds));
+    QVERIFY(activeGpu.ensureGpuValid(activeDev, bounds));
+    QVERIFY(aboveGpu.ensureGpuValid(aboveDev, bounds));
+    QVERIFY(projGpu.ensureAllocated(bounds));
+    ctx->synchronizeAll();
+
+    KoColor paintCol(QColor(240, 80, 40, 255), cs);
+
+    std::vector<double> stepMs;
+    stepMs.reserve(numDabs);
+
+    QElapsedTimer strokeTimer;
+    strokeTimer.start();
+
+    for (int i = 0; i < numDabs; ++i) {
+        QElapsedTimer stepTimer;
+        stepTimer.start();
+
+        const double t = double(i) / std::max(1, numDabs - 1);
+        const QPointF center(2200.0 + t * 3800.0, 4096.0);
+        const double angle = i * 0.13;
+
+        KisGpuStrokeDispatcher::stampCircleDabAndComposite(
+            activeGpu, &belowGpu, &aboveGpu, &projGpu,
+            center, brushDiameter, 1.0, angle,
+            0.5, 0.85, 0.86, paintCol, bounds, ctx->computeStream());
+        ctx->synchronizeCompute();
+
+        stepMs.push_back(stepTimer.nsecsElapsed() / 1e6);
+    }
+
+    const double strokeWallMs = strokeTimer.nsecsElapsed() / 1e6;
+
+    QElapsedTimer flushTimer;
+    flushTimer.start();
+    QVERIFY(activeGpu.flushToCpu(activeDev, QRect(200, 2096, 7800, 4000)));
+    const double flushMs = flushTimer.nsecsElapsed() / 1e6;
+
+    auto pct = [](std::vector<double> v, double p) {
+        std::sort(v.begin(), v.end());
+        size_t idx = std::min(v.size() - 1, size_t(p * (v.size() - 1)));
+        return v[idx];
+    };
+
+    std::printf(
+        "\n=== [CUDA GPU %s] 8192x8192 (fused dab + 3-plane merge), %d dabs @ %dx%d px ===\n"
+        "  Fused Dab+Merge : p50 = %7.3f ms | p95 = %7.3f ms  (%.1f FPS!)\n"
+        "  20-dab GPU total: %.2f ms  |  Stroke-end async DMA writeback: %.2f ms\n\n",
+        label, numDabs, brushDiameter, brushDiameter,
+        pct(stepMs, 0.50), pct(stepMs, 0.95),
+        1000.0 / std::max(0.001, pct(stepMs, 0.50)),
+        strokeWallMs, flushMs);
+    std::fflush(stdout);
+}
+
+} // namespace
+
+void KisGiantBrushBenchmark::benchmark4000pxCudaGpuRgba8()
+{
+    runGiantStrokeGpuBench(KoColorSpaceRegistry::instance()->rgb8(), "RGBA8");
+}
+
+void KisGiantBrushBenchmark::benchmark4000pxCudaGpuRgba16()
+{
+    runGiantStrokeGpuBench(KoColorSpaceRegistry::instance()->rgb16(), "RGBA16");
 }
 
 SIMPLE_TEST_MAIN(KisGiantBrushBenchmark)

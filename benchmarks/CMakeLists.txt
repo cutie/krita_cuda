@@ -93,4 +93,4 @@ endforeach()
 target_link_libraries(KisThumbnailBenchmark  kritaimage  kritatestsdk)
 
 krita_add_benchmark(KisGiantBrushBenchmark TESTNAME krita-benchmarks-KisGiantBrush kis_giant_brush_benchmark.cpp)
-target_link_libraries(KisGiantBrushBenchmark kritaimage kritalibbrush kritatestsdk)
+target_link_libraries(KisGiantBrushBenchmark kritagpu kritaimage kritalibbrush kritatestsdk)

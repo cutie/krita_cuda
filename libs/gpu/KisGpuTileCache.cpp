@@ -1,0 +1,538 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "KisGpuTileCache.h"
+#include "KisCudaContext.h"
+
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QVector>
+
+#include <KoColor.h>
+#include <KoColorModelStandardIds.h>
+#include <KoColorSpace.h>
+#include <kis_paint_device.h>
+
+#include <cmath>
+#include <cstring>
+
+KisGpuPixelFormat kisGpuFormatFromColorSpace(const KoColorSpace *cs)
+{
+    if (!cs) {
+        return KisGpuPixelFormat::Unsupported;
+    }
+    const QString model = cs->colorModelId().id();
+    const QString depth = cs->colorDepthId().id();
+
+    if (model == RGBAColorModelID.id()) {
+        if (depth == Integer8BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA8;
+        if (depth == Integer16BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA16;
+        if (depth == Float16BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA16F;
+        if (depth == Float32BitsColorDepthID.id()) return KisGpuPixelFormat::RGBA32F;
+    } else if (model == GrayAColorModelID.id()) {
+        if (depth == Integer8BitsColorDepthID.id()) return KisGpuPixelFormat::GrayA8;
+        if (depth == Integer16BitsColorDepthID.id()) return KisGpuPixelFormat::GrayA16;
+    } else if (model == CMYKAColorModelID.id()) {
+        if (depth == Integer8BitsColorDepthID.id()) return KisGpuPixelFormat::CMYKA8;
+        if (depth == Integer16BitsColorDepthID.id()) return KisGpuPixelFormat::CMYKA16;
+    } else if (model == LABAColorModelID.id()) {
+        if (depth == Integer16BitsColorDepthID.id()) return KisGpuPixelFormat::LABA16;
+    }
+    return KisGpuPixelFormat::Unsupported;
+}
+
+int kisGpuBytesPerPixel(KisGpuPixelFormat fmt)
+{
+    switch (fmt) {
+    case KisGpuPixelFormat::GrayA8:   return 2;
+    case KisGpuPixelFormat::RGBA8:    return 4;
+    case KisGpuPixelFormat::GrayA16:  return 4;
+    case KisGpuPixelFormat::CMYKA8:   return 5;
+    case KisGpuPixelFormat::RGBA16:   return 8;
+    case KisGpuPixelFormat::RGBA16F:  return 8;
+    case KisGpuPixelFormat::LABA16:   return 8;
+    case KisGpuPixelFormat::CMYKA16:  return 10;
+    case KisGpuPixelFormat::RGBA32F:  return 16;
+    case KisGpuPixelFormat::Unsupported:
+    default:
+        return 0;
+    }
+}
+
+// -- KisGpuSlabPool ----------------------------------------------------------
+
+struct KisGpuSlabPool::Private {
+    static constexpr size_t SLAB_BYTES = 64ull * 1024 * 1024; // 64 MiB slabs
+    QMutex mutex;
+    QVector<uint8_t *> slabs;
+    QHash<int, QVector<uint8_t *>> freeListsByTileBytes;
+    size_t totalAllocated = 0;
+
+    uint8_t *allocSlab()
+    {
+        KisCudaContext *ctx = KisCudaContext::instance();
+        if (!ctx->isAvailable()) {
+            return nullptr;
+        }
+        cudaSetDevice(ctx->primaryDevice());
+        size_t freeMem = 0, totalMem = 0;
+        cudaMemGetInfo(&freeMem, &totalMem);
+
+        uint8_t *ptr = nullptr;
+        // Spill seamlessly to GPU1 over NVLink when GPU0 drops below 2 GiB free
+        if (freeMem < (2ull * 1024 * 1024 * 1024) && ctx->hasNvLinkPeerAccess() && ctx->deviceCount() >= 2) {
+            cudaSetDevice(1);
+            if (cudaMalloc(reinterpret_cast<void **>(&ptr), SLAB_BYTES) == cudaSuccess) {
+                cudaSetDevice(ctx->primaryDevice());
+                slabs.append(ptr);
+                totalAllocated += SLAB_BYTES;
+                return ptr;
+            }
+            cudaSetDevice(ctx->primaryDevice());
+        }
+
+        if (cudaMalloc(reinterpret_cast<void **>(&ptr), SLAB_BYTES) == cudaSuccess) {
+            slabs.append(ptr);
+            totalAllocated += SLAB_BYTES;
+            return ptr;
+        }
+        return nullptr;
+    }
+};
+
+KisGpuSlabPool *KisGpuSlabPool::instance()
+{
+    static KisGpuSlabPool s_pool;
+    return &s_pool;
+}
+
+KisGpuSlabPool::KisGpuSlabPool()
+    : m_d(new Private)
+{
+}
+
+KisGpuSlabPool::~KisGpuSlabPool()
+{
+    if (KisCudaContext::instance()->isAvailable()) {
+        for (uint8_t *slab : m_d->slabs) {
+            cudaFree(slab);
+        }
+    }
+    delete m_d;
+}
+
+uint8_t *KisGpuSlabPool::allocateTile(int bytesPerPixel)
+{
+    if (bytesPerPixel <= 0) {
+        return nullptr;
+    }
+    const int tileBytes = KisCuda::MACRO_TILE_PIXELS * bytesPerPixel;
+    QMutexLocker lock(&m_d->mutex);
+    QVector<uint8_t *> &freeList = m_d->freeListsByTileBytes[tileBytes];
+    if (!freeList.isEmpty()) {
+        return freeList.takeLast();
+    }
+    uint8_t *slab = m_d->allocSlab();
+    if (!slab) {
+        return nullptr;
+    }
+    const size_t count = Private::SLAB_BYTES / size_t(tileBytes);
+    freeList.reserve(freeList.size() + int(count) - 1);
+    for (size_t i = 1; i < count; ++i) {
+        freeList.append(slab + i * size_t(tileBytes));
+    }
+    return slab;
+}
+
+void KisGpuSlabPool::freeTile(uint8_t *ptr, int bytesPerPixel)
+{
+    if (!ptr || bytesPerPixel <= 0) {
+        return;
+    }
+    const int tileBytes = KisCuda::MACRO_TILE_PIXELS * bytesPerPixel;
+    QMutexLocker lock(&m_d->mutex);
+    m_d->freeListsByTileBytes[tileBytes].append(ptr);
+}
+
+size_t KisGpuSlabPool::allocatedBytes() const
+{
+    return m_d->totalAllocated;
+}
+
+// -- KisGpuLayerMirror -------------------------------------------------------
+
+namespace {
+inline uint64_t packCoord(int col, int row)
+{
+    return (uint64_t(uint32_t(col)) << 32) | uint64_t(uint32_t(row));
+}
+} // namespace
+
+struct MacroTileRecord {
+    uint8_t *d_ptr = nullptr;
+    KisGpuTileState state = KisGpuTileState::CpuValid;
+};
+
+struct KisGpuLayerMirror::Private {
+    KisGpuPixelFormat format = KisGpuPixelFormat::Unsupported;
+    int bpp = 0;
+    QHash<uint64_t, MacroTileRecord> tiles;
+};
+
+KisGpuLayerMirror::KisGpuLayerMirror(const KoColorSpace *colorSpace)
+    : m_d(new Private)
+{
+    m_d->format = kisGpuFormatFromColorSpace(colorSpace);
+    m_d->bpp = kisGpuBytesPerPixel(m_d->format);
+}
+
+KisGpuLayerMirror::~KisGpuLayerMirror()
+{
+    if (m_d->bpp > 0) {
+        KisGpuSlabPool *pool = KisGpuSlabPool::instance();
+        for (auto it = m_d->tiles.begin(); it != m_d->tiles.end(); ++it) {
+            pool->freeTile(it.value().d_ptr, m_d->bpp);
+        }
+    }
+    delete m_d;
+}
+
+KisGpuPixelFormat KisGpuLayerMirror::format() const { return m_d->format; }
+int KisGpuLayerMirror::bytesPerPixel() const { return m_d->bpp; }
+bool KisGpuLayerMirror::isSupported() const { return m_d->bpp > 0 && KisCudaContext::instance()->isAvailable(); }
+int KisGpuLayerMirror::residentTileCount() const { return m_d->tiles.size(); }
+
+uint8_t *KisGpuLayerMirror::tileDevicePtr(int macroCol, int macroRow) const
+{
+    auto it = m_d->tiles.constFind(packCoord(macroCol, macroRow));
+    return it != m_d->tiles.constEnd() ? it.value().d_ptr : nullptr;
+}
+
+KisGpuTileState KisGpuLayerMirror::tileState(int macroCol, int macroRow) const
+{
+    auto it = m_d->tiles.constFind(packCoord(macroCol, macroRow));
+    return it != m_d->tiles.constEnd() ? it.value().state : KisGpuTileState::CpuValid;
+}
+
+bool KisGpuLayerMirror::ensureGpuValid(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream)
+{
+    if (!isSupported() || !dev || rect.isEmpty()) {
+        return false;
+    }
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaStream_t st = stream ? stream : ctx->uploadStream();
+
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+
+    struct PendingUpload {
+        int col;
+        int row;
+        uint8_t *d_ptr;
+    };
+    QVector<PendingUpload> uploads;
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            const uint64_t key = packCoord(c, r);
+            MacroTileRecord &rec = m_d->tiles[key];
+            if (!rec.d_ptr) {
+                rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
+                if (!rec.d_ptr) {
+                    return false;
+                }
+                rec.state = KisGpuTileState::CpuValid;
+            }
+            if (rec.state == KisGpuTileState::CpuValid) {
+                uploads.append({c, r, rec.d_ptr});
+                rec.state = KisGpuTileState::Synced;
+            }
+        }
+    }
+
+    if (uploads.isEmpty()) {
+        return true;
+    }
+
+    const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * m_d->bpp;
+    const size_t totalBytes = tileBytes * size_t(uploads.size());
+    uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
+    if (!staging) {
+        return false;
+    }
+
+    cudaSetDevice(ctx->primaryDevice());
+    for (int i = 0; i < uploads.size(); ++i) {
+        uint8_t *hostTile = staging + size_t(i) * tileBytes;
+        dev->readBytes(hostTile,
+                       uploads[i].col * KisCuda::MACRO_TILE_DIM,
+                       uploads[i].row * KisCuda::MACRO_TILE_DIM,
+                       KisCuda::MACRO_TILE_DIM,
+                       KisCuda::MACRO_TILE_DIM);
+        cudaMemcpyAsync(uploads[i].d_ptr, hostTile, tileBytes, cudaMemcpyHostToDevice, st);
+    }
+    cudaStreamSynchronize(st);
+    return true;
+}
+
+bool KisGpuLayerMirror::ensureAllocated(const QRect &rect, const uint8_t *defaultPixel, cudaStream_t stream)
+{
+    if (!isSupported() || rect.isEmpty()) {
+        return false;
+    }
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaStream_t st = stream ? stream : ctx->computeStream();
+
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+
+    QVector<uint8_t *> newTiles;
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            MacroTileRecord &rec = m_d->tiles[packCoord(c, r)];
+            if (!rec.d_ptr) {
+                rec.d_ptr = KisGpuSlabPool::instance()->allocateTile(m_d->bpp);
+                if (!rec.d_ptr) {
+                    return false;
+                }
+                rec.state = KisGpuTileState::GpuValid;
+                newTiles.append(rec.d_ptr);
+            }
+        }
+    }
+
+    if (!newTiles.isEmpty()) {
+        cudaSetDevice(ctx->primaryDevice());
+        const size_t ptrBytes = size_t(newTiles.size()) * sizeof(uint8_t *);
+        void *d_list = ctx->acquireDeviceScratch(ptrBytes);
+        cudaMemcpyAsync(d_list, newTiles.constData(), ptrBytes, cudaMemcpyHostToDevice, st);
+        uint8_t zeroPixel[16] = {0};
+        KisCuda::launchFillMacroTiles(reinterpret_cast<uint8_t *const *>(d_list),
+                                      newTiles.size(),
+                                      defaultPixel ? defaultPixel : zeroPixel,
+                                      m_d->bpp,
+                                      st);
+    }
+    return true;
+}
+
+void KisGpuLayerMirror::markGpuDirty(const QRect &rect)
+{
+    if (rect.isEmpty()) return;
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            auto it = m_d->tiles.find(packCoord(c, r));
+            if (it != m_d->tiles.end()) {
+                it.value().state = KisGpuTileState::GpuValid;
+            }
+        }
+    }
+}
+
+void KisGpuLayerMirror::invalidateFromCpu(const QRect &rect)
+{
+    if (rect.isEmpty()) return;
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            auto it = m_d->tiles.find(packCoord(c, r));
+            if (it != m_d->tiles.end()) {
+                it.value().state = KisGpuTileState::CpuValid;
+            }
+        }
+    }
+}
+
+bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cudaStream_t stream)
+{
+    if (!isSupported() || !dev || rect.isEmpty()) {
+        return false;
+    }
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaStream_t st = stream ? stream : ctx->readbackStream();
+
+    const int c0 = pixelToMacroCoord(rect.left());
+    const int c1 = pixelToMacroCoord(rect.right());
+    const int r0 = pixelToMacroCoord(rect.top());
+    const int r1 = pixelToMacroCoord(rect.bottom());
+
+    struct PendingReadback {
+        int col;
+        int row;
+        uint8_t *d_ptr;
+    };
+    QVector<PendingReadback> dirty;
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            auto it = m_d->tiles.find(packCoord(c, r));
+            if (it != m_d->tiles.end() && it.value().d_ptr && it.value().state == KisGpuTileState::GpuValid) {
+                dirty.append({c, r, it.value().d_ptr});
+                it.value().state = KisGpuTileState::Synced;
+            }
+        }
+    }
+
+    if (dirty.isEmpty()) {
+        return true;
+    }
+
+    const size_t tileBytes = size_t(KisCuda::MACRO_TILE_PIXELS) * m_d->bpp;
+    const size_t totalBytes = tileBytes * size_t(dirty.size());
+    uint8_t *staging = ctx->acquireStagingBuffer(totalBytes);
+    if (!staging) {
+        return false;
+    }
+
+    cudaSetDevice(ctx->primaryDevice());
+    for (int i = 0; i < dirty.size(); ++i) {
+        cudaMemcpyAsync(staging + size_t(i) * tileBytes,
+                        dirty[i].d_ptr,
+                        tileBytes,
+                        cudaMemcpyDeviceToHost,
+                        st);
+    }
+    cudaStreamSynchronize(st);
+
+    for (int i = 0; i < dirty.size(); ++i) {
+        dev->writeBytes(staging + size_t(i) * tileBytes,
+                        dirty[i].col * KisCuda::MACRO_TILE_DIM,
+                        dirty[i].row * KisCuda::MACRO_TILE_DIM,
+                        KisCuda::MACRO_TILE_DIM,
+                        KisCuda::MACRO_TILE_DIM);
+    }
+    return true;
+}
+
+// -- KisGpuStrokeDispatcher --------------------------------------------------
+
+bool KisGpuStrokeDispatcher::stampCircleDabAndComposite(KisGpuLayerMirror &activeLayer,
+                                                        const KisGpuLayerMirror *backdropBelow,
+                                                        const KisGpuLayerMirror *overlayAbove,
+                                                        KisGpuLayerMirror *outputProjection,
+                                                        const QPointF &center,
+                                                        double diameter,
+                                                        double aspectRatio,
+                                                        double angleRadians,
+                                                        double hardness,
+                                                        double effectiveAlpha,
+                                                        double layerOpacity,
+                                                        const KoColor &paintColor,
+                                                        const QRect &clipBounds,
+                                                        cudaStream_t stream)
+{
+    if (!activeLayer.isSupported() || diameter <= 0.0 || effectiveAlpha <= 0.0) {
+        return false;
+    }
+    const KisGpuPixelFormat fmt = activeLayer.format();
+    if (fmt != KisGpuPixelFormat::RGBA8 && fmt != KisGpuPixelFormat::RGBA16) {
+        return false;
+    }
+
+    const double radiusX = std::max(0.5, diameter * 0.5);
+    const double radiusY = std::max(0.5, radiusX * std::max(0.01, aspectRatio));
+    const double maxR = std::ceil(std::max(radiusX, radiusY)) + 2.0;
+
+    QRect dabRect(int(std::floor(center.x() - maxR)),
+                  int(std::floor(center.y() - maxR)),
+                  int(maxR * 2.0) + 1,
+                  int(maxR * 2.0) + 1);
+    if (!clipBounds.isEmpty()) {
+        dabRect &= clipBounds;
+    }
+    if (dabRect.isEmpty()) {
+        return true;
+    }
+
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaStream_t st = stream ? stream : ctx->computeStream();
+
+    if (outputProjection) {
+        outputProjection->ensureAllocated(dabRect, nullptr, st);
+    }
+
+    const int c0 = KisGpuLayerMirror::pixelToMacroCoord(dabRect.left());
+    const int c1 = KisGpuLayerMirror::pixelToMacroCoord(dabRect.right());
+    const int r0 = KisGpuLayerMirror::pixelToMacroCoord(dabRect.top());
+    const int r1 = KisGpuLayerMirror::pixelToMacroCoord(dabRect.bottom());
+
+    QVector<KisCuda::TileCompositeJob> jobs;
+    jobs.reserve((c1 - c0 + 1) * (r1 - r0 + 1));
+
+    for (int r = r0; r <= r1; ++r) {
+        for (int c = c0; c <= c1; ++c) {
+            uint8_t *layerPtr = activeLayer.tileDevicePtr(c, r);
+            if (!layerPtr) {
+                continue;
+            }
+            KisCuda::TileCompositeJob job{};
+            job.originX = c * KisCuda::MACRO_TILE_DIM;
+            job.originY = r * KisCuda::MACRO_TILE_DIM;
+            job.layerTile = layerPtr;
+            job.belowTile = backdropBelow ? backdropBelow->tileDevicePtr(c, r) : nullptr;
+            job.aboveTile = overlayAbove ? overlayAbove->tileDevicePtr(c, r) : nullptr;
+            job.projTile = outputProjection ? outputProjection->tileDevicePtr(c, r) : nullptr;
+            jobs.append(job);
+        }
+    }
+
+    if (jobs.isEmpty()) {
+        return true;
+    }
+
+    KisCuda::CircleDabParams params{};
+    params.centerX = float(center.x());
+    params.centerY = float(center.y());
+    params.invRadiusX = float(1.0 / radiusX);
+    params.invRadiusY = float(1.0 / radiusY);
+    params.cosAngle = float(std::cos(angleRadians));
+    params.sinAngle = float(std::sin(angleRadians));
+    params.hardness = float(hardness);
+    params.effectiveAlpha = float(effectiveAlpha);
+    params.layerOpacity = float(layerOpacity);
+    params.minX = dabRect.left();
+    params.minY = dabRect.top();
+    params.maxX = dabRect.left() + dabRect.width();
+    params.maxY = dabRect.top() + dabRect.height();
+
+    if (fmt == KisGpuPixelFormat::RGBA8) {
+        std::memcpy(params.colorU8, paintColor.data(), 4);
+    } else if (fmt == KisGpuPixelFormat::RGBA16) {
+        std::memcpy(params.colorU16, paintColor.data(), 8);
+    }
+
+    cudaSetDevice(ctx->primaryDevice());
+    const size_t jobBytes = size_t(jobs.size()) * sizeof(KisCuda::TileCompositeJob);
+    void *d_jobs = ctx->acquireDeviceScratch(jobBytes);
+    cudaMemcpyAsync(d_jobs, jobs.constData(), jobBytes, cudaMemcpyHostToDevice, st);
+
+    if (fmt == KisGpuPixelFormat::RGBA8) {
+        KisCuda::launchCircleDabAndCompositeU8(
+            reinterpret_cast<const KisCuda::TileCompositeJob *>(d_jobs),
+            jobs.size(),
+            params,
+            st);
+    } else {
+        KisCuda::launchCircleDabAndCompositeU16(
+            reinterpret_cast<const KisCuda::TileCompositeJob *>(d_jobs),
+            jobs.size(),
+            params,
+            st);
+    }
+
+    activeLayer.markGpuDirty(dabRect);
+    if (outputProjection) {
+        outputProjection->markGpuDirty(dabRect);
+    }
+    return true;
+}
