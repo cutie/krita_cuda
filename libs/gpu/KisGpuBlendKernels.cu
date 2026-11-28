@@ -210,6 +210,22 @@ __device__ __forceinline__ float composeSeparableChannel(int mode, float s, floa
         return clamp01(dc + sc - 0.5f);
     case BlendGrainExtract:
         return clamp01(dc - sc + 0.5f);
+    case BlendInverseSubtract:
+        return isFloatFmt ? fmaxf(0.0f, s - d) : clamp01(sc - dc);
+    case BlendAllanon:
+        return clamp01(0.5f * (sc + dc));
+    case BlendGammaDark:
+        return (sc <= 1e-6f) ? 0.0f : clamp01(powf(fmaxf(0.0f, dc), 1.0f / fmaxf(1e-4f, sc)));
+    case BlendGammaLight:
+        return clamp01(powf(fmaxf(0.0f, dc), fmaxf(0.0f, sc)));
+    case BlendGlow:
+        return (dc >= 0.99999f) ? 1.0f : clamp01((sc * sc) / fmaxf(1.0f - dc, 1e-6f));
+    case BlendReflect:
+        return (sc >= 0.99999f) ? 1.0f : clamp01((dc * dc) / fmaxf(1.0f - sc, 1e-6f));
+    case BlendHardOverlay:
+        return (sc <= 0.5f)
+            ? clamp01(dc * 2.0f * sc)
+            : ((sc >= 0.99999f) ? 1.0f : clamp01(dc / fmaxf(2.0f * (1.0f - sc), 1e-6f)));
     default:
         return s;
     }
@@ -219,7 +235,7 @@ __device__ __forceinline__ void composeRgbChannels(int mode, float sr, float sg,
                                                    float dr, float dg, float db,
                                                    float &or_, float &og, float &ob, bool isFloatFmt)
 {
-    if (mode >= BlendColor) {
+    if (mode >= BlendColor && mode <= BlendTangentNormalmap) {
         float r = clamp01(dr), g = clamp01(dg), b = clamp01(db);
         const float sR = clamp01(sr), sG = clamp01(sg), sB = clamp01(sb);
         switch (mode) {
@@ -347,6 +363,46 @@ __device__ __forceinline__ void applyGeneralBlend(int mode,
         if (eraseA > 0.0f && (channelMask & 8u)) {
             dst.w *= (1.0f - eraseA);
         }
+        return;
+    }
+
+    if (mode == BlendBehind) {
+        const float sa = clamp01(src.w * maskAlpha * opacity);
+        if (sa <= 1e-7f) return;
+        const float da = clamp01(dst.w);
+        if (da >= 0.999999f) return;
+        const float outA = da + sa * (1.0f - da);
+        if (outA > 1e-7f) {
+            const float invA = 1.0f / outA;
+            const float sKeep = sa * (1.0f - da);
+            if (channelMask & 1u) dst.x = (dst.x * da + src.x * sKeep) * invA;
+            if (channelMask & 2u) dst.y = (dst.y * da + src.y * sKeep) * invA;
+            if (channelMask & 4u) dst.z = (dst.z * da + src.z * sKeep) * invA;
+            if (channelMask & 8u) dst.w = outA;
+        }
+        return;
+    }
+
+    if (mode == BlendDestinationIn) {
+        const float sa = clamp01(src.w * maskAlpha * opacity);
+        if (channelMask & 8u) dst.w = clamp01(dst.w * sa);
+        return;
+    }
+
+    if (mode == BlendDestinationAtop) {
+        const float sa = clamp01(src.w * maskAlpha * opacity);
+        const float da = clamp01(dst.w);
+        if (sa <= 1e-7f) {
+            if (channelMask & 8u) dst.w = 0.0f;
+            return;
+        }
+        const float invSa = 1.0f / sa;
+        const float dKeep = da * sa;
+        const float sKeep = sa * (1.0f - da);
+        if (channelMask & 1u) dst.x = (dst.x * dKeep + src.x * sKeep) * invSa;
+        if (channelMask & 2u) dst.y = (dst.y * dKeep + src.y * sKeep) * invSa;
+        if (channelMask & 4u) dst.z = (dst.z * dKeep + src.z * sKeep) * invSa;
+        if (channelMask & 8u) dst.w = sa;
         return;
     }
 

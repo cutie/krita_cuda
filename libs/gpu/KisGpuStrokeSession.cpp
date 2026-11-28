@@ -37,6 +37,7 @@
 #include <kis_node.h>
 #include <kis_paint_device.h>
 #include <kis_paint_layer.h>
+#include <kis_psd_layer_style.h>
 #include <kis_projection_leaf.h>
 #include <kis_selection.h>
 #include <kis_transaction.h>
@@ -1443,6 +1444,17 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     if (id == COMPOSITE_DARKER_COLOR) return KisCuda::BlendDarkerColor;
     if (id == COMPOSITE_LIGHTER_COLOR) return KisCuda::BlendLighterColor;
     if (id == COMPOSITE_TANGENT_NORMALMAP) return KisCuda::BlendTangentNormalmap;
+    if (id == COMPOSITE_BEHIND) return KisCuda::BlendBehind;
+    if (id == COMPOSITE_DESTINATION_IN) return KisCuda::BlendDestinationIn;
+    if (id == COMPOSITE_DESTINATION_ATOP) return KisCuda::BlendDestinationAtop;
+    if (id == COMPOSITE_INVERSE_SUBTRACT) return KisCuda::BlendInverseSubtract;
+    if (id == COMPOSITE_ALLANON) return KisCuda::BlendAllanon;
+    if (id == COMPOSITE_GAMMA_DARK) return KisCuda::BlendGammaDark;
+    if (id == COMPOSITE_GAMMA_LIGHT) return KisCuda::BlendGammaLight;
+    if (id == COMPOSITE_GLOW) return KisCuda::BlendGlow;
+    if (id == COMPOSITE_REFLECT) return KisCuda::BlendReflect;
+    if (id == COMPOSITE_HARD_OVERLAY) return KisCuda::BlendHardOverlay;
+    if (id == COMPOSITE_LUMINOSITY_SAI) return KisCuda::BlendAdd;
     return KisCuda::BlendUnsupported;
 }
 
@@ -1484,7 +1496,8 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
         return false;
     }
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones() || paintLayer->layerStyle()) {
+    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones() ||
+        (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled())) {
         return false;
     }
     if (*paintLayer->colorSpace() != *image->colorSpace()) {
@@ -1653,9 +1666,12 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
 {
     auto reject = [&](const char *reason) -> std::shared_ptr<KisGpuStrokeSession> {
         if (KisGpuProfiler::enabled()) {
-            KisGpuProfiler::log("STROKE_REJECT reason=%s paintOp=%s layer=%s parent=%s lod=%d img=%dx%d cs=%s",
+            KisGpuProfiler::log("STROKE_REJECT reason=%s paintOp=%s strokeOp=%s indOp=%s layerOp=%s layer=%s parent=%s lod=%d img=%dx%d cs=%s",
                                 reason,
                                 qPrintable(paintOpId),
+                                qPrintable(strokeCompositeOp),
+                                qPrintable(indirectCompositeOp),
+                                targetNode ? qPrintable(targetNode->compositeOpId()) : "null",
                                 targetNode ? qPrintable(targetNode->name()) : "null",
                                 (targetNode && targetNode->parent()) ? targetNode->parent()->metaObject()->className() : "null",
                                 image ? image->currentLevelOfDetail() : -1,
@@ -1686,7 +1702,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     if (!paintLayer) return reject("not_paint_layer");
     if (!paintLayer->visible()) return reject("layer_hidden");
     if (paintLayer->hasClones()) return reject("layer_has_clones");
-    if (paintLayer->layerStyle()) return reject("layer_has_style");
+    if (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled()) return reject("layer_has_style");
     const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
     if (image->isolationRootNode() && !isolatedSelf) return reject("isolation_other_node");
     if (*paintLayer->colorSpace() != *image->colorSpace()) return reject("layer_cs_mismatch");

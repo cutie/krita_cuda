@@ -58,6 +58,16 @@ enum GpuBlendMode : int {
     BlendDarkerColor = 32,  // COMPOSITE_DARKER_COLOR ("darker color")
     BlendLighterColor = 33, // COMPOSITE_LIGHTER_COLOR ("lighter color")
     BlendTangentNormalmap = 34, // COMPOSITE_TANGENT_NORMALMAP
+    BlendBehind = 35,           // COMPOSITE_BEHIND ("behind")
+    BlendDestinationIn = 36,    // COMPOSITE_DESTINATION_IN ("destination-in")
+    BlendDestinationAtop = 37,  // COMPOSITE_DESTINATION_ATOP ("destination-atop")
+    BlendInverseSubtract = 38,  // COMPOSITE_INVERSE_SUBTRACT
+    BlendAllanon = 39,          // COMPOSITE_ALLANON
+    BlendGammaDark = 40,        // COMPOSITE_GAMMA_DARK
+    BlendGammaLight = 41,       // COMPOSITE_GAMMA_LIGHT
+    BlendGlow = 42,             // COMPOSITE_GLOW
+    BlendReflect = 43,          // COMPOSITE_REFLECT
+    BlendHardOverlay = 44       // COMPOSITE_HARD_OVERLAY
 };
 
 // Channel mask bits: bit0=R, bit1=G, bit2=B, bit3=A (0xF = all channels enabled; 0x7 = alpha locked / inheritAlpha)
