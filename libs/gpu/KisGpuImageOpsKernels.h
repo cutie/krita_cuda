@@ -104,6 +104,39 @@ void launchMotionBlur(const float4 *d_srcPremul,
                       int numSamples,
                       cudaStream_t stream);
 
+void launchChannelLutFilter(uint8_t *d_pixels,
+                            int count,
+                            int colorFmt,
+                            const float *d_lutRGBA4x256, // 4 * 256 floats: [R0..255, G0..255, B0..255, A0..255]
+                            cudaStream_t stream);
+
+constexpr int MAX_WARP_POINTS = 64;
+
+struct GpuWarpParams {
+    int colorFmt;      // FmtBGRA8, FmtBGRA16, FmtRGBA16F, FmtRGBA32F, FmtAlpha8Op
+    int warpType;      // 0 = Affine, 1 = Rigid, 2 = Similitude
+    int srcOriginX;
+    int srcOriginY;
+    int srcW;
+    int srcH;
+    int dstOriginX;
+    int dstOriginY;
+    int dstW;
+    int dstH;
+    int numPoints;
+    float alpha;
+    // Inverse mapping: transf (dst) -> orig (src)
+    float dstPtsX[MAX_WARP_POINTS];
+    float dstPtsY[MAX_WARP_POINTS];
+    float srcPtsX[MAX_WARP_POINTS];
+    float srcPtsY[MAX_WARP_POINTS];
+};
+
+void launchWarpTransform(cudaTextureObject_t srcPremulTex,
+                         uint8_t *d_dst,
+                         const GpuWarpParams &params,
+                         cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

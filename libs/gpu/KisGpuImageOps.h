@@ -26,6 +26,18 @@ public:
                                           bool nearestNeighbor);
 
     /**
+     * CUDA-accelerated Moving Least Squares (MLS) Warp Transform (Affine, Rigid, Similitude).
+     * Reuses the same VRAM source-texture cache as projective transforms for interactive dragging.
+     */
+    static bool transformDeviceWarp(KisPaintDeviceSP srcDevice,
+                                    KisPaintDeviceSP dstDevice,
+                                    int warpType, // 0=Affine, 1=Rigid, 2=Similitude
+                                    const QVector<QPointF> &origPoints,
+                                    const QVector<QPointF> &transfPoints,
+                                    qreal alpha,
+                                    const QRect &cropBounds);
+
+    /**
      * CUDA-accelerated 2-pass separable Gaussian blur for RGBA8/16/16F/32F and Alpha8 devices.
      * Accelerates Gaussian Blur filter, Filter Layers/Masks, Unsharp Mask, Selection Feather, and Layer Styles.
      */

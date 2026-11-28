@@ -293,6 +293,20 @@ void transformDeviceImpl(const ToolTransformArgs &config,
                          bool forceSubPixelTranslation)
 {
     if (config.mode() == ToolTransformArgs::WARP) {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        const int gpuWarpType =
+            (config.warpType() == KisWarpTransformWorker::AFFINE_TRANSFORM) ? 0 :
+            (config.warpType() == KisWarpTransformWorker::RIGID_TRANSFORM) ? 1 :
+            (config.warpType() == KisWarpTransformWorker::SIMILITUDE_TRANSFORM) ? 2 : -1;
+        if (gpuWarpType >= 0) {
+            const QRect cropBounds = cropDst ? dstDevice->defaultBounds()->bounds() : QRect();
+            if (KisGpuImageOps::transformDeviceWarp(srcDevice, dstDevice, gpuWarpType,
+                                                    config.origPoints(), config.transfPoints(),
+                                                    config.alpha(), cropBounds)) {
+                return;
+            }
+        }
+#endif
         KoUpdaterPtr updater = helper->updater();
 
         KisWarpTransformWorker worker(config.warpType(),

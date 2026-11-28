@@ -470,6 +470,149 @@ __global__ void motionBlurKernel(const float4 *src,
     dst[size_t(y) * size_t(dstW) + size_t(x)] = make_float4(acc.x * invN, acc.y * invN, acc.z * invN, acc.w * invN);
 }
 
+__device__ __forceinline__ float sampleLut256(const float *lut, float v)
+{
+    const float f = clamp01f(v) * 255.0f;
+    const int i0 = min(255, max(0, int(floorf(f))));
+    const int i1 = min(255, i0 + 1);
+    const float t = f - float(i0);
+    return lut[i0] * (1.0f - t) + lut[i1] * t;
+}
+
+template<int FMT>
+__global__ void channelLutFilterKernel(uint8_t *pixels, int count, const float *lutRGBA)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    float4 c = loadRawPx<FMT>(pixels, i);
+    c.x = sampleLut256(lutRGBA + 0, c.x);
+    c.y = sampleLut256(lutRGBA + 256, c.y);
+    c.z = sampleLut256(lutRGBA + 512, c.z);
+    c.w = sampleLut256(lutRGBA + 768, c.w);
+    storeRawPx<FMT>(pixels, i, c);
+}
+
+__device__ __forceinline__ void evalMlsWarpDev(float vx, float vy, const GpuWarpParams &p, float &outX, float &outY)
+{
+    const int n = p.numPoints;
+    float w[MAX_WARP_POINTS];
+    float sumW = 0.0f;
+    float pStarX = 0.0f, pStarY = 0.0f;
+    float qStarX = 0.0f, qStarY = 0.0f;
+
+    for (int i = 0; i < n; ++i) {
+        const float dx = p.dstPtsX[i] - vx;
+        const float dy = p.dstPtsY[i] - vy;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < 1e-6f) {
+            outX = p.srcPtsX[i];
+            outY = p.srcPtsY[i];
+            return;
+        }
+        const float wi = (p.alpha == 1.0f) ? (1.0f / d2) : (1.0f / powf(d2, p.alpha));
+        w[i] = wi;
+        sumW += wi;
+        pStarX += wi * p.dstPtsX[i];
+        pStarY += wi * p.dstPtsY[i];
+        qStarX += wi * p.srcPtsX[i];
+        qStarY += wi * p.srcPtsY[i];
+    }
+    const float invSumW = 1.0f / fmaxf(1e-12f, sumW);
+    pStarX *= invSumW; pStarY *= invSumW;
+    qStarX *= invSumW; qStarY *= invSumW;
+
+    const float tx = vx - pStarX;
+    const float ty = vy - pStarY;
+
+    if (p.warpType == 0) {
+        // Affine MLS
+        float a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            const float px = p.dstPtsX[i] - pStarX;
+            const float py = p.dstPtsY[i] - pStarY;
+            a00 += w[i] * px * px;
+            a01 += w[i] * px * py;
+            a11 += w[i] * py * py;
+        }
+        const float det = a00 * a11 - a01 * a01;
+        if (fabsf(det) < 1e-10f) {
+            outX = vx; outY = vy;
+            return;
+        }
+        const float invDet = 1.0f / det;
+        const float preX = (tx * a11 - ty * a01) * invDet;
+        const float preY = (-tx * a01 + ty * a00) * invDet;
+        float rx = qStarX, ry = qStarY;
+        for (int i = 0; i < n; ++i) {
+            const float px = p.dstPtsX[i] - pStarX;
+            const float py = p.dstPtsY[i] - pStarY;
+            const float qx = p.srcPtsX[i] - qStarX;
+            const float qy = p.srcPtsY[i] - qStarY;
+            const float aj = w[i] * (preX * px + preY * py);
+            rx += aj * qx;
+            ry += aj * qy;
+        }
+        outX = rx; outY = ry;
+    } else {
+        // Similitude (warpType==2) or Rigid (warpType==1) MLS
+        float muS = 0.0f;
+        float r0 = 0.0f, r1 = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            const float px = p.dstPtsX[i] - pStarX;
+            const float py = p.dstPtsY[i] - pStarY;
+            const float qx = p.srcPtsX[i] - qStarX;
+            const float qy = p.srcPtsY[i] - qStarY;
+            const float wi = w[i];
+            muS += wi * (px * px + py * py);
+            const float a = wi * (px * tx + py * ty);
+            const float b = wi * (py * tx - px * ty);
+            r0 += a * qx + b * qy;
+            r1 += a * qy - b * qx;
+        }
+        if (p.warpType == 1) {
+            // Rigid: normalize length to |v - p*|
+            const float rLen = sqrtf(r0 * r0 + r1 * r1);
+            const float tLen = sqrtf(tx * tx + ty * ty);
+            const float s = (rLen > 1e-10f) ? (tLen / rLen) : 0.0f;
+            outX = qStarX + r0 * s;
+            outY = qStarY + r1 * s;
+        } else {
+            // Similitude: divide by muS
+            const float invMu = (muS > 1e-10f) ? (1.0f / muS) : 0.0f;
+            outX = qStarX + r0 * invMu;
+            outY = qStarY + r1 * invMu;
+        }
+    }
+}
+
+template<int FMT>
+__global__ void warpTransformKernel(cudaTextureObject_t srcPremulTex,
+                                    uint8_t *dst,
+                                    GpuWarpParams p)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= p.dstW || ly >= p.dstH) return;
+
+    const float dx = float(p.dstOriginX + lx) + 0.5f;
+    const float dy = float(p.dstOriginY + ly) + 0.5f;
+    float sxWorld, syWorld;
+    evalMlsWarpDev(dx, dy, p, sxWorld, syWorld);
+
+    const float sx = sxWorld - float(p.srcOriginX);
+    const float sy = syWorld - float(p.srcOriginY);
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (sx >= 0.0f && sy >= 0.0f && sx < float(p.srcW) && sy < float(p.srcH)) {
+        const float4 pm = tex2D<float4>(srcPremulTex, sx, sy);
+        if (pm.w > 1e-6f) {
+            const float invA = 1.0f / pm.w;
+            out = make_float4(pm.x * invA, pm.y * invA, pm.z * invA, pm.w);
+        }
+    }
+    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+}
+
 } // namespace
 
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
@@ -585,6 +728,42 @@ void launchMotionBlur(const float4 *d_srcPremul,
     const dim3 grid((dstW + 15) / 16, (dstH + 15) / 16, 1);
     motionBlurKernel<<<grid, block, 0, stream>>>(
         d_srcPremul, d_dstPremul, srcW, srcH, dstW, dstH, offX, offY, dxStep, dyStep, numSamples);
+}
+
+void launchChannelLutFilter(uint8_t *d_pixels,
+                            int count,
+                            int colorFmt,
+                            const float *d_lutRGBA4x256,
+                            cudaStream_t stream)
+{
+    if (count <= 0) return;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    switch (colorFmt) {
+    case FmtBGRA8:   channelLutFilterKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lutRGBA4x256); break;
+    case FmtBGRA16:  channelLutFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lutRGBA4x256); break;
+    case FmtRGBA16F: channelLutFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lutRGBA4x256); break;
+    case FmtRGBA32F: channelLutFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, d_lutRGBA4x256); break;
+    default: break;
+    }
+}
+
+void launchWarpTransform(cudaTextureObject_t srcPremulTex,
+                         uint8_t *d_dst,
+                         const GpuWarpParams &params,
+                         cudaStream_t stream)
+{
+    if (params.dstW <= 0 || params.dstH <= 0 || params.numPoints <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:    warpTransformKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtBGRA16:   warpTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtRGBA16F:  warpTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtRGBA32F:  warpTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtAlpha8Op: warpTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    default: break;
+    }
 }
 
 } // namespace KisCuda

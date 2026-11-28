@@ -237,6 +237,31 @@ private Q_SLOTS:
         t.restart();
         QVERIFY(KisGpuImageOps::applyMotionBlur(bigDev, QRect(0, 0, 5000, 5000), 35.0, 60.0, QBitArray()));
         qInfo() << "[GPU Motion Blur 5000x5000 len=60px]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 Color Adjustment Curves (perchannel LUT)
+        KisFilterConfigurationSP curveCfg = new KisFilterConfiguration(QStringLiteral("perchannel"), 1, nullptr);
+        curveCfg->setProperty("nTransfers", 8);
+        curveCfg->setProperty("curve0", QStringLiteral("0,0;0.3,0.45;0.7,0.85;1,1;"));
+        t.restart();
+        QVERIFY(KisGpuImageOps::applyColorFilter(bigDev, QRect(0, 0, 5000, 5000), QStringLiteral("perchannel"), curveCfg));
+        qInfo() << "[GPU Curves LUT 5000x5000]" << (t.nsecsElapsed() * 1e-6) << "ms";
+
+        // Benchmark 5000x5000 MLS Warp Transform (9-point Rigid Warp)
+        KisPaintDeviceSP warpDst = new KisPaintDevice(cs);
+        QVector<QPointF> origPts, dstPts;
+        for (int gy = 0; gy < 3; ++gy) {
+            for (int gx = 0; gx < 3; ++gx) {
+                const QPointF p(gx * 2500.0, gy * 2500.0);
+                origPts.append(p);
+                dstPts.append(p + QPointF((gx == 1 && gy == 1) ? 180.0 : 0.0, (gx == 1 && gy == 1) ? -120.0 : 0.0));
+            }
+        }
+        t.restart();
+        QVERIFY(KisGpuImageOps::transformDeviceWarp(bigDev, warpDst, 1, origPts, dstPts, 1.0, QRect(0, 0, 5000, 5000)));
+        const double warpFirstMs = t.nsecsElapsed() * 1e-6;
+        t.restart();
+        QVERIFY(KisGpuImageOps::transformDeviceWarp(bigDev, warpDst, 1, origPts, dstPts, 1.0, QRect(0, 0, 5000, 5000)));
+        qInfo() << "[GPU MLS Warp 5000x5000]" << "first=" << warpFirstMs << "ms cachedInteractive=" << (t.nsecsElapsed() * 1e-6) << "ms";
     }
 };
 
