@@ -2368,6 +2368,12 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
     }
 
     cudaMemcpyAsync(d_buf, staging, pixTotal + (passMaskToKernel ? maskTotal : 0u), cudaMemcpyHostToDevice, st);
+    // Release the staging buffer before dispatching: dispatchMacroTileJobs ->
+    // ensureGpuValid takes stagingUsageMutex (non-recursive) to upload tiles
+    // that aren't on the GPU yet, and may reuse/reallocate the buffer. Holding
+    // it here self-deadlocked any dab over fresh tiles (Experiment brush fills).
+    cudaStreamSynchronize(st);
+    stagingLock.unlock();
 
     KisCuda::GpuDabParams dp{};
     KoColor dummy(dstCs);
