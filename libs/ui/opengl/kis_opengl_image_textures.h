@@ -190,6 +190,12 @@ public:
                                   const quint8 *defaultPixel = nullptr,
                                   bool generateMips = true);
 
+    /**
+     * Unregister all CUDA-GL interop texture handles while the owning OpenGL
+     * context is still current (must be called before QOpenGLWidget destroys its context).
+     */
+    void releaseGpuInterop();
+
 Q_SIGNALS:
     void sigShowFloatingMessage(const QString &message, int timeout, bool priority);
 

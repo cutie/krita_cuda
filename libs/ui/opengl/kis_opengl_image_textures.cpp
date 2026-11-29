@@ -282,13 +282,22 @@ void KisOpenGLImageTextures::recreateImageTextureTiles()
     }
 }
 
+void KisOpenGLImageTextures::releaseGpuInterop()
+{
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_gpuPresenter && QOpenGLContext::currentContext()) {
+        m_gpuPresenter->releaseAllTextures();
+    }
+#endif
+}
+
 void KisOpenGLImageTextures::destroyImageTextureTiles()
 {
     if (m_textureTiles.isEmpty()) return;
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
-    // CUDA must let go of the textures before GL deletes them
-    if (m_gpuPresenter) {
+    // CUDA must let go of the textures before GL deletes them (only when a GL context is current)
+    if (m_gpuPresenter && QOpenGLContext::currentContext()) {
         m_gpuPresenter->releaseAllTextures();
     }
 #endif

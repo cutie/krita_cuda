@@ -183,6 +183,10 @@ KisOpenGLCanvas2::~KisOpenGLCanvas2()
 
     makeCurrent();
 
+    if (d && d->renderer && d->renderer->openGLImageTextures()) {
+        d->renderer->openGLImageTextures()->releaseGpuInterop();
+    }
+
     delete d;
 
     doneCurrent();
