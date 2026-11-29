@@ -185,6 +185,11 @@ public:
      *
      * Must be called with the canvas GL context current.
      */
+    /// Soft proofing on: the CPU projection uploaded and presented through
+    /// the GPU presenter (whose LUT carries the proofing transform).
+    bool presentFromCpuProjection(const QRect &rect, bool generateMips);
+    bool softProofingActive() const;
+
     bool presentFromGpuProjection(const KisGpuLayerMirror &projection,
                                   const QRect &dirtyImageRect,
                                   const quint8 *defaultPixel = nullptr,
@@ -255,6 +260,9 @@ private:
     KisGpuCanvasPresenter *m_gpuPresenter {nullptr};
     bool m_gpuPresentAllowed {true};
     bool m_gpuPresentActive {false};
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    QScopedPointer<KisGpuLayerMirror> m_cpuProjectionUpload;
+#endif
     bool m_channelFlagsActive {false};
     int m_tileMipmapLevels {0};
 };

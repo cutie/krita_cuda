@@ -2,6 +2,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <QtTest>
+#include <kistest.h>
 #include <QElapsedTimer>
 #include <QImage>
 #include <QPainter>
@@ -362,7 +363,8 @@ private Q_SLOTS:
         t.restart();
         QVERIFY(KisGpuImageOps::floodFill(ffDev, nullptr, ffDev, QPoint(2500, 2500),
                                           QRect(0, 0, 5000, 5000), 15, 0, false,
-                                          ffRef, ffFill, 1.0f, false, &ffExt));
+                                          ffRef, ffFill, 1.0f, false, &ffExt, 0x0F,
+                                          KoColor(QColor(255, 255, 255, 255), cs).data()));
         QCOMPARE(ffExt, QRect(1030, 1030, 2940, 2940));
         QColor ffInside, ffOutside;
         ffDev->pixel(2500, 2500, &ffInside);
@@ -438,5 +440,5 @@ private Q_SLOTS:
     }
 };
 
-QTEST_MAIN(KisGpuImageOpsTest)
+KISTEST_MAIN(KisGpuImageOpsTest)
 #include "KisGpuImageOpsTest.moc"

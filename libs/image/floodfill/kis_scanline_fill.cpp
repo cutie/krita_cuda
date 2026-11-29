@@ -4,6 +4,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <QElapsedTimer>
 #include "kis_scanline_fill.h"
 
 #include <KoAlwaysInline.h>
@@ -24,7 +25,6 @@
 
 #define MEASURE_FILL_TIME 0
 #if MEASURE_FILL_TIME
-#include <QElapsedTimer>
 #endif
 
 namespace {
@@ -292,6 +292,34 @@ struct Q_DECL_HIDDEN KisScanlineFill::Private
 
     QRect fillExtent;
 
+    // Optional time budget for the scanline pass (see fillSelection): once
+    // exceeded the pass stops and budgetExceeded is set.
+    qint64 timeBudgetNs = -1;
+    QElapsedTimer budgetTimer;
+    int budgetCheckCountdown = 0;
+    bool budgetExceeded = false;
+
+    inline void growExtent(int x, int y) {
+        if (!fillExtent.contains(x, y)) fillExtent |= QRect(x, y, 1, 1);
+    }
+
+    inline bool overBudget() {
+        if (timeBudgetNs < 0) return false;
+        if (--budgetCheckCountdown > 0) return budgetExceeded;
+        budgetCheckCountdown = 64;              // lines between clock reads
+        budgetExceeded = budgetTimer.nsecsElapsed() > timeBudgetNs;
+        return budgetExceeded;
+    }
+
+    /// Back to the state before a run, for a restart.
+    void resetRun() {
+        forwardStack.clear();
+        backwardMap.clear();
+        rowIncrement = 1;
+        fillExtent = QRect();
+        budgetExceeded = false;
+    }
+
     // The priority queue is required to correctly handle the fill "expansion" case
     // (starting in a corner and filling towards open areas, where distance is DISTANCE_INFINITE).
     // Holds the next pixel to consider for filling, among with the contextual information.
@@ -499,7 +527,7 @@ void KisScanlineFill::processLine(KisFillInterval interval, const int rowIncreme
             }
 
             pixelAccessPolicy.fillPixel(pixelPtr, opacity, x, row);
-            m_d->fillExtent = m_d->fillExtent.united(QRect(x, row, 1, 1));
+            m_d->growExtent(x, row);
 
             if (x == firstX) {
                 extendedPass(&currentForwardInterval, row, false,
@@ -691,6 +719,10 @@ void KisScanlineFill::runImpl(DifferencePolicy &differencePolicy,
                 }
 
                 processLine(interval, m_d->rowIncrement, differencePolicy, selectionPolicy, pixelAccessPolicy);
+                if (m_d->overBudget()) {
+                    m_d->forwardStack.clear();
+                    return;
+                }
             }
             m_d->swapDirection();
 
@@ -866,36 +898,56 @@ void KisScanlineFill::fillSelection(KisPixelSelectionSP pixelSelection)
 
     const int softness = 100 - m_d->opacitySpread;
 
-    if (m_d->closeGap == 0 && pixelSelection && m_d->boundingRect.contains(m_d->startPoint)) {
-        const QColor qc = srcColor.toQColor();
-        const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
-        QRect ext;
-        if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
-                                          m_d->startPoint, m_d->boundingRect,
-                                          m_d->threshold, softness, false,
-                                          refRgba, nullptr, 1.0f, false, &ext)) {
-            m_d->fillExtent = ext;
-            return;
+    // Small regions: stock's scanline is fastest (it only touches the
+    // region). If it runs past a short budget the region is big, and the
+    // GPU fills it (identical result; its writes cover the partial CPU
+    // ones with the same values). Without the GPU the CPU restarts.
+    auto runCpu = [&]() {
+        using namespace KisColorSelectionPolicies;
+        
+        CopyToSelectionPixelAccessPolicy pap(m_d->device, pixelSelection);
+
+        if (m_d->closeGap > 0) {
+            m_d->filledSelectionIterator = pixelSelection->createRandomAccessorNG();
         }
-    }
 
-    using namespace KisColorSelectionPolicies;
-    
-    CopyToSelectionPixelAccessPolicy pap(m_d->device, pixelSelection);
+        if (softness == 0) {
+            SelectionPolicy<HardSelectionPolicy> sp(HardSelectionPolicy(m_d->threshold));
+            selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
+                                        (srcColor, sp, pap);
+        } else {
+            SelectionPolicy<SoftSelectionPolicy> sp(SoftSelectionPolicy(m_d->threshold, softness));
+            selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
+                                        (srcColor, sp, pap);
+        }
+    };
 
-    if (m_d->closeGap > 0) {
-        m_d->filledSelectionIterator = pixelSelection->createRandomAccessorNG();
-    }
+    const bool gpuEligible = m_d->closeGap == 0 && pixelSelection &&
+                             m_d->boundingRect.contains(m_d->startPoint) && KisGpuMergeHook::hasFloodFill();
+    if (gpuEligible) {
+        m_d->timeBudgetNs = 8000000;            // 8 ms
+        m_d->budgetCheckCountdown = 0;
+        m_d->budgetTimer.start();
+        runCpu();
+        m_d->timeBudgetNs = -1;
+        if (!m_d->budgetExceeded) return;
+        {
+            const QColor qc = srcColor.toQColor();
+            const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
+            QRect ext;
+            if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
+                                              m_d->startPoint, m_d->boundingRect,
+                                              m_d->threshold, softness, false,
+                                              refRgba, nullptr, 1.0f, false, &ext,
+                                              nullptr, srcColor.data())) {
+                m_d->fillExtent = ext;
+                return;
+            }
+        }
 
-    if (softness == 0) {
-        SelectionPolicy<HardSelectionPolicy> sp(HardSelectionPolicy(m_d->threshold));
-        selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
-                                    (srcColor, sp, pap);
-    } else {
-        SelectionPolicy<SoftSelectionPolicy> sp(SoftSelectionPolicy(m_d->threshold, softness));
-        selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
-                                    (srcColor, sp, pap);
+        m_d->resetRun();
     }
+    runCpu();
 }
 
 void KisScanlineFill::fillSelectionUntilColor(KisPixelSelectionSP pixelSelection, const KoColor &boundaryColor, KisPaintDeviceSP boundarySelection)
@@ -933,38 +985,58 @@ void KisScanlineFill::fillSelectionUntilColor(KisPixelSelectionSP pixelSelection
 
     const int softness = 100 - m_d->opacitySpread;
 
-    if (m_d->closeGap == 0 && pixelSelection && m_d->boundingRect.contains(m_d->startPoint)) {
-        const QColor qc = srcColor.toQColor();
-        const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
-        QRect ext;
-        if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
-                                          m_d->startPoint, m_d->boundingRect,
-                                          m_d->threshold, softness, true,
-                                          refRgba, nullptr, 1.0f, false, &ext)) {
-            m_d->fillExtent = ext;
-            return;
+    // Small regions: stock's scanline is fastest (it only touches the
+    // region). If it runs past a short budget the region is big, and the
+    // GPU fills it (identical result; its writes cover the partial CPU
+    // ones with the same values). Without the GPU the CPU restarts.
+    auto runCpu = [&]() {
+        using namespace KisColorSelectionPolicies;
+        
+        CopyToSelectionPixelAccessPolicy pap(m_d->device, pixelSelection);
+
+        if (m_d->closeGap > 0) {
+            m_d->filledSelectionIterator = pixelSelection->createRandomAccessorNG();
         }
-    }
 
-    using namespace KisColorSelectionPolicies;
-    
-    CopyToSelectionPixelAccessPolicy pap(m_d->device, pixelSelection);
+        if (softness == 0) {
+            SelectionPolicy<SelectAllUntilColorHardSelectionPolicy>
+                sp(SelectAllUntilColorHardSelectionPolicy(m_d->threshold));
+            selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
+                                        (srcColor, sp, pap);
+        } else {
+            SelectionPolicy<SelectAllUntilColorSoftSelectionPolicy> 
+                sp(SelectAllUntilColorSoftSelectionPolicy(m_d->threshold, softness));
+            selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
+                                        (srcColor, sp, pap);
+        }
+    };
 
-    if (m_d->closeGap > 0) {
-        m_d->filledSelectionIterator = pixelSelection->createRandomAccessorNG();
-    }
+    const bool gpuEligible = m_d->closeGap == 0 && pixelSelection &&
+                             m_d->boundingRect.contains(m_d->startPoint) && KisGpuMergeHook::hasFloodFill();
+    if (gpuEligible) {
+        m_d->timeBudgetNs = 8000000;            // 8 ms
+        m_d->budgetCheckCountdown = 0;
+        m_d->budgetTimer.start();
+        runCpu();
+        m_d->timeBudgetNs = -1;
+        if (!m_d->budgetExceeded) return;
+        {
+            const QColor qc = srcColor.toQColor();
+            const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
+            QRect ext;
+            if (KisGpuMergeHook::tryFloodFill(m_d->device.data(), pixelSelection.data(), nullptr,
+                                              m_d->startPoint, m_d->boundingRect,
+                                              m_d->threshold, softness, true,
+                                              refRgba, nullptr, 1.0f, false, &ext,
+                                              nullptr, srcColor.data())) {
+                m_d->fillExtent = ext;
+                return;
+            }
+        }
 
-    if (softness == 0) {
-        SelectionPolicy<SelectAllUntilColorHardSelectionPolicy>
-            sp(SelectAllUntilColorHardSelectionPolicy(m_d->threshold));
-        selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
-                                    (srcColor, sp, pap);
-    } else {
-        SelectionPolicy<SelectAllUntilColorSoftSelectionPolicy> 
-            sp(SelectAllUntilColorSoftSelectionPolicy(m_d->threshold, softness));
-        selectDifferencePolicyAndRun<OptimizedDifferencePolicy, SlowDifferencePolicy>
-                                    (srcColor, sp, pap);
+        m_d->resetRun();
     }
+    runCpu();
 }
 
 void KisScanlineFill::fillSelectionUntilColorOrTransparent(KisPixelSelectionSP pixelSelection, const KoColor &boundaryColor, KisPaintDeviceSP boundarySelection)

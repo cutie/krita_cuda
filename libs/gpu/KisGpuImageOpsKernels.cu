@@ -1219,6 +1219,71 @@ __device__ __forceinline__ int colorDiffA(float4 a, float4 b)
     return max(max(dr, dg), max(db, da));
 }
 
+__global__ void floodFillMatchLabKernel(const uint8_t *raw,
+                                        const uint16_t *lab,
+                                        const uint8_t *opac,
+                                        uint8_t *match,
+                                        uint8_t *reach,
+                                        GpuFloodFillLabParams p)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= p.width || y >= p.height) return;
+    const int idx = y * p.width + x;
+    const int op = opac[idx];
+
+    int diff;
+    if (p.threshold == 1) {
+        // SlowDifferencePolicy: exact bytes, or both fully transparent
+        bool same = (p.refOpacity == 0 && op == 0);
+        if (!same) {
+            same = true;
+            const uint8_t *px = raw + size_t(idx) * size_t(p.pixelSize);
+            for (int i = 0; i < p.pixelSize; ++i) same = same && px[i] == p.refRaw[i];
+        }
+        diff = same ? 0 : 255;
+    } else if (op == 0 || p.refOpacity == 0) {
+        // LcmsColorSpace::differenceA, transparent branch
+        diff = int((100.0 / 255.0) * double(abs(op - p.refOpacity)) + 0.5);
+    } else {
+        // LcmsColorSpace::differenceA: cmsLabEncoded2Float + Euclidean with alpha
+        const uint16_t *l = lab + size_t(idx) * 4;
+        const double L1 = double(l[0]) / 655.35, L2 = double(p.refLab[0]) / 655.35;
+        const double a1 = double(l[1]) / 257.0 - 128.0, a2 = double(p.refLab[1]) / 257.0 - 128.0;
+        const double b1 = double(l[2]) / 257.0 - 128.0, b2 = double(p.refLab[2]) / 257.0 - 128.0;
+        const double dL = fabs(L1 - L2), da = fabs(a1 - a2), db = fabs(b1 - b2);
+        const double dAlpha = fabs(double(int(l[3]) - int(p.refLab[3]))) * (100.0 / 65535.0);
+        const double d = pow(dL * dL + da * da + db * db + dAlpha * dAlpha, 0.5);
+        diff = d > 255.0 ? 255 : int(d);
+    }
+
+    // KisColorSelectionPolicies (Hard / Soft / SelectAllUntilColor*)
+    int v;
+    if (!p.untilColor) {
+        if (p.softness == 0) {
+            v = diff <= p.threshold ? 255 : 0;
+        } else if (p.threshold == 0) {
+            v = 0;
+        } else if (diff < p.threshold) {
+            v = min(255, (p.threshold - diff) * 255 * 100 / (p.threshold * p.softness));
+        } else {
+            v = 0;
+        }
+    } else {
+        if (p.softness == 0) {
+            v = diff > p.threshold ? 255 : 0;
+        } else if (p.threshold == 0) {
+            v = 255;
+        } else if (diff < p.threshold) {
+            v = max(0, 255 - (p.threshold - diff) * 255 * 100 / (p.threshold * p.softness));
+        } else {
+            v = 255;
+        }
+    }
+    match[idx] = uint8_t(v);
+    reach[idx] = (x == p.seedX && y == p.seedY && v > 0) ? 1 : 0;
+}
+
 template <int FMT>
 __global__ void floodFillMatchMaskKernel(const uint8_t *src,
                                          uint8_t *match,
@@ -1325,6 +1390,69 @@ __global__ void floodFillBlockStepKernel(const uint8_t *match,
     }
 }
 
+__device__ __forceinline__ int ufFind(const int *parent, int i)
+{
+    int p = parent[i];
+    while (p != i) {
+        i = p;
+        p = parent[i];
+    }
+    return i;
+}
+
+__device__ __forceinline__ void ufUnite(int *parent, int a, int b)
+{
+    // Komura-style lock-free union: link the larger root under the smaller
+    while (true) {
+        a = ufFind(parent, a);
+        b = ufFind(parent, b);
+        if (a == b) return;
+        if (a < b) { const int t = a; a = b; b = t; }
+        const int old = atomicMin(&parent[a], b);
+        if (old == a) return;
+        a = old;
+    }
+}
+
+__global__ void ufInitKernel(const uint8_t *match, int *parent, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) parent[i] = match[i] ? i : -1;
+}
+
+__global__ void ufMergeKernel(const uint8_t *match, int *parent, int width, int height)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const int i = y * width + x;
+    if (!match[i]) return;
+    if (x > 0 && match[i - 1]) ufUnite(parent, i, i - 1);
+    if (y > 0 && match[i - width]) ufUnite(parent, i, i - width);
+}
+
+__global__ void ufSeedRootKernel(const uint8_t *match, const int *parent, int seed, int *seedRoot)
+{
+    *seedRoot = match[seed] ? ufFind(parent, seed) : -2;
+}
+
+__global__ void ufExtractKernel(const uint8_t *match, const int *parent, const int *seedRoot,
+                                uint8_t *outMask, int width, int height, int *d_bbox4)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const int i = y * width + x;
+    const uint8_t v = (match[i] && ufFind(parent, i) == *seedRoot) ? match[i] : 0;
+    outMask[i] = v;
+    if (v > 0) {
+        atomicMin(&d_bbox4[0], x);
+        atomicMin(&d_bbox4[1], y);
+        atomicMax(&d_bbox4[2], x);
+        atomicMax(&d_bbox4[3], y);
+    }
+}
+
 __global__ void floodFillFinalizeMaskKernel(const uint8_t *match,
                                             const uint8_t *reach,
                                             uint8_t *outMask,
@@ -1353,7 +1481,8 @@ __global__ void floodFillCompositeColorKernel(uint8_t *dst,
                                               int count,
                                               float4 fillC,
                                               float opacity,
-                                              int copyMode)
+                                              int copyMode,
+                                              int channelMask)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
@@ -1361,32 +1490,61 @@ __global__ void floodFillCompositeColorKernel(uint8_t *dst,
     if (m == 0) return;
 
     const float w = (float(m) * (1.0f / 255.0f)) * opacity;
-    if (copyMode) {
-        if (w >= 0.9999f) {
-            storeRawPx<FMT>(dst, idx, fillC);
-        } else {
-            const float4 d = loadRawPx<FMT>(dst, idx);
-            storeRawPx<FMT>(dst, idx, make_float4(d.x + (fillC.x - d.x) * w,
-                                                  d.y + (fillC.y - d.y) * w,
-                                                  d.z + (fillC.z - d.z) * w,
-                                                  d.w + (fillC.w - d.w) * w));
+    float4 d = loadRawPx<FMT>(dst, idx);
+    const bool allChannels = channelMask == 0x0F;
+    const bool locked = (channelMask & 8) == 0;
+    // KoCompositeOpBase: with some channels disabled, a transparent
+    // destination is cleared first
+    if (!allChannels && d.w <= 0.0f) d = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 out = d;
+
+    if (copyMode) {                                   // KoCompositeOpCopy2 (src alpha = fill alpha)
+        const float sa = clamp01f(fillC.w);
+        const float da = clamp01f(d.w);
+        const float op = clamp01f(w);
+        float newA = da;
+        if (op >= 0.9999f) {
+            if (!locked || sa > 0.0f) {
+                out.x = fillC.x; out.y = fillC.y; out.z = fillC.z;
+            }
+            newA = sa;
+        } else if (!locked || sa > 0.0f) {
+            newA = da + (sa - da) * op;
+            if (newA > 0.0f) {
+                const float inv = 1.0f / newA;
+                out.x = (d.x * da + (fillC.x * sa - d.x * da) * op) * inv;
+                out.y = (d.y * da + (fillC.y * sa - d.y * da) * op) * inv;
+                out.z = (d.z * da + (fillC.z * sa - d.z * da) * op) * inv;
+            }
         }
-    } else {
+        if (!locked) out.w = newA;
+    } else {                                          // Over
         const float sa = clamp01f(fillC.w * w);
         if (sa <= 0.0f) return;
-        const float4 d = loadRawPx<FMT>(dst, idx);
         const float da = clamp01f(d.w);
-        const float outA = sa + da * (1.0f - sa);
-        float4 out = make_float4(0.0f, 0.0f, 0.0f, outA);
-        if (outA > 1e-6f) {
-            const float invOutA = 1.0f / outA;
-            const float dKeep = da * (1.0f - sa);
-            out.x = (fillC.x * sa + d.x * dKeep) * invOutA;
-            out.y = (fillC.y * sa + d.y * dKeep) * invOutA;
-            out.z = (fillC.z * sa + d.z * dKeep) * invOutA;
+        if (locked) {
+            if (da > 0.0f) {                          // colour only, alpha kept
+                out.x = d.x + (fillC.x - d.x) * sa;
+                out.y = d.y + (fillC.y - d.y) * sa;
+                out.z = d.z + (fillC.z - d.z) * sa;
+            }
+        } else {
+            const float outA = sa + da * (1.0f - sa);
+            if (outA > 1e-6f) {
+                const float invOutA = 1.0f / outA;
+                const float dKeep = da * (1.0f - sa);
+                out.x = (fillC.x * sa + d.x * dKeep) * invOutA;
+                out.y = (fillC.y * sa + d.y * dKeep) * invOutA;
+                out.z = (fillC.z * sa + d.z * dKeep) * invOutA;
+            }
+            out.w = outA;
         }
-        storeRawPx<FMT>(dst, idx, out);
     }
+    // disabled colour channels keep the destination's value
+    if (!(channelMask & 1)) out.x = d.x;
+    if (!(channelMask & 2)) out.y = d.y;
+    if (!(channelMask & 4)) out.z = d.z;
+    storeRawPx<FMT>(dst, idx, out);
 }
 
 } // namespace
@@ -1715,6 +1873,38 @@ void launchHistogram(const uint8_t *d_pixels,
     }
 }
 
+void launchFloodFillUnionFind(const uint8_t *d_match,
+                              int *d_parent,
+                              uint8_t *d_outMask,
+                              int width,
+                              int height,
+                              int seedIndex,
+                              int *d_seedRoot,
+                              int *d_bbox4,
+                              cudaStream_t stream)
+{
+    const int n = width * height;
+    ufInitKernel<<<(n + 255) / 256, 256, 0, stream>>>(d_match, d_parent, n);
+    const dim3 block(16, 16, 1);
+    const dim3 grid((width + 15) / 16, (height + 15) / 16, 1);
+    ufMergeKernel<<<grid, block, 0, stream>>>(d_match, d_parent, width, height);
+    ufSeedRootKernel<<<1, 1, 0, stream>>>(d_match, d_parent, seedIndex, d_seedRoot);
+    ufExtractKernel<<<grid, block, 0, stream>>>(d_match, d_parent, d_seedRoot, d_outMask, width, height, d_bbox4);
+}
+
+void launchFloodFillMatchLab(const uint8_t *d_raw,
+                             const uint16_t *d_lab,
+                             const uint8_t *d_opacity,
+                             uint8_t *d_match,
+                             uint8_t *d_reach,
+                             const GpuFloodFillLabParams &params,
+                             cudaStream_t stream)
+{
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.width + 15) / 16, (params.height + 15) / 16, 1);
+    floodFillMatchLabKernel<<<grid, block, 0, stream>>>(d_raw, d_lab, d_opacity, d_match, d_reach, params);
+}
+
 void launchFloodFillMatchMask(const uint8_t *d_src,
                               uint8_t *d_match,
                               uint8_t *d_reach,
@@ -1767,17 +1957,18 @@ void launchFloodFillCompositeColor(uint8_t *d_dst,
                                    const float fillRgba[4],
                                    float opacity,
                                    int copyMode,
-                                   cudaStream_t stream)
+                                   cudaStream_t stream,
+                                   int channelMask)
 {
     if (count <= 0) return;
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     const float4 fc = make_float4(fillRgba[0], fillRgba[1], fillRgba[2], fillRgba[3]);
     switch (colorFmt) {
-    case FmtBGRA8:   floodFillCompositeColorKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
-    case FmtBGRA16:  floodFillCompositeColorKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
-    case FmtRGBA16F: floodFillCompositeColorKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
-    case FmtRGBA32F: floodFillCompositeColorKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode); break;
+    case FmtBGRA8:   floodFillCompositeColorKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
+    case FmtBGRA16:  floodFillCompositeColorKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
+    case FmtRGBA16F: floodFillCompositeColorKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
+    case FmtRGBA32F: floodFillCompositeColorKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
     default: break;
     }
 }

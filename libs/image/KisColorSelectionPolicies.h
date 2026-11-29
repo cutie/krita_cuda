@@ -63,6 +63,11 @@ public:
     {
         HashKeyType key = *reinterpret_cast<const HashKeyType*>(colorPtr);
 
+        // runs of one colour are the common case: skip the hash for them
+        if (m_hasLast && key == m_lastKey) {
+            return m_lastResult;
+        }
+
         quint8 result;
 
         typename HashType::iterator it = m_differences.find(key);
@@ -74,6 +79,9 @@ public:
             m_differences.insert(key, result);
         }
 
+        m_hasLast = true;
+        m_lastKey = key;
+        m_lastResult = result;
         return result;
     }
 
@@ -82,6 +90,9 @@ protected:
     using HashType = QHash<HashKeyType, quint8>;
 
     mutable HashType m_differences;
+    mutable bool m_hasLast = false;
+    mutable HashKeyType m_lastKey {};
+    mutable quint8 m_lastResult = 0;
 };
 
 class SlowColorOrTransparentDifferencePolicy : public SlowDifferencePolicy

@@ -552,6 +552,24 @@ void KisOpenGLImageTextures::setChannelFlags(const QBitArray &channelFlags)
 void KisOpenGLImageTextures::setProofingConfig(KisProofingConfigurationSP proofingConfig)
 {
     m_updateInfoBuilder.setProofingConfig(proofingConfig);
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    // the GPU presenter's LUT carries the proofing transform: rebuild it
+    // (milliseconds) instead of falling back to the per-tile CPU path
+    if (m_initialized && m_gpuPresenter) {
+        const bool swapped = m_gpuPresentActive &&
+            m_gpuPresenter->updateProofing(m_image->projection()->colorSpace(),
+                                           m_updateInfoBuilder.destinationColorSpace(),
+                                           m_renderingIntent, m_conversionFlags,
+                                           m_updateInfoBuilder.proofingConfig().data());
+        if (!swapped) setupGpuPresenter();
+    }
+#endif
+}
+
+bool KisOpenGLImageTextures::softProofingActive() const
+{
+    KisProofingConfigurationSP proofing = m_updateInfoBuilder.proofingConfig();
+    return proofing && proofing->displayFlags.testFlag(KoColorConversionTransformation::SoftProofing);
 }
 
 void KisOpenGLImageTextures::getTextureSize(KisGLTexturesInfo *texturesInfo)
@@ -950,7 +968,8 @@ void KisOpenGLImageTextures::setupGpuPresenter()
                                                    m_texturesInfo.internalFormat,
                                                    m_texturesInfo.width,
                                                    m_texturesInfo.height,
-                                                   m_tileMipmapLevels);
+                                                   m_tileMipmapLevels,
+                                                   m_updateInfoBuilder.proofingConfig().data());
     if (KisGpuProfiler::enabled()) {
         KisGpuProfiler::log("GL_SETUP active=%d lut=%d tex=%dx%d mips=%d fmt=0x%x imgCs=%s dstCs=%s",
                             m_gpuPresentActive ? 1 : 0,
@@ -965,6 +984,28 @@ void KisOpenGLImageTextures::setupGpuPresenter()
 #endif
 }
 
+bool KisOpenGLImageTextures::presentFromCpuProjection(const QRect &rect, bool generateMips)
+{
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (!m_image || !m_gpuPresentActive || !m_gpuPresenter) return false;
+    KisPaintDeviceSP projection = m_image->projection();
+    const QRect rc = rect & m_image->bounds();
+    if (!projection || rc.isEmpty()) return false;
+    // A scratch upload, never marked as the GPU-valid projection: the CPU
+    // projection stays the source of truth (no flush-back later).
+    if (!m_cpuProjectionUpload || m_cpuProjectionUpload->format() != kisGpuFormatFromColorSpace(projection->colorSpace())) {
+        m_cpuProjectionUpload.reset(new KisGpuLayerMirror(projection->colorSpace()));
+    }
+    m_cpuProjectionUpload->invalidateFromCpu(rc);       // always re-read: the CPU projection may have changed
+    if (!m_cpuProjectionUpload->ensureGpuValid(projection, rc)) return false;
+    return presentFromGpuProjection(*m_cpuProjectionUpload, rc, projection->defaultPixel().data(), generateMips);
+#else
+    Q_UNUSED(rect);
+    Q_UNUSED(generateMips);
+    return false;
+#endif
+}
+
 bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &projection,
                                                       const QRect &dirtyImageRect,
                                                       const quint8 *defaultPixel,
@@ -974,8 +1015,8 @@ bool KisOpenGLImageTextures::presentFromGpuProjection(const KisGpuLayerMirror &p
     if (!m_initialized || !m_gpuPresentActive || !m_gpuPresenter || m_textureTiles.isEmpty()) return false;
     if (m_channelFlagsActive) return false;
 
-    KisProofingConfigurationSP proofing = m_updateInfoBuilder.proofingConfig();
-    if (proofing && proofing->displayFlags.testFlag(KoColorConversionTransformation::SoftProofing)) return false;
+    // the presenter's LUT must carry the current proofing state
+    if (softProofingActive() != m_gpuPresenter->isProofing()) return false;
     if (m_image && m_image->currentLevelOfDetail() > 0) return false;
 
     const QRect bounds = m_storedImageBounds;

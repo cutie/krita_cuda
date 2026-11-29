@@ -101,6 +101,11 @@ KisPaintDeviceList KisLayerStyleFilterProjectionPlane::getLodCapableDevices() co
     return m_d->projection.getLodCapableDevices();
 }
 
+QVector<KisMultipleProjection::Plane> KisLayerStyleFilterProjectionPlane::renderedPlanes() const
+{
+    return m_d->projection.planes();
+}
+
 bool KisLayerStyleFilterProjectionPlane::isEmpty() const
 {
     return m_d->projection.isEmpty();

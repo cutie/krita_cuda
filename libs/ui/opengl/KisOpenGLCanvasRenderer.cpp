@@ -1147,6 +1147,11 @@ KisUpdateInfoSP KisOpenGLCanvasRenderer::startUpdateCanvasProjection(const QRect
         if (img && KisGpuStrokeSession::validProjectionMirror(img, rc) != nullptr) {
             return new KisGpuCanvasUpdateInfo(rc);
         }
+        // Soft proofing: the per-tile LCMS proofing transform on the CPU is
+        // what made proofing slow; the presenter's LUT does it on the GPU.
+        if (img && d->openGLImageTextures->softProofingActive()) {
+            return new KisGpuCanvasUpdateInfo(rc);
+        }
     }
 #endif
     return d->openGLImageTextures->updateCache(rc, d->openGLImageTextures->image());
@@ -1170,7 +1175,10 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
         const KoColor defColor = (img && img->projection()) ? img->projection()->defaultPixel() : KoColor();
         const quint8 *defPx = (img && img->projection()) ? defColor.data() : nullptr;
         const bool needMips = (coordinatesConverter()->effectiveZoom() < 0.999);
-        if (!mirror || !d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx, needMips)) {
+        const bool presented = mirror
+            ? d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx, needMips)
+            : d->openGLImageTextures->presentFromCpuProjection(rc, needMips);
+        if (!presented) {
             if (prof) {
                 KisGpuProfiler::log("CANVAS_UPDATE_FALLBACK reason=%s rect=%dx%d gpuActive=%d",
                                     !mirror ? "no_valid_mirror" : "present_failed",

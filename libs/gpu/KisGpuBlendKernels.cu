@@ -77,44 +77,76 @@ __device__ __forceinline__ void storePx(uint8_t *tile, int idx, float4 c)
     }
 }
 
-// Krita Rec.709 HSY lightness & saturation helpers (matching KoColorSpaceMaths.h HSYType)
-__device__ __forceinline__ float getLightnessHSY(float r, float g, float b)
+// HSX helpers, a port of KoColorSpaceMaths.h (HSYType / HSLType / HSVType,
+// ToneMapping, addLightness, setSaturation). hsx: 0 = HSY, 1 = HSL, 2 = HSV.
+enum { HSX_Y = 0, HSX_L = 1, HSX_V = 2 };
+constexpr float FLT_EPS = 1.1920929e-07f;
+
+__device__ __forceinline__ float hsxLightness(int hsx, float r, float g, float b)
 {
+    if (hsx == HSX_L) return (fmaxf(r, fmaxf(g, b)) + fminf(r, fminf(g, b))) * 0.5f;
+    if (hsx == HSX_V) return fmaxf(r, fmaxf(g, b));
     return 0.299f * r + 0.587f * g + 0.114f * b;
 }
 
-__device__ __forceinline__ float getSatHSY(float r, float g, float b)
+__device__ __forceinline__ float hsxSaturation(int hsx, float r, float g, float b)
 {
-    return fmaxf(r, fmaxf(g, b)) - fminf(r, fminf(g, b));
+    const float mx = fmaxf(r, fmaxf(g, b));
+    const float mn = fminf(r, fminf(g, b));
+    if (hsx == HSX_L) {
+        const float div = 1.0f - fabsf((mx + mn) - 1.0f);
+        return div > FLT_EPS ? (mx - mn) / div : 0.0f;
+    }
+    if (hsx == HSX_V) return mx > FLT_EPS ? (mx - mn) / mx : 0.0f;
+    return mx - mn;
 }
 
-__device__ __forceinline__ void clipColorHSY(float &r, float &g, float &b)
+__device__ __forceinline__ void hsxToneMap(int hsx, float &r, float &g, float &b)
 {
-    const float lum = getLightnessHSY(r, g, b);
+    const float l = hsxLightness(hsx, r, g, b);
     const float n = fminf(r, fminf(g, b));
     const float x = fmaxf(r, fmaxf(g, b));
-    if (n < 0.0f && (lum - n) > 1e-6f) {
-        const float k = lum / (lum - n);
-        r = lum + (r - lum) * k;
-        g = lum + (g - lum) * k;
-        b = lum + (b - lum) * k;
+    if (n < 0.0f) {
+        const float stretch = l - n;
+        if (fabsf(l) < 1e-5f || stretch < FLT_EPS) {
+            r = g = b = 0.0f;
+        } else {
+            const float iln = 1.0f / stretch;
+            r = l + ((r - l) * l) * iln;
+            g = l + ((g - l) * l) * iln;
+            b = l + ((b - l) * l) * iln;
+        }
     }
-    if (x > 1.0f && (x - lum) > 1e-6f) {
-        const float k = (1.0f - lum) / (x - lum);
-        r = lum + (r - lum) * k;
-        g = lum + (g - lum) * k;
-        b = lum + (b - lum) * k;
+    if (x > 1.0f) {
+        const float stretch = x - l;
+        if (l > 1.0f || stretch < FLT_EPS) {
+            if (hsx == HSX_V) {          // lightness is not an average: clip
+                r = fminf(r, 1.0f); g = fminf(g, 1.0f); b = fminf(b, 1.0f);
+            } else {
+                r = g = b = 1.0f;
+            }
+        } else {
+            const float il = 1.0f - l;
+            const float ixl = 1.0f / stretch;
+            r = l + ((r - l) * il) * ixl;
+            g = l + ((g - l) * il) * ixl;
+            b = l + ((b - l) * il) * ixl;
+        }
     }
 }
 
-__device__ __forceinline__ void setLightnessHSY(float &r, float &g, float &b, float lum)
+__device__ __forceinline__ void hsxSetLightness(int hsx, float &r, float &g, float &b, float light)
 {
-    const float d = lum - getLightnessHSY(r, g, b);
+    const float d = light - hsxLightness(hsx, r, g, b);
     r += d;
     g += d;
     b += d;
-    clipColorHSY(r, g, b);
+    hsxToneMap(hsx, r, g, b);
 }
+
+__device__ __forceinline__ float getLightnessHSY(float r, float g, float b) { return hsxLightness(HSX_Y, r, g, b); }
+__device__ __forceinline__ float getSatHSY(float r, float g, float b) { return hsxSaturation(HSX_Y, r, g, b); }
+__device__ __forceinline__ void setLightnessHSY(float &r, float &g, float &b, float lum) { hsxSetLightness(HSX_Y, r, g, b, lum); }
 
 __device__ __forceinline__ void setSatComp(float &minC, float &midC, float &maxC, float sat)
 {
@@ -179,19 +211,24 @@ __device__ __forceinline__ float composeSeparableChannel(int mode, float s, floa
         return clamp01(dc + 2.0f * sc - 1.0f);
     case BlendPinLight:
         return fmaxf(2.0f * sc - 1.0f, fminf(dc, 2.0f * sc));
-    case BlendHardMix:
-        return (sc + dc > 1.0f) ? 1.0f : 0.0f;
+    case BlendHardMix:                             // src + dst > unit, exactly at 8/16 bit
+        return (sc + dc > 1.0f + 1e-6f) ? 1.0f : 0.0f;
+    case BlendHardMixSofter:                       // clampToSDR(3d - 2(1 - s))
+        return clamp01(3.0f * dc - 2.0f * (1.0f - sc));
     case BlendAdd:
         return isFloatFmt ? (s + d) : clamp01(sc + dc);
-    case BlendColorDodge:
-        if (sc >= 1.0f - 1e-6f) return (dc <= 1e-6f) ? 0.0f : 1.0f;
-        return isFloatFmt ? fmaxf(0.0f, d / (1.0f - sc)) : clamp01(dc / (1.0f - sc));
+    case BlendColorDodge:                          // SDR clamp policy for every format
+        if (sc >= 1.0f) return (d <= 0.0f) ? 0.0f : 1.0f;
+        return clamp01(d / (1.0f - sc));
+    case BlendColorDodgeHDR:                       // float only: unclamped
+        if (sc >= 1.0f) return (d <= 0.0f) ? 0.0f : 1.0f;
+        return d / (1.0f - sc);
     case BlendColorBurn:
         if (dc >= 1.0f - 1e-6f) return 1.0f;
         if (sc <= 1e-6f) return 0.0f;
         return 1.0f - clamp01((1.0f - dc) / sc);
     case BlendLinearBurn:
-        return isFloatFmt ? (sc + d - 1.0f) : clamp01(sc + dc - 1.0f);
+        return isFloatFmt ? fmaxf(0.0f, sc + d - 1.0f) : clamp01(sc + dc - 1.0f);   // HDR policy: floor at 0
     case BlendDarken:
         return fminf(s, d);
     case BlendLighten:
@@ -210,8 +247,8 @@ __device__ __forceinline__ float composeSeparableChannel(int mode, float s, floa
         return clamp01(dc + sc - 0.5f);
     case BlendGrainExtract:
         return clamp01(dc - sc + 0.5f);
-    case BlendInverseSubtract:
-        return isFloatFmt ? fmaxf(0.0f, s - d) : clamp01(sc - dc);
+    case BlendInverseSubtract:                     // d - (1 - s)
+        return isFloatFmt ? (d - (1.0f - sc)) : clamp01(dc - (1.0f - sc));
     case BlendAllanon:
         return clamp01(0.5f * (sc + dc));
     case BlendGammaDark:
@@ -235,35 +272,53 @@ __device__ __forceinline__ void composeRgbChannels(int mode, float sr, float sg,
                                                    float dr, float dg, float db,
                                                    float &or_, float &og, float &ob, bool isFloatFmt)
 {
-    if (mode >= BlendColor && mode <= BlendTangentNormalmap) {
+    if (isNonSeparableBlend(mode)) {
         float r = clamp01(dr), g = clamp01(dg), b = clamp01(db);
         const float sR = clamp01(sr), sG = clamp01(sg), sB = clamp01(sb);
+        // Color / Hue / Saturation / Lightness, in HSY, HSL or HSV
+        int op = -1, hsx = HSX_Y;
         switch (mode) {
-        case BlendColor: {
-            const float lum = getLightnessHSY(r, g, b);
+        case BlendColor: op = 0; break;
+        case BlendHue: op = 1; break;
+        case BlendSaturation: op = 2; break;
+        case BlendLuminosity: op = 3; break;
+        case BlendColorHSL: op = 0; hsx = HSX_L; break;
+        case BlendHueHSL: op = 1; hsx = HSX_L; break;
+        case BlendSaturationHSL: op = 2; hsx = HSX_L; break;
+        case BlendLightnessHSL: op = 3; hsx = HSX_L; break;
+        case BlendColorHSV: op = 0; hsx = HSX_V; break;
+        case BlendHueHSV: op = 1; hsx = HSX_V; break;
+        case BlendSaturationHSV: op = 2; hsx = HSX_V; break;
+        case BlendValueHSV: op = 3; hsx = HSX_V; break;
+        default: break;
+        }
+        switch (op) {
+        case 0: {
+            const float lum = hsxLightness(hsx, r, g, b);
             r = sR; g = sG; b = sB;
-            setLightnessHSY(r, g, b, lum);
+            hsxSetLightness(hsx, r, g, b, lum);
             break;
         }
-        case BlendHue: {
-            const float sat = getSatHSY(r, g, b);
-            const float lum = getLightnessHSY(r, g, b);
+        case 1: {
+            const float sat = hsxSaturation(hsx, r, g, b);
+            const float lum = hsxLightness(hsx, r, g, b);
             r = sR; g = sG; b = sB;
+            setSaturationHSY(r, g, b, sat);       // setSaturation is HSX-independent
+            hsxSetLightness(hsx, r, g, b, lum);
+            break;
+        }
+        case 2: {
+            const float sat = hsxSaturation(hsx, sR, sG, sB);
+            const float lum = hsxLightness(hsx, r, g, b);
             setSaturationHSY(r, g, b, sat);
-            setLightnessHSY(r, g, b, lum);
+            hsxSetLightness(hsx, r, g, b, lum);
             break;
         }
-        case BlendSaturation: {
-            const float sat = getSatHSY(sR, sG, sB);
-            const float lum = getLightnessHSY(r, g, b);
-            setSaturationHSY(r, g, b, sat);
-            setLightnessHSY(r, g, b, lum);
+        case 3:
+            hsxSetLightness(hsx, r, g, b, hsxLightness(hsx, sR, sG, sB));
             break;
-        }
-        case BlendLuminosity: {
-            setLightnessHSY(r, g, b, getLightnessHSY(sR, sG, sB));
-            break;
-        }
+        default:
+        switch (mode) {
         case BlendTint: {
             const float light = getLightnessHSY(r, g, b);
             const float invL = 1.0f - light;
@@ -292,6 +347,7 @@ __device__ __forceinline__ void composeRgbChannels(int mode, float sr, float sg,
         }
         default:
             break;
+        }
         }
         or_ = fmaxf(0.0f, r);
         og = fmaxf(0.0f, g);
@@ -348,19 +404,70 @@ __device__ __forceinline__ void applyGeneralBlend(int mode,
                                                   bool isFloatFmt,
                                                   float4 &dst)
 {
-    if (mode == BlendCopy) {
-        const float w = clamp01(maskAlpha * opacity);
-        if (w <= 0.0f) return;
-        if (channelMask & 1u) dst.x = lerpF(dst.x, src.x, w);
-        if (channelMask & 2u) dst.y = lerpF(dst.y, src.y, w);
-        if (channelMask & 4u) dst.z = lerpF(dst.z, src.z, w);
-        if (channelMask & 8u) dst.w = lerpF(dst.w, src.w, w);
+    // KoCompositeOpBase::genericComposite: with some channels disabled, a
+    // fully transparent destination is cleared first, so disabled channels
+    // don't keep a stale colour. (Erase and Alpha Darken don't use it.)
+    if (channelMask != CHANNEL_MASK_ALL && dst.w <= 0.0f && mode != BlendErase && mode != BlendAlphaDarken) {
+        dst = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    if (mode == BlendAlphaDarken) {
+        // As a layer / merge mode: KoCompositeOpAlphaDarken with flow 1 and
+        // average opacity = opacity; ignores channel flags like stock.
+        applyAlphaDarken(src, maskAlpha, opacity, 1.0f, opacity, 1, dst);
+        return;
+    }
+
+    if (mode == BlendCopy) {                       // KoCompositeOpCopy2
+        const bool locked = (channelMask & 8u) == 0u;
+        const float op = clamp01(maskAlpha * opacity);
+        const float sa = clamp01(src.w);
+        const float da = clamp01(dst.w);
+        if (op <= 0.0f) return;
+        float newA;
+        if (op >= 1.0f) {
+            if (!locked || sa > 0.0f) {
+                if (channelMask & 1u) dst.x = src.x;
+                if (channelMask & 2u) dst.y = src.y;
+                if (channelMask & 4u) dst.z = src.z;
+            }
+            newA = sa;
+        } else if (!locked || sa > 0.0f) {
+            newA = lerpF(da, sa, op);
+            if (newA <= 0.0f) {
+                if (!locked) dst.w = 0.0f;
+                return;
+            }
+            const float inv = 1.0f / newA;
+            if (channelMask & 1u) dst.x = lerpF(dst.x * da, src.x * sa, op) * inv;
+            if (channelMask & 2u) dst.y = lerpF(dst.y * da, src.y * sa, op) * inv;
+            if (channelMask & 4u) dst.z = lerpF(dst.z * da, src.z * sa, op) * inv;
+        } else {
+            newA = 0.0f;
+        }
+        if (!locked) dst.w = newA;
+        return;
+    }
+
+    if (mode == BlendLuminositySAI) {              // KoCompositeOpGenericSCAlpha + cfAdditionSAI
+        const bool locked = (channelMask & 8u) == 0u;
+        const float sa = clamp01(src.w * maskAlpha * opacity);
+        const float da = clamp01(dst.w);
+        const float newA = locked ? da : (sa + da - sa * da);
+        if (newA > 0.0f) {
+            if (channelMask & 1u) dst.x = isFloatFmt ? dst.x + src.x * sa : clamp01(dst.x + src.x * sa);
+            if (channelMask & 2u) dst.y = isFloatFmt ? dst.y + src.y * sa : clamp01(dst.y + src.y * sa);
+            if (channelMask & 4u) dst.z = isFloatFmt ? dst.z + src.z * sa : clamp01(dst.z + src.z * sa);
+        }
+        if (!locked) dst.w = newA;
         return;
     }
 
     if (mode == BlendErase) {
         const float eraseA = clamp01(src.w * maskAlpha * opacity);
-        if (eraseA > 0.0f && (channelMask & 8u)) {
+        // Like KoCompositeOpErase, ignore the channel mask: erasing wins over
+        // alpha lock (layer or global), otherwise it silently does nothing.
+        if (eraseA > 0.0f) {
             dst.w *= (1.0f - eraseA);
         }
         return;
@@ -389,20 +496,17 @@ __device__ __forceinline__ void applyGeneralBlend(int mode,
         return;
     }
 
-    if (mode == BlendDestinationAtop) {
-        const float sa = clamp01(src.w * maskAlpha * opacity);
+    if (mode == BlendDestinationAtop) {            // KoCompositeOpDestinationAtop
+        // Colour follows the raw source alpha (not mask/opacity); alpha is
+        // the applied source alpha.
         const float da = clamp01(dst.w);
-        if (sa <= 1e-7f) {
-            if (channelMask & 8u) dst.w = 0.0f;
-            return;
+        if (src.w > 0.0f) {
+            const float t = da > 0.0f ? da : 0.0f;    // da == 0: plain copy of src
+            if (channelMask & 1u) dst.x = lerpF(src.x, dst.x, t);
+            if (channelMask & 2u) dst.y = lerpF(src.y, dst.y, t);
+            if (channelMask & 4u) dst.z = lerpF(src.z, dst.z, t);
         }
-        const float invSa = 1.0f / sa;
-        const float dKeep = da * sa;
-        const float sKeep = sa * (1.0f - da);
-        if (channelMask & 1u) dst.x = (dst.x * dKeep + src.x * sKeep) * invSa;
-        if (channelMask & 2u) dst.y = (dst.y * dKeep + src.y * sKeep) * invSa;
-        if (channelMask & 4u) dst.z = (dst.z * dKeep + src.z * sKeep) * invSa;
-        if (channelMask & 8u) dst.w = sa;
+        if (channelMask & 8u) dst.w = clamp01(src.w * maskAlpha * opacity);
         return;
     }
 
@@ -687,7 +791,7 @@ __device__ __forceinline__ bool evalDabSample(const GpuDabParams &p, int px, int
             const int off = ly * p.uploadedW + lx;
             outColor = loadPx<FMT>(p.d_uploadedDab, off);
             outMask = p.d_uploadedMaskU8 ? (float(p.d_uploadedMaskU8[off]) * (1.0f / 255.0f)) : 1.0f;
-            hit = (outColor.w * outMask) > 0.0f;
+            hit = p.uploadedCoversRect || (outColor.w * outMask) > 0.0f;
         }
     }
 
@@ -768,7 +872,7 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
                     if (p.indirectBlendMode == BlendAlphaDarken) {
                         applyAlphaDarken(mSrc, dabMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, mPx);
                     } else {
-                        applyGeneralBlend(p.indirectBlendMode, mSrc, dabMask, p.dabOpacity * p.dabFlow, CHANNEL_MASK_ALL, false, mPx);
+                        applyGeneralBlend(p.indirectBlendMode, mSrc, dabMask, p.dabOpacity /* stock: only Alpha Darken reads flow */, CHANNEL_MASK_ALL, false, mPx);
                     }
                     maskBrushVal = clamp01(mPx.w);
                     job.maskingBrushTile[idx] = static_cast<uint8_t>(__float2uint_rn(maskBrushVal * 255.0f));
@@ -776,7 +880,7 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
                     if (p.indirectBlendMode == BlendAlphaDarken) {
                         applyAlphaDarken(dabCol, dabMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, indPx);
                     } else {
-                        applyGeneralBlend(p.indirectBlendMode, dabCol, dabMask, p.dabOpacity * p.dabFlow, CHANNEL_MASK_ALL, isFloatFmt, indPx);
+                        applyGeneralBlend(p.indirectBlendMode, dabCol, dabMask, p.dabOpacity /* stock: only Alpha Darken reads flow */, CHANNEL_MASK_ALL, isFloatFmt, indPx);
                     }
                     storePx<FMT>(job.indirectTile, idx, indPx);
                 }
@@ -797,7 +901,7 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
                 if (p.strokeBlendMode == BlendAlphaDarken) {
                     applyAlphaDarken(dabCol, effMask, p.dabOpacity, p.dabFlow, p.averageOpacity, p.creamyAlphaDarken, activePx);
                 } else {
-                    applyGeneralBlend(p.strokeBlendMode, dabCol, effMask, p.dabOpacity * p.dabFlow, p.strokeChannelMask, isFloatFmt, activePx);
+                    applyGeneralBlend(p.strokeBlendMode, dabCol, effMask, p.dabOpacity /* stock: only Alpha Darken reads flow */, p.strokeChannelMask, isFloatFmt, activePx);
                 }
                 storePx<FMT>(job.activeTile, idx, activePx);
                 layerEffectivePx = activePx;
@@ -806,26 +910,43 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
     }
 
     if (job.projTile != nullptr) {
+        if (job.onionTile != nullptr) {
+            // stock: onion skins go Behind inside the layer's projection, then
+            // the layer's masks, opacity and blend mode apply once
+            applyGeneralBlend(BlendBehind, loadPx<FMT>(job.onionTile, idx), 1.0f, 1.0f, CHANNEL_MASK_ALL,
+                              isFloatFmt, layerEffectivePx);
+        }
         if (job.layerTransMask != nullptr) {
             layerEffectivePx.w *= float(job.layerTransMask[idx]) * (1.0f / 255.0f);
         }
 
-        float4 projPx = job.belowTile
+        // levels[0] = image backdrop; levels[k] = backdrop inside the k-th
+        // isolated ancestor group (its lower siblings over transparency)
+        float4 levels[MAX_GROUP_DEPTH + 1];
+        levels[0] = job.belowTile
             ? loadPx<FMT>(job.belowTile, idx)
             : make_float4(p.defaultBgPixel[0], p.defaultBgPixel[1], p.defaultBgPixel[2], p.defaultBgPixel[3]);
+        int top = 0;
+        for (int l = 0; l < job.numGroupLevels; ++l) {
+            levels[++top] = job.groupBelow[l] ? loadPx<FMT>(job.groupBelow[l], idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
 
-        applyGeneralBlend(p.layerBlendMode, layerEffectivePx, 1.0f, p.layerOpacity, p.layerChannelMask, isFloatFmt, projPx);
+        applyGeneralBlend(p.layerBlendMode, layerEffectivePx, 1.0f, p.layerOpacity, p.layerChannelMask, isFloatFmt, levels[top]);
 
         for (int i = 0; i < job.numAboveLayers; ++i) {
             const GpuAboveLayerRef &ab = job.above[i];
-            if (ab.tile != nullptr) {
-                float4 abPx = loadPx<FMT>(ab.tile, idx);
-                const float tm = ab.transMask ? (float(ab.transMask[idx]) * (1.0f / 255.0f)) : 1.0f;
-                applyGeneralBlend(ab.blendMode, abPx, tm, ab.opacity, ab.channelMask, isFloatFmt, projPx);
+            const float tm = ab.transMask ? (float(ab.transMask[idx]) * (1.0f / 255.0f)) : 1.0f;
+            if (ab.isPop) {
+                if (top > 0) {
+                    applyGeneralBlend(ab.blendMode, levels[top], tm, ab.opacity, ab.channelMask, isFloatFmt, levels[top - 1]);
+                    --top;
+                }
+            } else if (ab.tile != nullptr) {
+                applyGeneralBlend(ab.blendMode, loadPx<FMT>(ab.tile, idx), tm, ab.opacity, ab.channelMask, isFloatFmt, levels[top]);
             }
         }
 
-        storePx<FMT>(job.projTile, idx, projPx);
+        storePx<FMT>(job.projTile, idx, levels[0]);
     }
 }
 
@@ -910,28 +1031,46 @@ __global__ void colorSmudgeCarryUpdateKernel(float4 *carryBuf,
         }
     }
 
-    float4 carry = carryBuf[off];
-    // Blend picked-up canvas color with carry buffer according to smudgeRate
-    carry.x = lerpF(canvasPx.x, carry.x, sp.smudgeRate);
-    carry.y = lerpF(canvasPx.y, carry.y, sp.smudgeRate);
-    carry.z = lerpF(canvasPx.z, carry.z, sp.smudgeRate);
-    carry.w = sp.smearAlpha ? lerpF(canvasPx.w, carry.w, sp.smudgeRate) : fmaxf(canvasPx.w, carry.w);
-
-    // Mix foreground paintColor according to colorRate
-    if (sp.colorRate > 0.0f) {
-        carry.x = lerpF(carry.x, sp.paintColor[0], sp.colorRate);
-        carry.y = lerpF(carry.y, sp.paintColor[1], sp.colorRate);
-        carry.z = lerpF(carry.z, sp.paintColor[2], sp.colorRate);
-        carry.w = fmaxf(carry.w, sp.colorRate * sp.paintColor[3]);
+    // Stock KisColorSmudgeStrategyBase::blendBrush (new engine, mask strategy):
+    // every dab starts from the canvas under it; nothing carries over.
+    (void)carryBuf;      // unused: stock has no carry between dabs
+    auto fetch = [&](int x, int y) -> float4 {
+        const int c = (x >> 8) - tableOriginCol;
+        const int r = (y >> 8) - tableOriginRow;
+        if (c < 0 || r < 0 || c >= tableCols || r >= tableRows) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const uint8_t *t = srcTiles[r * tableCols + c];
+        if (!t) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return loadPx<FMT>(t, (y & (MACRO_TILE_DIM - 1)) * MACRO_TILE_DIM + (x & (MACRO_TILE_DIM - 1)));
+    };
+    constexpr bool isFloatFmt = (FMT == FmtRGBA16F || FMT == FmtRGBA32F);
+    const int smearOp = sp.smearAlpha ? BlendCopy : BlendOver;
+    float4 blend = fetch(dstX, dstY);
+    if (!sp.isDulling) {
+        // smearing: the previous dab's area over this one at smudgeRate * opacity
+        applyGeneralBlend(smearOp, canvasPx, 1.0f, sp.smudgeRate * sp.opacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
+    } else {
+        // dulling: towards the previous dab's centre colour at 0.8 * smudgeRate * opacity
+        applyGeneralBlend(smearOp, fetch(sp.dullX, sp.dullY), 1.0f, 0.8f * sp.smudgeRate * sp.opacity,
+                          CHANNEL_MASK_ALL, isFloatFmt, blend);
     }
-    carryBuf[off] = carry;
+    const float colorRateOpacity = sp.colorRate * sp.colorRate * sp.opacity;
+    if (colorRateOpacity > 0.0f) {
+        const float4 pc = make_float4(sp.paintColor[0], sp.paintColor[1], sp.paintColor[2], sp.paintColor[3]);
+        if (sp.colorRateMode == BlendAlphaDarken) {
+            applyAlphaDarken(pc, 1.0f, colorRateOpacity, 1.0f, colorRateOpacity, 1, blend);
+        } else {
+            applyGeneralBlend(sp.colorRateMode, pc, 1.0f, colorRateOpacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
+        }
+    }
+    const float4 carry = blend;
 
     float4 dummyCol;
     float maskVal = 0.0f;
     evalDabSample<FMT>(maskParams, dstX, dstY, dummyCol, maskVal);
 
     storePx<FMT>(outDabPixels, off, carry);
-    outMaskU8[off] = static_cast<uint8_t>(__float2uint_rn(clamp01(maskVal * sp.opacity) * 255.0f));
+    // the final painter writes with COPY at full opacity through the mask
+    outMaskU8[off] = static_cast<uint8_t>(__float2uint_rn(clamp01(maskVal) * 255.0f));
 }
 
 } // namespace

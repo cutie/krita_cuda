@@ -58,7 +58,8 @@ public:
     static KisCuda::GpuBlendMode mapBlendMode(const QString &compositeOpId);
 
     /// Fast pre-check (ignoring LoD) to decide whether a stroke should bypass CPU Instant Preview (LoD) and run directly on GPU at full resolution.
-    static bool canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId);
+    static bool canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId,
+                                    const QString &strokeCompositeOp = QString());
 
     /**
      * Attempt to activate a VRAM-authoritative GPU stroke for @p targetNode on @p image.

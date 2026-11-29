@@ -9,6 +9,8 @@
 
 #include <QScopedPointer>
 #include "kis_types.h"
+#include <QBitArray>
+#include <QVector>
 #include "kritaimage_export.h"
 
 class KisLayerStyleFilterEnvironment;
@@ -31,6 +33,15 @@ public:
     void apply(KisPaintDeviceSP dstDevice, const QRect &rect, KisLayerStyleFilterEnvironment *env);
 
     KisPaintDeviceList getLodCapableDevices() const;
+
+    /// One rendered plane, in the order apply() composites them.
+    struct Plane {
+        KisPaintDeviceSP device;
+        QString compositeOpId;
+        quint8 opacity;
+        QBitArray channelFlags;
+    };
+    QVector<Plane> planes() const;
 
     bool isEmpty() const;
 

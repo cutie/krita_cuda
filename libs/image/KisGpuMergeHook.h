@@ -121,7 +121,9 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                          const float fillRgba4[4],
                          float opacity,
                          bool copyMode,
-                         QRect *outFillExtent) = nullptr;
+                         QRect *outFillExtent,
+                         const QBitArray *channelFlags,              // nullptr/empty = all channels
+                         const quint8 *refPixel) = nullptr;          // reference colour in the source's colour space
 };
 
 namespace KisGpuMergeHook
@@ -219,6 +221,8 @@ KRITAIMAGE_EXPORT bool tryComputeHistogram(KisPaintDevice *device,
                                            uint32_t *outLeft,
                                            uint32_t *outRight,
                                            int32_t *outTotalCount);
+/// Whether a GPU flood fill is installed (it may still decline a given fill).
+KRITAIMAGE_EXPORT bool hasFloodFill();
 KRITAIMAGE_EXPORT bool tryFloodFill(KisPaintDevice *srcDevice,
                                     KisPaintDevice *outSelection,
                                     KisPaintDevice *dstFillDevice,
@@ -231,7 +235,9 @@ KRITAIMAGE_EXPORT bool tryFloodFill(KisPaintDevice *srcDevice,
                                     const float fillRgba4[4],
                                     float opacity,
                                     bool copyMode,
-                                    QRect *outFillExtent);
+                                    QRect *outFillExtent,
+                                    const QBitArray *channelFlags = nullptr,
+                                    const quint8 *refPixel = nullptr);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

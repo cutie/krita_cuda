@@ -12,6 +12,7 @@
 #include <QScopedPointer>
 
 #include "kis_types.h"
+#include "kis_multiple_projection.h"
 
 class KisLayerStyleKnockoutBlower;
 
@@ -43,6 +44,9 @@ public:
      * to recalculate().
      */
     bool isEmpty() const;
+    /// The rendered effect planes, as apply() composites them (before the
+    /// environment's final opacity/channel-flag merge).
+    QVector<KisMultipleProjection::Plane> renderedPlanes() const;
 
     KisLayerStyleKnockoutBlower *knockoutBlower() const;
 

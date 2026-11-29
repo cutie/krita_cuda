@@ -455,6 +455,11 @@ __global__ void presentToGLSurfacesKernel(const PresentJob *jobs, PresentTileTab
         c.x = m.x;
         c.y = m.y;
         c.z = m.z;
+        if (p.gamutWarning && m.w > 0.5f) {
+            c.x = p.warningColor[0];
+            c.y = p.warningColor[1];
+            c.z = p.warningColor[2];
+        }
     }
 
     storeDstPixel<DST>(job.surface, texX, texY, c);

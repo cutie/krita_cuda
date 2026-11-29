@@ -298,10 +298,49 @@ struct GpuFloodFillParams {
     float refRgba[4];    // reference color (normalized 0..1)
 };
 
+// Stock-exact colour selection: difference as KoColorSpace::differenceA
+// on LCMS LabA16 (LcmsColorSpace), byte compare at threshold 1
+// (KisColorSelectionPolicies::SlowDifferencePolicy), stock opacity formulas.
+struct GpuFloodFillLabParams {
+    int width;
+    int height;
+    int seedX;
+    int seedY;
+    int threshold;
+    int softness;
+    int untilColor;
+    int pixelSize;           // raw source bytes per pixel (<= 16)
+    uint16_t refLab[4];      // LabA16 of the reference colour
+    int refOpacity;          // opacityU8 of the reference colour
+    uint8_t refRaw[16];
+};
+
+void launchFloodFillMatchLab(const uint8_t *d_raw,
+                             const uint16_t *d_lab,
+                             const uint8_t *d_opacity,
+                             uint8_t *d_match,
+                             uint8_t *d_reach,
+                             const GpuFloodFillLabParams &params,
+                             cudaStream_t stream);
+
 void launchFloodFillMatchMask(const uint8_t *d_src,
                               uint8_t *d_match,
                               uint8_t *d_reach,
                               const GpuFloodFillParams &params,
+                              cudaStream_t stream);
+
+// Connected component of the seed among pixels with match > 0 (4-connected),
+// by GPU union-find: a fixed handful of launches whatever the region's
+// shape. Writes outMask = match inside the component, 0 elsewhere, and the
+// component's bounding box.
+void launchFloodFillUnionFind(const uint8_t *d_match,
+                              int *d_parent,
+                              uint8_t *d_outMask,
+                              int width,
+                              int height,
+                              int seedIndex,
+                              int *d_seedRoot,
+                              int *d_bbox4,
                               cudaStream_t stream);
 
 void launchFloodFillBlockStep(const uint8_t *d_match,
@@ -326,7 +365,8 @@ void launchFloodFillCompositeColor(uint8_t *d_dst,
                                    const float fillRgba[4],
                                    float opacity,
                                    int copyMode,
-                                   cudaStream_t stream);
+                                   cudaStream_t stream,
+                                   int channelMask = 0x0F);   // bit0 R, bit1 G, bit2 B, bit3 A
 
 } // namespace KisCuda
 

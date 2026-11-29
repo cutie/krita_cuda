@@ -353,7 +353,8 @@ KisStrokeStrategy* FreehandStrokeStrategy::createLodClone(int levelOfDetail)
         : QString();
     if (KisGpuStrokeSession::canAccelerateStroke(m_d->resources->image(),
                                                  m_d->resources->currentNode(),
-                                                 paintOpId)) {
+                                                 paintOpId,
+                                                 m_d->resources->compositeOpId())) {
         if (KisGpuProfiler::enabled()) {
             KisGpuProfiler::log("LOD_BYPASS_FOR_GPU lod=%d paintOp=%s masked=%d",
                                 levelOfDetail, qPrintable(paintOpId),

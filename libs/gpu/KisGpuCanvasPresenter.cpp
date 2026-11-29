@@ -2,6 +2,10 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "KisGpuCanvasPresenter.h"
+#include "KisProofingConfiguration.h"
+#include <QtConcurrent>
+#include <KoColor.h>
+#include <QScopedPointer>
 #include "KisCudaContext.h"
 #include "KisCudaKernels.h"
 #include "KisGpuProfiler.h"
@@ -39,6 +43,7 @@ namespace {
 
 constexpr int MAX_LEVELS = 12;
 constexpr int LUT_SIZE = 65;
+constexpr int PROOF_LUT_SIZE = 65;   // the CPU path's own 8-bit LCMS transform is the ±5-level limit, not the grid
 
 struct TextureEntry {
     cudaGraphicsResource *resource = nullptr;
@@ -133,6 +138,14 @@ struct KisGpuCanvasPresenter::Private {
     int numMipmapLevels = 0;
 
     cudaArray_t lutArray = nullptr;
+    bool proofing = false;
+    int lutSize = LUT_SIZE;
+    QString cachedProofKey;
+    bool gamutWarningEnabled = false;
+    float gamutWarningColor[3] = {0, 0, 0};
+    bool cachedGamutWarning = false;
+    float cachedWarningColor[3] = {0, 0, 0};
+    std::vector<float4> cachedProofLut;
     cudaTextureObject_t lutTexture = 0;
 
     QHash<unsigned int, TextureEntry> textures;
@@ -225,7 +238,8 @@ struct KisGpuCanvasPresenter::Private {
     bool buildLut(const KoColorSpace *projectionCs,
                   const KoColorSpace *textureCs,
                   KoColorConversionTransformation::Intent intent,
-                  KoColorConversionTransformation::ConversionFlags flags)
+                  KoColorConversionTransformation::ConversionFlags flags,
+                  const KisProofingConfiguration *proofing = nullptr)
     {
         destroyLut();
         KoColorSpaceRegistry *reg = KoColorSpaceRegistry::instance();
@@ -233,9 +247,29 @@ struct KisGpuCanvasPresenter::Private {
         const KoColorSpace *dst16 = reg->colorSpace(RGBAColorModelID.id(), Integer16BitsColorDepthID.id(), textureCs->profile());
         if (!src16 || !dst16) return false;
 
-        const int n = LUT_SIZE;
+        const int n = proofing ? PROOF_LUT_SIZE : LUT_SIZE;
+        lutSize = n;
         const int count = n * n * n;
         const size_t nCount = static_cast<size_t>(count);
+        std::vector<uint8_t> outOfGamut;
+        gamutWarningEnabled = false;
+
+        // Creating a proofing transform (e.g. through CMYK) is the expensive
+        // part: keep the last proofing table, so toggling soft proofing off
+        // and on again (or a canvas reconfigure) reuses it.
+        QString key;
+        if (proofing) {
+            QDebug(&key) << projectionCs->profile()->name() << textureCs->profile()->name() << int(intent)
+                         << int(flags) << proofing->proofingModel << proofing->proofingDepth
+                         << proofing->proofingProfile << int(proofing->conversionIntent)
+                         << int(proofing->displayFlags) << proofing->useBlackPointCompensationFirstTransform
+                         << proofing->warningColor.toQColor().name(QColor::HexArgb) << n;
+            if (key == cachedProofKey && cachedProofLut.size() == nCount) {
+                gamutWarningEnabled = cachedGamutWarning;
+                std::copy(cachedWarningColor, cachedWarningColor + 3, gamutWarningColor);
+                return uploadLut(cachedProofLut, n);
+            }
+        }
         std::vector<uint16_t> src(nCount * 4);
         std::vector<uint16_t> dst(nCount * 4);
         for (int b = 0, i = 0; b < n; ++b) {
@@ -249,15 +283,97 @@ struct KisGpuCanvasPresenter::Private {
                 }
             }
         }
-        src16->convertPixelsTo(reinterpret_cast<const quint8 *>(src.data()),
-                               reinterpret_cast<quint8 *>(dst.data()),
-                               dst16, quint32(count), intent, flags);
+        if (proofing) {
+            // The same proofing transform the CPU texture path builds
+            // (KisOpenGLUpdateInfoBuilder / KisTextureTileUpdateInfo), sampled
+            // on the LUT grid instead of run per tile.
+            const KoColorSpace *proofingSpace = reg->colorSpace(proofing->proofingModel, proofing->proofingDepth,
+                                                                proofing->proofingProfile);
+            if (!proofingSpace) return false;
+            KisProofingConfiguration cfg = *proofing;      // determine*() are non-const
+            // IccColorSpaceEngine reads the warning as 8-bit BGR bytes (the
+            // alarm codes), whatever the transform's depth: give it 8-bit.
+            const KoColorSpace *dst8 = reg->colorSpace(RGBAColorModelID.id(), Integer8BitsColorDepthID.id(),
+                                                       textureCs->profile());
+            if (!dst8) return false;
+            KoColor warning = cfg.warningColor.convertedTo(dst8);
+            KoColorConversionTransformation::ConversionFlags displayFlags = cfg.determineDisplayFlags(flags);
+            // Colour from the transform WITHOUT the gamut check (it
+            // interpolates cleanly); the check, a yes/no decision, goes into
+            // the LUT's w and is thresholded in the kernel.
+            const bool gamutCheck = displayFlags.testFlag(KoColorConversionTransformation::GamutCheck);
+            displayFlags.setFlag(KoColorConversionTransformation::GamutCheck, false);
+            QScopedPointer<KoColorConversionTransformation> t(src16->createProofingTransform(
+                dst16, proofingSpace, cfg.conversionIntent, cfg.determineDisplayIntent(intent),
+                cfg.useBlackPointCompensationFirstTransform, warning.data(), displayFlags));
+            if (!t) return false;
+            QScopedPointer<KoColorConversionTransformation> check;
+            if (gamutCheck) {
+                // an alarm colour no proofed colour can produce, to tell
+                // "out of gamut" apart reliably
+                quint8 alarm8[4] = {1, 2, 3, 255};               // BGRA 8-bit, see IccColorSpaceEngine
+                check.reset(src16->createProofingTransform(
+                    dst16, proofingSpace, cfg.conversionIntent, cfg.determineDisplayIntent(intent),
+                    cfg.useBlackPointCompensationFirstTransform, alarm8,
+                    displayFlags | KoColorConversionTransformation::GamutCheck));
+                if (!check) return false;
+                const quint8 *w = warning.data();
+                gamutWarningColor[0] = w[2] / 255.0f;            // texture order R, G, B
+                gamutWarningColor[1] = w[1] / 255.0f;
+                gamutWarningColor[2] = w[0] / 255.0f;
+            }
+            gamutWarningEnabled = gamutCheck;
+            // LCMS transforms are reentrant: convert the grid in parallel chunks
+            const int chunk = 16384;
+            QVector<int> starts;
+            for (int i = 0; i < count; i += chunk) starts << i;
+            if (gamutCheck) outOfGamut.assign(nCount, 0);
+            QtConcurrent::blockingMap(starts, [&](int i0) {
+                const int len = std::min(chunk, count - i0);
+                t->transform(reinterpret_cast<const quint8 *>(src.data() + size_t(i0) * 4),
+                             reinterpret_cast<quint8 *>(dst.data() + size_t(i0) * 4), qint32(len));
+                if (check) {
+                    std::vector<uint16_t> probe(size_t(len) * 4);
+                    check->transform(reinterpret_cast<const quint8 *>(src.data() + size_t(i0) * 4),
+                                     reinterpret_cast<quint8 *>(probe.data()), qint32(len));
+                    for (int k = 0; k < len; ++k) {
+                        // the alarm lands in output order: BGRA16 = {1,2,3} * 256
+                        const uint16_t *q = &probe[size_t(k) * 4];
+                        outOfGamut[size_t(i0 + k)] = (q[0] == 1 * 256 && q[1] == 2 * 256 && q[2] == 3 * 256);
+                    }
+                }
+            });
+            if (check) {
+                // LCMS alarm codes are global: put the configured warning colour
+                // back for everything else (the CPU path's proofing transforms)
+                QScopedPointer<KoColorConversionTransformation> restore(src16->createProofingTransform(
+                    dst16, proofingSpace, cfg.conversionIntent, cfg.determineDisplayIntent(intent),
+                    cfg.useBlackPointCompensationFirstTransform, warning.data(),
+                    displayFlags | KoColorConversionTransformation::GamutCheck));
+            }
+        } else {
+            src16->convertPixelsTo(reinterpret_cast<const quint8 *>(src.data()),
+                                   reinterpret_cast<quint8 *>(dst.data()),
+                                   dst16, quint32(count), intent, flags);
+        }
 
         std::vector<float4> lut(nCount);
         for (int i = 0; i < count; ++i) {
             const uint16_t *p = &dst[size_t(i) * 4];
-            lut[size_t(i)] = make_float4(p[2] / 65535.0f, p[1] / 65535.0f, p[0] / 65535.0f, 1.0f);
+            lut[size_t(i)] = make_float4(p[2] / 65535.0f, p[1] / 65535.0f, p[0] / 65535.0f,
+                                         outOfGamut.empty() ? 0.0f : float(outOfGamut[size_t(i)]));
         }
+        if (proofing) {
+            cachedProofKey = key;
+            cachedProofLut = lut;
+            cachedGamutWarning = gamutWarningEnabled;
+            std::copy(gamutWarningColor, gamutWarningColor + 3, cachedWarningColor);
+        }
+        return uploadLut(lut, n);
+    }
+
+    bool uploadLut(const std::vector<float4> &lut, int n)
+    {
 
         const cudaChannelFormatDesc desc = cudaCreateChannelDesc<float4>();
         const cudaExtent extent = make_cudaExtent(n, n, n);
@@ -266,7 +382,7 @@ struct KisGpuCanvasPresenter::Private {
             return false;
         }
         cudaMemcpy3DParms copy{};
-        copy.srcPtr = make_cudaPitchedPtr(lut.data(), size_t(n) * sizeof(float4), n, n);
+        copy.srcPtr = make_cudaPitchedPtr(const_cast<float4 *>(lut.data()), size_t(n) * sizeof(float4), n, n);
         copy.dstArray = lutArray;
         copy.extent = extent;
         copy.kind = cudaMemcpyHostToDevice;
@@ -326,7 +442,8 @@ bool KisGpuCanvasPresenter::configure(const KoColorSpace *projectionCs,
                                       int glInternalFormat,
                                       int textureWidth,
                                       int textureHeight,
-                                      int numMipmapLevels)
+                                      int numMipmapLevels,
+                                      const KisProofingConfiguration *proofing)
 {
     m_d->configured = false;
     m_d->releaseAll();
@@ -340,14 +457,18 @@ bool KisGpuCanvasPresenter::configure(const KoColorSpace *projectionCs,
     if (m_d->srcFormat < 0 || m_d->dstFormat < 0) return false;
     if (textureCs->colorModelId() != RGBAColorModelID) return false;
 
+    const bool proof = proofing && proofing->displayFlags.testFlag(KoColorConversionTransformation::SoftProofing);
+    m_d->proofing = proof;
     const bool sameProfile = (*projectionCs->profile() == *textureCs->profile());
-    if (!sameProfile) {
+    m_d->destroyLut();
+    if (!sameProfile || proof) {
         // Display-referred LUT domain is [0,1]; unbounded float data keeps the exact CPU path.
         if (m_d->srcFormat == KisCuda::PresentSrcRGBA16F || m_d->srcFormat == KisCuda::PresentSrcRGBA32F) {
             return false;
         }
         cudaSetDevice(KisCudaContext::instance()->primaryDevice());
-        if (!m_d->buildLut(projectionCs, textureCs, renderingIntent, conversionFlags)) return false;
+        if (!m_d->buildLut(projectionCs, textureCs, renderingIntent, conversionFlags,
+                           proof ? proofing : nullptr)) return false;
     }
 
     if (!m_d->stagingFree) {
@@ -367,6 +488,34 @@ bool KisGpuCanvasPresenter::configure(const KoColorSpace *projectionCs,
 bool KisGpuCanvasPresenter::isConfigured() const
 {
     return m_d->configured;
+}
+
+bool KisGpuCanvasPresenter::updateProofing(const KoColorSpace *projectionCs,
+                                           const KoColorSpace *textureCs,
+                                           KoColorConversionTransformation::Intent renderingIntent,
+                                           KoColorConversionTransformation::ConversionFlags conversionFlags,
+                                           const KisProofingConfiguration *proofing)
+{
+    if (!m_d->configured || !projectionCs || !textureCs) return false;
+    if (m_d->srcFormat == KisCuda::PresentSrcRGBA16F || m_d->srcFormat == KisCuda::PresentSrcRGBA32F) return false;
+    const bool proof = proofing && proofing->displayFlags.testFlag(KoColorConversionTransformation::SoftProofing);
+    const bool sameProfile = (*projectionCs->profile() == *textureCs->profile());
+    cudaSetDevice(KisCudaContext::instance()->primaryDevice());
+    KisCudaContext::instance()->synchronizeCompute();      // no present may be reading the old LUT
+    m_d->destroyLut();
+    m_d->proofing = proof;
+    if (!sameProfile || proof) {
+        if (!m_d->buildLut(projectionCs, textureCs, renderingIntent, conversionFlags, proof ? proofing : nullptr)) {
+            m_d->configured = false;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool KisGpuCanvasPresenter::isProofing() const
+{
+    return m_d->proofing;
 }
 
 bool KisGpuCanvasPresenter::usesColorLut() const
@@ -589,7 +738,9 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
         decodePixel(m_d->srcFormat, defaultPixel, params.defaultPixel);
     }
     params.lut = m_d->lutTexture;
-    params.lutSize = LUT_SIZE;
+    params.lutSize = m_d->lutSize;
+    params.gamutWarning = (m_d->lutTexture && m_d->gamutWarningEnabled) ? 1 : 0;
+    std::copy(m_d->gamutWarningColor, m_d->gamutWarningColor + 3, params.warningColor);
 
     // 4. Level 0 present, then GPU mip pyramid (replaces GUI-thread glGenerateMipmap)
     KisCuda::launchPresentToGLSurfaces(reinterpret_cast<const KisCuda::PresentJob *>(d + tableBytes),

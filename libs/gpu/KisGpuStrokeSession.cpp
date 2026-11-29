@@ -43,6 +43,8 @@
 #include <kis_selection.h>
 #include <kis_transaction.h>
 #include <kis_transparency_mask.h>
+#include <kis_layer_style_projection_plane.h>
+#include <functional>
 
 #include <algorithm>
 #include <atomic>
@@ -432,9 +434,23 @@ public:
         };
         QVector<StackItem> stack;
 
-        for (KisNodeSP node = root->firstChild(); node; node = node->nextSibling()) {
-            KisLayer *layer = qobject_cast<KisLayer *>(node.data());
-            if (!layer || !layer->visible() || layer->isFakeNode()) continue;
+        // One layer as the merge walker composites it; false = not fast-mergeable.
+        std::function<bool(KisLayer *)> addLayer = [&](KisLayer *layer) -> bool {
+            if (layer->isFakeNode()) return true;
+            KisGroupLayer *group = qobject_cast<KisGroupLayer *>(layer);
+            if (group && group->passThroughMode()) {
+                // stock: a pass-through group's projection is unused; its children
+                // composite here (projectionLeaf folds in the group's opacity)
+                if (!group->visible()) return true;
+                for (KisNodeSP child = group->firstChild(); child; child = child->nextSibling()) {
+                    if (KisLayer *cl = qobject_cast<KisLayer *>(child.data())) {
+                        if (!addLayer(cl)) return false;
+                    }
+                }
+                return true;
+            }
+            // projectionLeaf: also honours "hidden from rendering" (transform previews)
+            if (!layer->projectionLeaf()->visible()) return true;
             if (layer->projectionLeaf()->dependsOnLowerNodes()) return false;
             if ((layer->layerStyle() && layer->layerStyle()->isEnabled()) || layer->hasClones()) return false;
 
@@ -442,7 +458,12 @@ public:
             KisTransparencyMaskSP tm = findSingleTransparencyMask(layer, &badMask);
             if (badMask) return false;
 
-            // If this layer is the dirty startNode, only fast-merge if its projection() is directly up-to-date
+            // projection() is only current when the walker isn't needed for it:
+            // the dirty node with masks / onion skins, or any layer with a live
+            // wash stroke (its projection is the walker-filled safe projection).
+            if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(layer)) {
+                if (pl->hasTemporaryTarget()) return false;
+            }
             if (layer == startNode) {
                 KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(layer);
                 if (!pl || tm || (pl->isAnimated() && pl->onionSkinEnabled())) {
@@ -450,6 +471,9 @@ public:
                 }
             }
 
+            // For every other layer projection() already has its transparency
+            // mask applied (KisLayer::projection() returns the masked result),
+            // so the mask must not be applied again here.
             KisPaintDeviceSP ldev = layer->projection();
             if (!ldev || *ldev->colorSpace() != *image->colorSpace()) return false;
 
@@ -460,16 +484,18 @@ public:
             item.device = ldev;
             item.mirror = imgRes->mirrorForDevice(ldev);
             if (!item.mirror) return false;
-            if (tm && tm->selection()) {
-                item.transMaskDev = tm->selection()->projection();
-                item.transMaskMirror = imgRes->mirrorForDevice(item.transMaskDev);
-                if (!item.transMaskMirror) return false;
-            }
             item.blendMode = bm;
             item.opacity = layer->projectionLeaf()->opacity() / 255.0f;
             item.channelMask = channelMaskFromFlags(layer->projectionLeaf()->channelFlags(), cudaFmt, false);
             item.extent = ldev->extent();
             stack.append(std::move(item));
+            return true;
+        };
+
+        for (KisNodeSP node = root->firstChild(); node; node = node->nextSibling()) {
+            if (KisLayer *layer = qobject_cast<KisLayer *>(node.data())) {
+                if (!addLayer(layer)) return false;
+            }
         }
 
         if (stack.size() < 2) return false;
@@ -525,8 +551,11 @@ public:
                                          (r0 + gr) * KisCuda::MACRO_TILE_DIM,
                                          KisCuda::MACRO_TILE_DIM,
                                          KisCuda::MACRO_TILE_DIM);
+                    // empty source leaves dst alone, except these modes
                     if (!item.extent.isEmpty() && !item.extent.intersects(tileRect) &&
-                        item.blendMode != KisCuda::BlendCopy) {
+                        item.blendMode != KisCuda::BlendCopy &&
+                        item.blendMode != KisCuda::BlendDestinationIn &&
+                        item.blendMode != KisCuda::BlendDestinationAtop) {
                         continue;
                     }
                     if (projGrid[gi] && srcGrid[gi]) {
@@ -816,14 +845,23 @@ public:
                                  const float fillRgba4[4],
                                  float opacity,
                                  bool copyMode,
-                                 QRect *outFillExtent)
+                                 QRect *outFillExtent,
+                                 const QBitArray *channelFlags,
+                                 const quint8 *refPixel)
     {
-        if (!srcDevice) return false;
+        if (!srcDevice || instance()->forceDisabled.load(std::memory_order_relaxed)) return false;
+        int channelMask = KisCuda::CHANNEL_MASK_ALL;
+        if (dstFillDevice && channelFlags && !channelFlags->isEmpty()) {
+            const int fmt = toCudaColorFmt(kisGpuFormatFromColorSpace(dstFillDevice->colorSpace()));
+            if (fmt < 0) return false;
+            channelMask = channelMaskFromFlags(*channelFlags, fmt, false);
+        }
         return KisGpuImageOps::floodFill(KisPaintDeviceSP(srcDevice),
                                          outSelection ? KisPaintDeviceSP(outSelection) : KisPaintDeviceSP(),
                                          dstFillDevice ? KisPaintDeviceSP(dstFillDevice) : KisPaintDeviceSP(),
                                          startPoint, boundingRect, threshold, softness, untilColor,
-                                         refRgba4, fillRgba4, opacity, copyMode, outFillExtent);
+                                         refRgba4, fillRgba4, opacity, copyMode, outFillExtent, channelMask,
+                                         refPixel);
     }
 };
 
@@ -841,6 +879,17 @@ struct LayerStackEntry {
     float opacity = 1.0f;
     uint8_t channelMask = KisCuda::CHANNEL_MASK_ALL;
     QRect extent;
+    bool isPop = false;     // closes an isolated group level (see GpuAboveLayerRef::isPop)
+
+    /// Whether a tile outside this entry's extent can be skipped: only when
+    /// an empty source leaves the destination untouched.
+    bool skippableOutside(const QRect &tile) const
+    {
+        return !isPop && !extent.isEmpty() && !extent.intersects(tile) &&
+               blendMode != KisCuda::BlendCopy &&
+               blendMode != KisCuda::BlendDestinationIn &&
+               blendMode != KisCuda::BlendDestinationAtop;
+    }
 };
 
 } // namespace
@@ -875,15 +924,19 @@ struct KisGpuStrokeSession::Private {
     std::unique_ptr<KisGpuLayerMirror> indirectMirror;
     std::unique_ptr<KisGpuLayerMirror> maskingBrushMirror;
     int maskingBrushOp = KisCuda::MaskingNone;
-    std::unique_ptr<KisGpuLayerMirror> backdropMirror;
+    std::unique_ptr<KisGpuLayerMirror> backdropMirror;                       // level 0
+    std::vector<std::unique_ptr<KisGpuLayerMirror>> groupBackdropMirrors;     // levels 1..N (transparent base)
+    KisPaintDeviceSP onionDev;
+    std::shared_ptr<KisGpuLayerMirror> onionMirror;
 
     KisPaintDeviceSP selectionDev;
     std::shared_ptr<KisGpuLayerMirror> selectionMirror;
     KisPaintDeviceSP activeTransMaskDev;
     std::shared_ptr<KisGpuLayerMirror> activeTransMaskMirror;
 
-    QVector<LayerStackEntry> belowLayers;
-    QVector<LayerStackEntry> aboveLayers;
+    QVector<LayerStackEntry> belowLayers;                    // level 0 (image)
+    QVector<QVector<LayerStackEntry>> groupBelowLayers;     // levels 1..N, outermost first
+    QVector<LayerStackEntry> aboveLayers;                    // innermost first, with isPop entries
     QVector<KisGroupLayerSP> ancestorGroups;
     QSet<uint64_t> bakedBackdropTiles;
     QSet<uint64_t> compositedProjTiles;
@@ -960,19 +1013,24 @@ struct KisGpuStrokeSession::Private {
             activeTransMaskMirror->ensureGpuValid(activeTransMaskDev, clipped, st);
         }
         for (LayerStackEntry &ab : aboveLayers) {
-            ab.mirror->ensureGpuValid(ab.device, clipped, st);
+            if (ab.mirror) ab.mirror->ensureGpuValid(ab.device, clipped, st);
             if (ab.transMaskDev && ab.transMaskMirror) {
                 ab.transMaskMirror->ensureGpuValid(ab.transMaskDev, clipped, st);
             }
         }
+        if (onionDev && onionMirror) {
+            onionMirror->ensureGpuValid(onionDev, clipped, st);
+        }
         imgRes->projectionMirror->ensureAllocated(clipped, image->projection()->defaultPixel().data(), st);
 
-        if (belowLayers.isEmpty()) {
+        bool anyGroupBelow = false;
+        for (const auto &lvl : groupBelowLayers) anyGroupBelow = anyGroupBelow || !lvl.isEmpty();
+        if (belowLayers.isEmpty() && !anyGroupBelow) {
             return true;
         }
 
         // Fast single-layer backdrop shortcut when 1 opaque Normal layer without masks sits below
-        if (belowLayers.size() == 1 &&
+        if (!anyGroupBelow && belowLayers.size() == 1 &&
             belowLayers[0].blendMode == KisCuda::BlendOver &&
             belowLayers[0].opacity >= 0.9999f &&
             belowLayers[0].channelMask == KisCuda::CHANNEL_MASK_ALL &&
@@ -1000,8 +1058,12 @@ struct KisGpuStrokeSession::Private {
         }
         if (missing.isEmpty()) return true;
 
-        backdropMirror->ensureAllocated(clipped, image->projection()->defaultPixel().data(), st);
-        for (LayerStackEntry &bl : belowLayers) {
+        for (int level = 0; level <= groupBelowLayers.size(); ++level) {
+        QVector<LayerStackEntry> &levelLayers = level == 0 ? belowLayers : groupBelowLayers[level - 1];
+        if (levelLayers.isEmpty()) continue;
+        KisGpuLayerMirror *dstMirror = level == 0 ? backdropMirror.get() : groupBackdropMirrors[size_t(level - 1)].get();
+        dstMirror->ensureAllocated(clipped, level == 0 ? image->projection()->defaultPixel().data() : nullptr, st);
+        for (LayerStackEntry &bl : levelLayers) {
             bl.mirror->ensureGpuValid(bl.device, clipped, st);
             if (bl.transMaskDev && bl.transMaskMirror) {
                 bl.transMaskMirror->ensureGpuValid(bl.transMaskDev, clipped, st);
@@ -1011,7 +1073,7 @@ struct KisGpuStrokeSession::Private {
             jobs.reserve(missing.size());
             for (const auto &cr : missing) {
                 KisCuda::GpuBackdropComposeJob j{};
-                j.dstTile = backdropMirror->tileDevicePtr(cr.first, cr.second);
+                j.dstTile = dstMirror->tileDevicePtr(cr.first, cr.second);
                 j.srcTile = bl.mirror->tileDevicePtr(cr.first, cr.second);
                 j.srcTransMask = bl.transMaskMirror ? bl.transMaskMirror->tileDevicePtr(cr.first, cr.second) : nullptr;
                 if (j.dstTile && j.srcTile) {
@@ -1027,13 +1089,16 @@ struct KisGpuStrokeSession::Private {
                     jobs.size(), cudaColorFmt, bl.blendMode, bl.opacity, bl.channelMask, st);
             }
         }
+        }
         return true;
     }
 
     const KisGpuLayerMirror *effectiveBackdropMirror() const
     {
         if (belowLayers.isEmpty()) return nullptr;
-        if (belowLayers.size() == 1 &&
+        bool anyGroupBelow = false;
+        for (const auto &lvl : groupBelowLayers) anyGroupBelow = anyGroupBelow || !lvl.isEmpty();
+        if (!anyGroupBelow && belowLayers.size() == 1 &&
             belowLayers[0].blendMode == KisCuda::BlendOver &&
             belowLayers[0].opacity >= 0.9999f &&
             belowLayers[0].channelMask == KisCuda::CHANNEL_MASK_ALL &&
@@ -1107,11 +1172,26 @@ struct KisGpuStrokeSession::Private {
         std::vector<std::vector<uint8_t *>> aboveTmGrids{static_cast<size_t>(numAboveTotal)};
         for (int ai = 0; ai < numAboveTotal; ++ai) {
             aboveGrids[size_t(ai)].resize(size_t(gridCount), nullptr);
-            aboveLayers[ai].mirror->fillTilePtrGrid(c0, r0, cols, rows, aboveGrids[size_t(ai)].data());
+            if (aboveLayers[ai].mirror) {
+                aboveLayers[ai].mirror->fillTilePtrGrid(c0, r0, cols, rows, aboveGrids[size_t(ai)].data());
+            }
             if (aboveLayers[ai].transMaskMirror) {
                 aboveTmGrids[size_t(ai)].resize(size_t(gridCount), nullptr);
                 aboveLayers[ai].transMaskMirror->fillTilePtrGrid(c0, r0, cols, rows, aboveTmGrids[size_t(ai)].data());
             }
+        }
+
+        const int numLevels = groupBelowLayers.size();
+        std::vector<std::vector<uint8_t *>> groupGrids{size_t(numLevels)};
+        for (int l = 0; l < numLevels; ++l) {
+            if (groupBelowLayers[l].isEmpty()) continue;
+            groupGrids[size_t(l)].resize(size_t(gridCount), nullptr);
+            groupBackdropMirrors[size_t(l)]->fillTilePtrGrid(c0, r0, cols, rows, groupGrids[size_t(l)].data());
+        }
+        std::vector<uint8_t *> onionGrid;
+        if (onionMirror) {
+            onionGrid.resize(size_t(gridCount), nullptr);
+            onionMirror->fillTilePtrGrid(c0, r0, cols, rows, onionGrid.data());
         }
 
         QVector<KisCuda::GpuMacroTileStrokeJob> jobs;
@@ -1136,16 +1216,21 @@ struct KisGpuStrokeSession::Private {
                 j.layerTransMask = activeTransMaskMirror ? activeTmGrid[gi] : nullptr;
                 j.belowTile = bdMirror ? belowGrid[gi] : nullptr;
                 j.projTile = projPtr;
+                j.numGroupLevels = numLevels;
+                for (int l = 0; l < numLevels; ++l) {
+                    j.groupBelow[l] = groupGrids[size_t(l)].empty() ? nullptr : groupGrids[size_t(l)][gi];
+                }
+                j.onionTile = onionMirror ? onionGrid[gi] : nullptr;
 
                 const QRect macroRect(j.originX, j.originY, KisCuda::MACRO_TILE_DIM, KisCuda::MACRO_TILE_DIM);
                 int nAbove = 0;
                 for (int ai = 0; ai < numAboveTotal; ++ai) {
                     const LayerStackEntry &ab = aboveLayers[ai];
-                    if (!ab.extent.isEmpty() && !ab.extent.intersects(macroRect) &&
-                        ab.blendMode != KisCuda::BlendCopy) {
+                    if (ab.skippableOutside(macroRect)) {
                         continue;
                     }
                     KisCuda::GpuAboveLayerRef &ref = j.above[nAbove++];
+                    ref.isPop = ab.isPop ? 1 : 0;
                     ref.tile = aboveGrids[size_t(ai)][gi];
                     ref.transMask = aboveLayers[ai].transMaskMirror ? aboveTmGrids[size_t(ai)][gi] : nullptr;
                     ref.blendMode = ab.blendMode;
@@ -1193,8 +1278,7 @@ struct KisGpuStrokeSession::Private {
                                               (r0 + gr) * KisCuda::MACRO_TILE_DIM,
                                               KisCuda::MACRO_TILE_DIM,
                                               KisCuda::MACRO_TILE_DIM);
-                        if (!ab.extent.isEmpty() && !ab.extent.intersects(macroRect) &&
-                            ab.blendMode != KisCuda::BlendCopy) {
+                        if (ab.skippableOutside(macroRect)) {
                             continue;
                         }
                         if (projGrid[gi] && abGrid[gi]) {
@@ -1516,9 +1600,11 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     if (id == COMPOSITE_VIVID_LIGHT) return KisCuda::BlendVividLight;
     if (id == COMPOSITE_LINEAR_LIGHT) return KisCuda::BlendLinearLight;
     if (id == COMPOSITE_PIN_LIGHT) return KisCuda::BlendPinLight;
-    if (id == COMPOSITE_HARD_MIX_PHOTOSHOP || id == COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP) return KisCuda::BlendHardMix;
+    if (id == COMPOSITE_HARD_MIX_PHOTOSHOP) return KisCuda::BlendHardMix;
+    if (id == COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP) return KisCuda::BlendHardMixSofter;
     if (id == COMPOSITE_ADD || id == COMPOSITE_LINEAR_DODGE) return KisCuda::BlendAdd;
-    if (id == COMPOSITE_DODGE || id == COMPOSITE_DODGE_HDR) return KisCuda::BlendColorDodge;
+    if (id == COMPOSITE_DODGE) return KisCuda::BlendColorDodge;
+    if (id == COMPOSITE_DODGE_HDR) return KisCuda::BlendColorDodgeHDR;
     if (id == COMPOSITE_BURN) return KisCuda::BlendColorBurn;
     if (id == COMPOSITE_LINEAR_BURN) return KisCuda::BlendLinearBurn;
     if (id == COMPOSITE_DARKEN) return KisCuda::BlendDarken;
@@ -1529,10 +1615,18 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     if (id == COMPOSITE_DIVIDE) return KisCuda::BlendDivide;
     if (id == COMPOSITE_GRAIN_MERGE) return KisCuda::BlendGrainMerge;
     if (id == COMPOSITE_GRAIN_EXTRACT) return KisCuda::BlendGrainExtract;
-    if (id == COMPOSITE_COLOR || id == COMPOSITE_COLOR_HSV || id == COMPOSITE_COLOR_HSL) return KisCuda::BlendColor;
-    if (id == COMPOSITE_HUE || id == COMPOSITE_HUE_HSV || id == COMPOSITE_HUE_HSL) return KisCuda::BlendHue;
-    if (id == COMPOSITE_SATURATION || id == COMPOSITE_SATURATION_HSV || id == COMPOSITE_SATURATION_HSL) return KisCuda::BlendSaturation;
-    if (id == COMPOSITE_LUMINIZE || id == COMPOSITE_LIGHTNESS || id == COMPOSITE_VALUE) return KisCuda::BlendLuminosity;
+    if (id == COMPOSITE_COLOR) return KisCuda::BlendColor;
+    if (id == COMPOSITE_HUE) return KisCuda::BlendHue;
+    if (id == COMPOSITE_SATURATION) return KisCuda::BlendSaturation;
+    if (id == COMPOSITE_LUMINIZE) return KisCuda::BlendLuminosity;
+    if (id == COMPOSITE_COLOR_HSL) return KisCuda::BlendColorHSL;
+    if (id == COMPOSITE_HUE_HSL) return KisCuda::BlendHueHSL;
+    if (id == COMPOSITE_SATURATION_HSL) return KisCuda::BlendSaturationHSL;
+    if (id == COMPOSITE_LIGHTNESS) return KisCuda::BlendLightnessHSL;
+    if (id == COMPOSITE_COLOR_HSV) return KisCuda::BlendColorHSV;
+    if (id == COMPOSITE_HUE_HSV) return KisCuda::BlendHueHSV;
+    if (id == COMPOSITE_SATURATION_HSV) return KisCuda::BlendSaturationHSV;
+    if (id == COMPOSITE_VALUE) return KisCuda::BlendValueHSV;
     if (id == COMPOSITE_TINT) return KisCuda::BlendTint;
     if (id == COMPOSITE_DARKER_COLOR) return KisCuda::BlendDarkerColor;
     if (id == COMPOSITE_LIGHTER_COLOR) return KisCuda::BlendLighterColor;
@@ -1547,7 +1641,7 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     if (id == COMPOSITE_GLOW) return KisCuda::BlendGlow;
     if (id == COMPOSITE_REFLECT) return KisCuda::BlendReflect;
     if (id == COMPOSITE_HARD_OVERLAY) return KisCuda::BlendHardOverlay;
-    if (id == COMPOSITE_LUMINOSITY_SAI) return KisCuda::BlendAdd;
+    if (id == COMPOSITE_LUMINOSITY_SAI) return KisCuda::BlendLuminositySAI;
     return KisCuda::BlendUnsupported;
 }
 
@@ -1558,14 +1652,9 @@ static bool canFlattenAncestorGroup(KisGroupLayer *group, const KoColorSpace *im
     if (group->colorSpace() && *group->colorSpace() != *imageCs) return false;
     findSingleTransparencyMask(group, outHasUnsupportedMask);
     if (*outHasUnsupportedMask) return false;
-    if (group->passThroughMode()) return true;
-    // Non-passthrough group flattens identically when Normal 100% with no transparency mask & all channels
-    bool dummy = false;
-    if (findSingleTransparencyMask(group, &dummy)) return false;
-    if (group->compositeOpId() != COMPOSITE_OVER) return false;
-    if (group->projectionLeaf()->opacity() < 255) return false;
-    const QBitArray cf = group->projectionLeaf()->channelFlags();
-    if (!cf.isEmpty() && cf.count(false) > 0) return false;
+    // Isolated groups are composited as their own stack level; their mode,
+    // opacity, channel flags and transparency mask apply when the level
+    // closes (see tryBeginStroke), so nothing else needs rejecting here.
     return true;
 }
 
@@ -1578,7 +1667,14 @@ static bool isGpuSupportedPaintOp(const QString &paintOpId)
            paintOpId == QLatin1String("experimentbrush");
 }
 
-bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId)
+static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, bool isolatedSelf, int cudaFmt,
+                                   const std::shared_ptr<GpuImageResidency> &imgRes,
+                                   QVector<QVector<LayerStackEntry>> &belowByLevel,
+                                   QVector<LayerStackEntry> &above,
+                                   QVector<KisGroupLayerSP> &ancestorGroups);
+
+bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId,
+                                              const QString &strokeCompositeOp)
 {
     if (isForceDisabledForTesting() || !KisCudaContext::instance()->isAvailable() || !image || !targetNode) {
         return false;
@@ -1596,27 +1692,28 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
     if (*paintLayer->colorSpace() != *image->colorSpace()) {
         return false;
     }
-    if (toCudaColorFmt(kisGpuFormatFromColorSpace(image->colorSpace())) < 0) {
+    const int cudaFmt = toCudaColorFmt(kisGpuFormatFromColorSpace(image->colorSpace()));
+    if (cudaFmt < 0) {
         return false;
     }
     bool unsupportedMask = false;
     findSingleTransparencyMask(paintLayer, &unsupportedMask);
     if (unsupportedMask) return false;
 
-    if (image->isolationRootNode()) {
-        return image->isolationRootNode().data() == paintLayer;
-    }
+    const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
+    if (image->isolationRootNode() && !isolatedSelf) return false;
 
-    // Verify all ancestor groups up to rootLayer can be flattened cleanly on GPU
-    KisNode *p = paintLayer->parent().data();
-    while (p && p != image->rootLayer().data()) {
-        KisGroupLayer *g = qobject_cast<KisGroupLayer *>(p);
-        if (!canFlattenAncestorGroup(g, image->colorSpace(), &unsupportedMask)) {
-            return false;
-        }
-        p = g->parent().data();
+    // The same checks tryBeginStroke makes, so Instant Preview is only
+    // bypassed for strokes the GPU will actually take.
+    if (!strokeCompositeOp.isEmpty() &&
+        (mapBlendMode(strokeCompositeOp) == KisCuda::BlendUnsupported || strokeCompositeOp == COMPOSITE_COPY)) {
+        return false;
     }
-    return p == image->rootLayer().data();
+    if (!isolatedSelf && mapBlendMode(paintLayer->compositeOpId()) == KisCuda::BlendUnsupported) return false;
+    QVector<QVector<LayerStackEntry>> belowByLevel;
+    QVector<LayerStackEntry> above;
+    QVector<KisGroupLayerSP> ancestorGroups;
+    return buildLayerStack(image, paintLayer, isolatedSelf, cudaFmt, nullptr, belowByLevel, above, ancestorGroups) == nullptr;
 }
 
 static int mapMaskingBrushOp(const QString &id)
@@ -1745,6 +1842,171 @@ private:
     QHash<QString, CachedBrushTipTexture> m_entries;
 };
 
+// The GPU layer stack for painting on paintLayer: lower layers per level
+// (level 0 = image, then one per isolated ancestor group) and the upper
+// entries with group-closing pops. Returns a rejection reason, or nullptr.
+// imgRes == nullptr is a dry run: same checks, no GPU mirrors allocated.
+static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, bool isolatedSelf, int cudaFmt,
+                                   const std::shared_ptr<GpuImageResidency> &imgRes,
+                                   QVector<QVector<LayerStackEntry>> &belowByLevel,
+                                   QVector<LayerStackEntry> &above,
+                                   QVector<KisGroupLayerSP> &ancestorGroups)
+{
+    belowByLevel = QVector<QVector<LayerStackEntry>>(1);
+    if (!isolatedSelf) {
+        // chain[0] = paintLayer, chain.last() = direct child of rootLayer
+        QVector<KisNode *> chain;
+        chain.append(paintLayer);
+        KisNode *curParent = paintLayer->parent().data();
+        int isolatedLevels = 0;
+        while (curParent && curParent != image->rootLayer().data()) {
+            KisGroupLayer *g = qobject_cast<KisGroupLayer *>(curParent);
+            bool badGroupMask = false;
+            if (!canFlattenAncestorGroup(g, image->colorSpace(), &badGroupMask)) {
+                return ("unsupported_ancestor_group");
+            }
+            if (!g->passThroughMode()) ++isolatedLevels;
+            ancestorGroups.append(KisGroupLayerSP(g));
+            chain.append(g);
+            curParent = g->parent().data();
+        }
+        if (curParent != image->rootLayer().data()) {
+            return ("detached_layer");
+        }
+        if (isolatedLevels > KisCuda::MAX_GROUP_DEPTH) {
+            return ("ancestor_groups_too_deep");
+        }
+        belowByLevel.resize(isolatedLevels + 1);
+
+        // Stack level that a container's children composite into
+        auto levelOf = [&](KisNode *container) {
+            int level = 0;
+            for (int ci = chain.size() - 1; ci >= 1; --ci) {      // outermost ancestor first
+                if (!static_cast<KisGroupLayer *>(chain[ci])->passThroughMode()) ++level;
+                if (chain[ci] == container) return level;
+            }
+            return 0;
+        };
+
+        auto addDevice = [&](KisPaintDeviceSP dev, const QString &op, float opacity, const QBitArray &flags,
+                             QVector<LayerStackEntry> *out) -> const char * {
+            if (!dev) return nullptr;
+            if (*dev->colorSpace() != *image->colorSpace()) return "other_layer_cs_mismatch";
+            const KisCuda::GpuBlendMode bm = KisGpuStrokeSession::mapBlendMode(op);
+            if (bm == KisCuda::BlendUnsupported) return "other_layer_unsupported_blend";
+            LayerStackEntry e;
+            e.device = dev;
+            if (imgRes) {
+                e.mirror = imgRes->mirrorForDevice(dev);
+                if (!e.mirror) return "mirror_alloc_failed";
+            }
+            e.blendMode = bm;
+            e.opacity = opacity;
+            e.channelMask = channelMaskFromFlags(flags, cudaFmt, false);
+            e.extent = dev->extent();
+            out->append(e);
+            return nullptr;
+        };
+
+        // One layer of a level, as the merge walker composites it.
+        std::function<const char *(KisLayer *, bool, QVector<LayerStackEntry> *)> addLayer;
+        addLayer = [&](KisLayer *layer, bool isAbove, QVector<LayerStackEntry> *out) -> const char * {
+            if (layer->isFakeNode()) return nullptr;
+            KisGroupLayer *group = qobject_cast<KisGroupLayer *>(layer);
+            if (group && group->passThroughMode()) {
+                // stock: a pass-through group's own projection is unused; its
+                // children composite here (projectionLeaf folds in its opacity)
+                if (!group->visible()) return nullptr;
+                for (KisNodeSP child = group->firstChild(); child; child = child->nextSibling()) {
+                    if (KisLayer *cl = qobject_cast<KisLayer *>(child.data())) {
+                        if (const char *err = addLayer(cl, isAbove, out)) return err;
+                    }
+                }
+                return nullptr;
+            }
+            if (!layer->projectionLeaf()->visible()) return nullptr;
+            if (isAbove && layer->projectionLeaf()->dependsOnLowerNodes()) {
+                return "adjustment_layer_above";
+            }
+            QVector<KisLayerStyleProjectionPlane::FlatPlane> styleBefore, styleAfter;
+            if (layer->layerStyle() && layer->layerStyle()->isEnabled()) {
+                auto *sp = dynamic_cast<KisLayerStyleProjectionPlane *>(layer->projectionPlane().data());
+                if (!sp || !sp->flattenSimple(&styleBefore, &styleAfter)) {
+                    return "layer_style_complex";      // overlay / knockout: CPU only
+                }
+            }
+            for (const auto &pl : styleBefore) {
+                if (const char *err = addDevice(pl.device, pl.compositeOpId, float(pl.opacity), pl.channelFlags, out)) return err;
+            }
+            if (const char *err = addDevice(layer->projection(), layer->compositeOpId(),
+                                            layer->projectionLeaf()->opacity() / 255.0f,
+                                            layer->projectionLeaf()->channelFlags(), out)) {
+                return err;
+            }
+            for (const auto &pl : styleAfter) {
+                if (const char *err = addDevice(pl.device, pl.compositeOpId, float(pl.opacity), pl.channelFlags, out)) return err;
+            }
+            return nullptr;
+        };
+
+        // Pass 1 (outermost -> innermost): lower siblings, into their level
+        for (int ci = chain.size() - 1; ci >= 0; --ci) {
+            KisNode *childOnPath = chain[ci];
+            KisNode *container = childOnPath->parent().data();
+            QVector<LayerStackEntry> &level = belowByLevel[levelOf(container)];
+            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
+                if (node.data() == childOnPath) break;
+                if (KisLayer *layer = qobject_cast<KisLayer *>(node.data())) {
+                    if (const char *err = addLayer(layer, false, &level)) return (err);
+                }
+            }
+        }
+
+        // Pass 2 (innermost -> outermost): upper siblings, then close the level
+        for (int ci = 0; ci < chain.size(); ++ci) {
+            KisNode *childOnPath = chain[ci];
+            KisNode *container = childOnPath->parent().data();
+            bool passed = false;
+            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
+                if (node.data() == childOnPath) {
+                    passed = true;
+                    continue;
+                }
+                if (!passed) continue;
+                if (KisLayer *layer = qobject_cast<KisLayer *>(node.data())) {
+                    if (const char *err = addLayer(layer, true, &above)) return (err);
+                }
+            }
+            KisGroupLayer *g = qobject_cast<KisGroupLayer *>(container);
+            if (g && container != image->rootLayer().data() && !g->passThroughMode()) {
+                LayerStackEntry pop;
+                pop.isPop = true;
+                pop.blendMode = KisGpuStrokeSession::mapBlendMode(g->compositeOpId());
+                if (pop.blendMode == KisCuda::BlendUnsupported) return ("ancestor_group_unsupported_blend");
+                pop.opacity = g->projectionLeaf()->opacity() / 255.0f;
+                pop.channelMask = channelMaskFromFlags(g->projectionLeaf()->channelFlags(), cudaFmt, false);
+                bool badMask = false;
+                if (KisTransparencyMaskSP gtm = findSingleTransparencyMask(g, &badMask)) {
+                    if (gtm->selection()) {
+                        pop.transMaskDev = gtm->selection()->projection();
+                        if (imgRes) pop.transMaskMirror = imgRes->mirrorForDevice(pop.transMaskDev);
+                    }
+                }
+                above.append(pop);
+            }
+        }
+
+        // The kernel walks at most MAX_ABOVE_LAYERS entries per pixel; the
+        // rest run as later passes onto the finished image level, so every
+        // group level must close within the first MAX_ABOVE_LAYERS.
+        for (int ai = KisCuda::MAX_ABOVE_LAYERS; ai < above.size(); ++ai) {
+            if (above[ai].isPop) return ("too_many_layers_in_groups");
+        }
+    }
+
+    return nullptr;
+}
+
 std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImageSP image,
                                                                          KisNodeSP targetNode,
                                                                          KisPaintDeviceSP targetDevice,
@@ -1808,6 +2070,10 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     const KisCuda::GpuBlendMode indMode = mapBlendMode(indirectCompositeOp);
     const KisCuda::GpuBlendMode strMode = mapBlendMode(strokeCompositeOp);
     const KisCuda::GpuBlendMode layMode = isolatedSelf ? KisCuda::BlendOver : mapBlendMode(paintLayer->compositeOpId());
+    // Copy as the brush's own blend mode: stock copies every dab's whole
+    // bounding square (clearing its corners) in build-up and the merge's
+    // dirty rects in wash; the stroke runs on the CPU to keep that exact.
+    if (strokeCompositeOp == COMPOSITE_COPY) return reject("copy_stroke_cpu_exact");
     if ((hasIndirectPainting && indMode == KisCuda::BlendUnsupported) ||
         strMode == KisCuda::BlendUnsupported ||
         layMode == KisCuda::BlendUnsupported) {
@@ -1822,102 +2088,12 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     std::shared_ptr<GpuImageResidency> imgRes = reg->getOrCreateImage(image.data());
     imgRes->waitPendingProjFlush();
 
-    QVector<LayerStackEntry> below;
+    QVector<QVector<LayerStackEntry>> belowByLevel(1);
     QVector<LayerStackEntry> above;
     QVector<KisGroupLayerSP> ancestorGroups;
-
-    if (!isolatedSelf) {
-        // Build ancestor chain from paintLayer up to rootLayer: chain[0] = paintLayer, chain.last() = direct child of rootLayer
-        QVector<KisNode *> chain;
-        chain.append(paintLayer);
-        KisNode *curParent = paintLayer->parent().data();
-        while (curParent && curParent != image->rootLayer().data()) {
-            KisGroupLayer *g = qobject_cast<KisGroupLayer *>(curParent);
-            bool badGroupMask = false;
-            if (!canFlattenAncestorGroup(g, image->colorSpace(), &badGroupMask)) {
-                return reject("unsupported_ancestor_group");
-            }
-            ancestorGroups.append(KisGroupLayerSP(g));
-            chain.append(g);
-            curParent = g->parent().data();
-        }
-        if (curParent != image->rootLayer().data()) {
-            return reject("detached_layer");
-        }
-
-        // Collect below layers from outermost (rootLayer) down to paintLayer's parent (bottom-to-top)
-        // and above layers from paintLayer's parent up to rootLayer (bottom-to-top).
-        auto makeEntry = [&](KisLayer *layer, bool isAbove, LayerStackEntry *out) -> const char * {
-            if (isAbove && layer->projectionLeaf()->dependsOnLowerNodes()) {
-                return "adjustment_layer_above";
-            }
-            KisPaintDeviceSP ldev = layer->projection();
-            if (!ldev || *ldev->colorSpace() != *image->colorSpace()) {
-                return "other_layer_cs_mismatch";
-            }
-            const KisCuda::GpuBlendMode bm = KisGpuStrokeSession::mapBlendMode(layer->compositeOpId());
-            if (bm == KisCuda::BlendUnsupported) {
-                return "other_layer_unsupported_blend";
-            }
-            out->device = ldev;
-            out->mirror = imgRes->mirrorForDevice(ldev);
-            if (!out->mirror) return "mirror_alloc_failed";
-            out->blendMode = bm;
-            out->opacity = layer->projectionLeaf()->opacity() / 255.0f;
-            out->channelMask = channelMaskFromFlags(layer->projectionLeaf()->channelFlags(), cudaFmt, false);
-            out->extent = ldev->extent();
-            return nullptr;
-        };
-
-        // Pass 1 (outermost -> innermost): gather below siblings
-        for (int ci = chain.size() - 1; ci >= 0; --ci) {
-            KisNode *childOnPath = chain[ci];
-            KisNode *container = childOnPath->parent().data();
-            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
-                if (node.data() == childOnPath) break;
-                KisLayer *layer = qobject_cast<KisLayer *>(node.data());
-                if (!layer || !layer->visible() || layer->isFakeNode()) continue;
-                LayerStackEntry entry;
-                if (const char *err = makeEntry(layer, false, &entry)) return reject(err);
-                below.append(entry);
-            }
-        }
-
-        // If the active animated paint layer has Onion Skins enabled, insert its cached onion-skin
-        // projection right beneath the active layer so GPU painting renders onion skins with 0 ms per-dab overhead!
-        if (KisPaintDeviceSP onionDev = paintLayer->cachedOnionSkinProjection()) {
-            if (*onionDev->colorSpace() == *image->colorSpace()) {
-                if (auto onionMirror = imgRes->mirrorForDevice(onionDev)) {
-                    LayerStackEntry onionEntry;
-                    onionEntry.device = onionDev;
-                    onionEntry.mirror = onionMirror;
-                    onionEntry.blendMode = layMode;
-                    onionEntry.opacity = paintLayer->projectionLeaf()->opacity() / 255.0f;
-                    onionEntry.channelMask = channelMaskFromFlags(paintLayer->projectionLeaf()->channelFlags(), cudaFmt, false);
-                    onionEntry.extent = onionDev->extent();
-                    below.append(onionEntry);
-                }
-            }
-        }
-
-        // Pass 2 (innermost -> outermost): gather above siblings
-        for (int ci = 0; ci < chain.size(); ++ci) {
-            KisNode *childOnPath = chain[ci];
-            KisNode *container = childOnPath->parent().data();
-            bool passed = false;
-            for (KisNodeSP node = container->firstChild(); node; node = node->nextSibling()) {
-                if (node.data() == childOnPath) {
-                    passed = true;
-                    continue;
-                }
-                if (!passed) continue;
-                KisLayer *layer = qobject_cast<KisLayer *>(node.data());
-                if (!layer || !layer->visible() || layer->isFakeNode()) continue;
-                LayerStackEntry entry;
-                if (const char *err = makeEntry(layer, true, &entry)) return reject(err);
-                above.append(entry);
-            }
-        }
+    if (const char *err = buildLayerStack(image, paintLayer, isolatedSelf, cudaFmt, imgRes,
+                                          belowByLevel, above, ancestorGroups)) {
+        return reject(err);
     }
 
     auto session = std::make_shared<KisGpuStrokeSession>();
@@ -1955,8 +2131,17 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
         d->maskingBrushMirror = std::make_unique<KisGpuLayerMirror>(KoColorSpaceRegistry::instance()->alpha8());
         d->maskingBrushOp = mapMaskingBrushOp(maskingCompositeOp);
     }
-    if (below.size() >= 1) {
+    if (!belowByLevel[0].isEmpty()) {
         d->backdropMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
+    }
+    for (int l = 1; l < belowByLevel.size(); ++l) {
+        d->groupBackdropMirrors.push_back(std::make_unique<KisGpuLayerMirror>(image->colorSpace()));
+    }
+    if (KisPaintDeviceSP onionDev = isolatedSelf ? KisPaintDeviceSP() : paintLayer->cachedOnionSkinProjection()) {
+        if (*onionDev->colorSpace() == *image->colorSpace()) {
+            d->onionDev = onionDev;
+            d->onionMirror = imgRes->mirrorForDevice(onionDev);
+        }
     }
     if (activeSelection) {
         d->selectionDev = activeSelection->projection();
@@ -1970,7 +2155,8 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
         d->activeTransMaskMirror = imgRes->mirrorForDevice(d->activeTransMaskDev);
     }
 
-    d->belowLayers = std::move(below);
+    d->belowLayers = belowByLevel[0];
+    d->groupBelowLayers = belowByLevel.mid(1);
     d->aboveLayers = std::move(above);
     d->ancestorGroups = std::move(ancestorGroups);
     d->active = true;
@@ -2174,7 +2360,8 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     m_d->smudgeCarryH = ch;
 
     const KisGpuLayerMirror *pickupMirror = useOverlayMode ? m_d->imgRes->projectionMirror.get() : m_d->activeMirror.get();
-    const QRect lookupRect = (srcRect.isEmpty() ? dabRect : srcRect);
+    // the blend reads the canvas under the dab and under the previous dab
+    const QRect lookupRect = srcRect.isEmpty() ? dabRect : (dabRect | srcRect);
     const int tc0 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.left());
     const int tc1 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.right());
     const int tr0 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.top());
@@ -2204,7 +2391,7 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     sp.colorFmt = m_d->cudaColorFmt;
     sp.isDulling = isDullingMode ? 1 : 0;
     sp.smearAlpha = smearAlpha ? 1 : 0;
-    sp.smudgeRate = m_d->smudgeInitialized ? float(std::clamp(smudgeRate, 0.0, 0.99)) : 0.0f;
+    sp.smudgeRate = float(std::clamp(smudgeRate, 0.0, 1.0));
     sp.colorRate = float(std::clamp(colorRate, 0.0, 1.0));
     sp.opacity = float(std::clamp(opacity, 0.0, 1.0));
     std::memcpy(sp.paintColor, maskDp.paintColor, sizeof(sp.paintColor));
@@ -2214,6 +2401,13 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     sp.carryHeight = ch;
     sp.dstRectX = dabRect.x();
     sp.dstRectY = dabRect.y();
+    sp.colorRateMode = m_d->strokeBlendMode;
+    {
+        const QRect prevDab = dabRect.translated(srcDelta);
+        const QPoint c = (srcRect.isEmpty() ? dabRect : prevDab).center();
+        sp.dullX = qBound(lookupRect.left(), c.x(), lookupRect.right());
+        sp.dullY = qBound(lookupRect.top(), c.y(), lookupRect.bottom());
+    }
 
     maskDp.minX = dabRect.left();
     maskDp.minY = dabRect.top();
@@ -2228,7 +2422,9 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     m_d->smudgeInitialized = true;
 
     KisCuda::GpuDabParams applyDp{};
-    m_d->fillCommonDabParams(applyDp, paintColor, dabRect, m_d->hasIndirect ? 1.0 : m_d->strokeOpacity, 1.0);
+    // stock: the final painter is COPY at full opacity, through the dab mask
+    m_d->fillCommonDabParams(applyDp, paintColor, dabRect, 1.0, 1.0);
+    if (!m_d->hasIndirect) applyDp.strokeBlendMode = KisCuda::BlendCopy;
     applyDp.dabKind = KisCuda::DabUploadedBuffer;
     applyDp.d_uploadedDab = d_dabPixels;
     applyDp.d_uploadedMaskU8 = d_dabMask;
@@ -2395,6 +2591,10 @@ bool KisGpuStrokeSession::stampUploadedDab(const KoColorSpace *srcColorSpace,
     dp.uploadedY = clipped.y();
     dp.uploadedW = w;
     dp.uploadedH = h;
+    // COPY replaces the whole rect on the CPU (outside the shape becomes
+    // transparent); Shapes Fill relies on it to release area a swing-back
+    // uncovers. Skipping alpha-0 pixels kept that area filled.
+    dp.uploadedCoversRect = copyWithModulatedAlpha;
 
     const bool ok = m_d->dispatchMacroTileJobs(clipped, dp, st);
     // Wait for async H2D from shared staging buffer before releasing strokeMutex

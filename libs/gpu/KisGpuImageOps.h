@@ -180,7 +180,9 @@ public:
                           const float fillRgba4[4],
                           float opacity,
                           bool copyMode,
-                          QRect *outFillExtent);
+                          QRect *outFillExtent,
+                          int channelMask = 0x0F,
+                          const quint8 *refPixel = nullptr);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

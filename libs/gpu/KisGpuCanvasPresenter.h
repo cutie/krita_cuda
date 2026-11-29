@@ -10,6 +10,7 @@
 #include <QVector>
 #include <KoColorConversionTransformation.h>
 
+class KisProofingConfiguration;
 class KoColorSpace;
 class KisGpuLayerMirror;
 
@@ -53,7 +54,17 @@ public:
                    int glInternalFormat,
                    int textureWidth,
                    int textureHeight,
-                   int numMipmapLevels);
+                   int numMipmapLevels,
+                   const KisProofingConfiguration *proofing = nullptr);   // soft proofing baked into the LUT
+    /// Whether the current configuration includes soft proofing.
+    bool isProofing() const;
+    /// Swap only the colour LUT for a new proofing state, keeping the GL
+    /// texture registrations (configure() would drop and re-register them).
+    bool updateProofing(const KoColorSpace *projectionCs,
+                        const KoColorSpace *textureCs,
+                        KoColorConversionTransformation::Intent renderingIntent,
+                        KoColorConversionTransformation::ConversionFlags conversionFlags,
+                        const KisProofingConfiguration *proofing);
 
     bool isConfigured() const;
     bool usesColorLut() const;

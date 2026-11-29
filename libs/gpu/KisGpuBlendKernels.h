@@ -67,14 +67,34 @@ enum GpuBlendMode : int {
     BlendGammaLight = 41,       // COMPOSITE_GAMMA_LIGHT
     BlendGlow = 42,             // COMPOSITE_GLOW
     BlendReflect = 43,          // COMPOSITE_REFLECT
-    BlendHardOverlay = 44       // COMPOSITE_HARD_OVERLAY
+    BlendHardOverlay = 44,      // COMPOSITE_HARD_OVERLAY
+    // Non-separable HSL / HSV variants (stock CFColor/CFHue/CFSaturation/CFLightness<HSLType|HSVType>)
+    BlendColorHSL = 45,
+    BlendHueHSL = 46,
+    BlendSaturationHSL = 47,
+    BlendLightnessHSL = 48,     // COMPOSITE_LIGHTNESS
+    BlendColorHSV = 49,
+    BlendHueHSV = 50,
+    BlendSaturationHSV = 51,
+    BlendValueHSV = 52,         // COMPOSITE_VALUE
+    BlendHardMixSofter = 53,    // COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP
+    BlendLuminositySAI = 54,    // COMPOSITE_LUMINOSITY_SAI (SC-alpha additive)
+    BlendColorDodgeHDR = 55     // COMPOSITE_DODGE_HDR (unclamped, float only)
 };
+
+__host__ __device__ inline bool isNonSeparableBlend(int mode)
+{
+    return (mode >= BlendColor && mode <= BlendTangentNormalmap)
+        || (mode >= BlendColorHSL && mode <= BlendValueHSV);
+}
 
 // Channel mask bits: bit0=R, bit1=G, bit2=B, bit3=A (0xF = all channels enabled; 0x7 = alpha locked / inheritAlpha)
 constexpr uint8_t CHANNEL_MASK_ALL = 0x0Fu;
 constexpr uint8_t CHANNEL_MASK_RGB_ONLY = 0x07u;
 
 constexpr int MAX_ABOVE_LAYERS = 8;
+// Isolated (non-pass-through) ancestor groups composited as nested levels
+constexpr int MAX_GROUP_DEPTH = 4;
 
 enum GpuDabKind : int {
     DabNone = 0,
@@ -107,6 +127,10 @@ struct GpuAboveLayerRef {
     int blendMode;
     float opacity;
     uint8_t channelMask;
+    // Pop: the current group level is finished; blend it (with this entry's
+    // mode/opacity/channels and transMask = the group's transparency mask)
+    // onto the level below. tile is unused.
+    int isPop;
 };
 
 struct GpuMacroTileStrokeJob {
@@ -119,6 +143,11 @@ struct GpuMacroTileStrokeJob {
     const uint8_t *layerTransMask;   // Optional active layer transparency mask Alpha8 macro-tile
     const uint8_t *belowTile;        // Pre-baked backdrop below active layer (nullptr => defaultBgPixel)
     uint8_t *projTile;               // Output image projection 256x256 macro-tile
+    // Group-local backdrops of isolated ancestor groups, outermost first
+    // (nullptr => transparent); the active layer composites onto the innermost.
+    const uint8_t *groupBelow[MAX_GROUP_DEPTH];
+    int numGroupLevels;
+    const uint8_t *onionTile;        // Active layer's onion skins, composited Behind it (stock KisPaintLayer)
     int numAboveLayers;
     GpuAboveLayerRef above[MAX_ABOVE_LAYERS];
 };
@@ -201,6 +230,9 @@ struct GpuDabParams {
     int uploadedY;
     int uploadedW;
     int uploadedH;
+    // Every pixel of the uploaded rect is written, transparent ones too
+    // (Copy with the coverage baked into alpha, as a CPU COPY fill does).
+    bool uploadedCoversRect;
 
     // Optional Brush Pattern Texture (wrapping Alpha8/float CUDA texture)
     cudaTextureObject_t patternTex;
@@ -240,6 +272,9 @@ struct GpuSmudgeParams {
     int carryHeight;
     int dstRectX;
     int dstRectY;
+    int colorRateMode;   // the brush's blend mode, used for the colour rate (stock m_colorRateOp)
+    int dullX;           // dulling colour: the centre pixel of the previous dab (smudge radius off)
+    int dullY;
 };
 
 void launchStampAndCompositeMacroTiles(const GpuMacroTileStrokeJob *d_jobs,

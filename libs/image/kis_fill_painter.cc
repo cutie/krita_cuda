@@ -275,11 +275,15 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
                 const float refRgba[4] = { float(rqc.redF()), float(rqc.greenF()), float(rqc.blueF()), float(rqc.alphaF()) };
                 const float fillRgba[4] = { float(fqc.redF()), float(fqc.greenF()), float(fqc.blueF()), float(fqc.alphaF()) };
                 QRect fillExt;
+                const QBitArray flags = channelFlags();
+                KoColor refRaw = refCol;                     // as KisScanlineFill compares it
+                refRaw.convertTo(sourceDevice->colorSpace());
                 if (KisGpuMergeHook::tryFloodFill(sourceDevice.data(), nullptr, device().data(),
                                                   startPoint, fillBoundsRect,
                                                   m_threshold, 100 - m_opacitySpread, untilColor,
                                                   refRgba, fillRgba, opacityF(),
-                                                  compositeOpId() == COMPOSITE_COPY, &fillExt)) {
+                                                  compositeOpId() == COMPOSITE_COPY, &fillExt,
+                                                  &flags, refRaw.data())) {
                     if (!fillExt.isEmpty()) {
                         addDirtyRect(fillExt);
                     }

@@ -149,6 +149,16 @@ void KisMultipleProjection::apply(KisPaintDeviceSP dstDevice, const QRect &rect,
     }
 }
 
+QVector<KisMultipleProjection::Plane> KisMultipleProjection::planes() const
+{
+    QReadLocker readLocker(&m_d->lock);
+    QVector<Plane> result;
+    for (auto it = m_d->planes.constBegin(); it != m_d->planes.constEnd(); ++it) {
+        result.append({it->device, it->compositeOpId, it->opacity, it->channelFlags});
+    }
+    return result;
+}
+
 KisPaintDeviceList KisMultipleProjection::getLodCapableDevices() const
 {
     QReadLocker readLocker(&m_d->lock);

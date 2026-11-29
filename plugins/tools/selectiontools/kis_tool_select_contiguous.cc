@@ -104,7 +104,10 @@ void KisToolSelectContiguous::beginPrimaryAction(KoPointerEvent *event)
 
     // -------------------------------
 
-    KisProcessingApplicator applicator(currentImage(), currentNode(),
+    // No node: selecting changes no pixels, and a node here makes end()
+    // (and every undo/redo) mark the whole layer dirty and recomposite the
+    // image (KisSelectionToolHelper's own applicator passes none either).
+    KisProcessingApplicator applicator(currentImage(), KisNodeSP(),
                                        KisProcessingApplicator::NONE,
                                        KisImageSignalVector(),
                                        kundo2_i18n("Select Contiguous Area"));

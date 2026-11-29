@@ -119,6 +119,11 @@ struct PresentParams {
     float defaultPixel[4];   // normalized R,G,B,A for absent macro-tiles
     cudaTextureObject_t lut; // 3D float4 LUT (R,G,B) -> monitor RGB, 0 = identity
     int lutSize;
+    // Soft-proofing gamut warning: the LUT's w is an out-of-gamut flag
+    // (0/1 at grid points); above 0.5 after interpolation the pixel shows
+    // the warning colour, as LCMS' alarm code would.
+    int gamutWarning;
+    float warningColor[3];
 };
 
 void launchPresentToGLSurfaces(const PresentJob *d_jobs,

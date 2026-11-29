@@ -7,6 +7,9 @@
 
 #include "kis_selection_filters.h"
 
+#include <QSemaphore>
+#include <QThreadPool>
+
 #include <algorithm>
 
 #include <klocalizedstring.h>
@@ -1030,162 +1033,155 @@ void KisAntiAliasSelectionFilter::findSpanExtremes(quint8 **scanlines, qint32 x,
 
 void KisAntiAliasSelectionFilter::process(KisPixelSelectionSP pixelSelection, const QRect &rect)
 {
+    if (rect.isEmpty()) return;
+
     const quint8 defaultPixel = *pixelSelection->defaultPixel().data();
     // Size of a scanline
     const quint32 bytesPerScanline = rect.width() + 2 * horizontalBorderSize;
     // Size of a scanline padded to a multiple of 8
     const quint32 bytesPerPaddedScanline = ((bytesPerScanline + 7) / 8) * 8;
 
-    // This buffer contains the number of consecutive scanlines needed to
-    // process the current scanline
-    QVector<quint8> buffer(bytesPerPaddedScanline * numberOfScanlines);
-
-    // These pointers point to the individual scanlines in the buffer
-    quint8 *scanlines[numberOfScanlines];
-    for (quint32 i = 0; i < numberOfScanlines; ++i) {
-        scanlines[i] = buffer.data() + i * bytesPerPaddedScanline;
-    }
-
-    // Initialize the scanlines
-    // Set the border scanlines on the top
-    for (qint32 i = 0; i < verticalBorderSize; ++i) {
-        memset(scanlines[i], defaultPixel, bytesPerScanline);
-    }
-    // Copy the first scanlines of the image
-    const quint32 numberOfFirstRows = qMin(rect.height(), numberOfScanlines - verticalBorderSize);
-    for (quint32 i = verticalBorderSize; i < verticalBorderSize + numberOfFirstRows; ++i) {
-        // Set the border pixels on the left
-        memset(scanlines[i], defaultPixel, horizontalBorderSize);
-        // Copy the pixel data
-        pixelSelection->readBytes(scanlines[i] + horizontalBorderSize, rect.x(), rect.y() + i - verticalBorderSize, rect.width(), 1);
-        // Set the border pixels on the right
-        memset(scanlines[i] + horizontalBorderSize + rect.width(), defaultPixel, horizontalBorderSize);
-    }
-    // Set the border scanlines on the bottom
-    if (verticalBorderSize + numberOfFirstRows < numberOfScanlines) {
-        for (quint32 i = verticalBorderSize + numberOfFirstRows; i < numberOfScanlines; ++i) {
-            memset(scanlines[i], defaultPixel, bytesPerScanline);
-        }
-    }
-    // Buffer that contains the current output scanline
-    QVector<quint8> antialiasedScanline(rect.width());
-    // Main loop
-    for (int y = 0; y < rect.height(); ++y)
+    // The original selection with borders: verticalBorderSize default rows
+    // above and below, horizontalBorderSize default pixels left and right.
+    // Every output row reads only these original values (rows y-border ..
+    // y+border), exactly like the rolling buffer of the serial version, so
+    // rows can be computed independently and in parallel.
+    const int paddedRows = rect.height() + 2 * verticalBorderSize;
+    QVector<quint8> source(int(bytesPerPaddedScanline) * paddedRows, defaultPixel);
     {
-        // Move to the next scanline
-        if (y > 0) {
-            // Update scanline pointers
-            std::rotate(std::begin(scanlines), std::begin(scanlines) + 1, std::end(scanlines));
-            // Copy the next scanline
-            if (y < rect.height() - verticalBorderSize) {
-                // Set the border pixels on the left
-                memset(scanlines[numberOfScanlines - 1], defaultPixel, horizontalBorderSize);
-                // Copy the pixel data
-                pixelSelection->readBytes(scanlines[numberOfScanlines - 1] + horizontalBorderSize, rect.x(), rect.y() + y + verticalBorderSize, rect.width(), 1);
-                // Set the border pixels on the right
-                memset(scanlines[numberOfScanlines - 1] + horizontalBorderSize + rect.width(), defaultPixel, horizontalBorderSize);
-            } else {
-                memset(scanlines[numberOfScanlines - 1], defaultPixel, bytesPerScanline);
-            }
+        QVector<quint8> plain(rect.width() * rect.height());
+        pixelSelection->readBytes(plain.data(), rect);
+        for (int r = 0; r < rect.height(); ++r) {
+            memcpy(source.data() + (r + verticalBorderSize) * bytesPerPaddedScanline + horizontalBorderSize,
+                   plain.constData() + r * rect.width(), rect.width());
         }
-        // Process the pixels in the current scanline
-        for (int x = 0; x < rect.width(); ++x)
-        {
-            // Get the current pixel and neighbors
-            quint8 *pixelPtrM = scanlines[currentScanlineIndex    ] + x + horizontalBorderSize;
-            quint8 *pixelPtrN = scanlines[currentScanlineIndex - 1] + x + horizontalBorderSize;
-            quint8 *pixelPtrS = scanlines[currentScanlineIndex + 1] + x + horizontalBorderSize;
-            const qint32 pixelNW = *(pixelPtrN - 1);
-            const qint32 pixelN  = *(pixelPtrN    );
-            const qint32 pixelNE = *(pixelPtrN + 1);
-            const qint32 pixelW  = *(pixelPtrM - 1);
-            const qint32 pixelM  = *(pixelPtrM    );
-            const qint32 pixelE  = *(pixelPtrM + 1);
-            const qint32 pixelSW = *(pixelPtrS - 1);
-            const qint32 pixelS  = *(pixelPtrS    );
-            const qint32 pixelSE = *(pixelPtrS + 1);
-            // Get the gradients
-            const qint32 rowNSum = (pixelNW >> 2) + (pixelN >> 1) + (pixelNE >> 2);
-            const qint32 rowMSum = (pixelW  >> 2) + (pixelM >> 1) + (pixelE  >> 2);
-            const qint32 rowSSum = (pixelSW >> 2) + (pixelS >> 1) + (pixelSE >> 2);
-            const qint32 colWSum = (pixelNW >> 2) + (pixelW >> 1) + (pixelSW >> 2);
-            const qint32 colMSum = (pixelN  >> 2) + (pixelM >> 1) + (pixelS  >> 2);
-            const qint32 colESum = (pixelNE >> 2) + (pixelE >> 1) + (pixelSE >> 2);
-            const qint32 gradientN = qAbs(rowMSum - rowNSum);
-            const qint32 gradientS = qAbs(rowSSum - rowMSum);
-            const qint32 gradientW = qAbs(colMSum - colWSum);
-            const qint32 gradientE = qAbs(colESum - colMSum);
-            // Get the maximum gradient
-            const qint32 maxGradientNS = qMax(gradientN, gradientS);
-            const qint32 maxGradientWE = qMax(gradientW, gradientE);
-            const qint32 maxGradient = qMax(maxGradientNS, maxGradientWE);
-            // Return early if the gradient is bellow some threshold (given by
-            // the value bellow which the jagged edge is not noticeable)
-            if (maxGradient < edgeThreshold) {
-                antialiasedScanline[x] = pixelM;
-                continue;
-            }
-            // Collect some info about the pixel and neighborhood
-            qint32 neighborPixel, gradient;
-            qint32 pixelOffset, rowMultiplier, colMultiplier;
-            if (maxGradientNS > maxGradientWE) {
-                // Horizontal span
-                if (gradientN > gradientS) {
-                    // The edge is formed with the top pixel
-                    neighborPixel = pixelN;
-                    gradient = gradientN;
-                    pixelOffset = -1;
-                } else {
-                    // The edge is formed with the bottom pixel
-                    neighborPixel = pixelS;
-                    gradient = gradientS;
-                    pixelOffset = 1;
-                }
-                rowMultiplier = 0;
-                colMultiplier = 1;
-            } else {
-                // Vertical span
-                if (gradientW > gradientE) {
-                    // The edge is formed with the left pixel
-                    neighborPixel = pixelW;
-                    gradient = gradientW;
-                    pixelOffset = -1;
-                } else {
-                    // The edge is formed with the right pixel
-                    neighborPixel = pixelE;
-                    gradient = gradientE;
-                    pixelOffset = 1;
-                }
-                rowMultiplier = 1;
-                colMultiplier = 0;
-            }
-            // Find the span extremes
-            const qint32 pixelAvg = (neighborPixel + pixelM) >> 1;
-            const qint32 currentPixelDiff = pixelM - pixelAvg;
-            qint32 negativePixelDiff, positivePixelDiff;
-            qint32 negativeSpanEndDistance, positiveSpanEndDistance;
-            bool negativeSpanExtremeValid, positiveSpanExtremeValid;
-            findSpanExtremes(scanlines, x, pixelOffset,
-                             rowMultiplier, colMultiplier,
-                             pixelAvg, gradient >> 2, currentPixelDiff,
-                             &negativeSpanEndDistance, &positiveSpanEndDistance,
-                             &negativePixelDiff, &positivePixelDiff,
-                             &negativeSpanExtremeValid, &positiveSpanExtremeValid);
-            // Get the interpolation value for this pixel given the span extent
-            // and perform linear interpolation between the current pixel and
-            // the edge neighbor
-            qint32 interpolationValue;
-            if (!getInterpolationValue(negativeSpanEndDistance, positiveSpanEndDistance,
-                                       negativePixelDiff, positivePixelDiff, currentPixelDiff,
-                                       negativeSpanExtremeValid, positiveSpanExtremeValid, &interpolationValue)) {
-                antialiasedScanline[x] = pixelM;
-            } else {
-                antialiasedScanline[x] = neighborPixel + ((pixelM - neighborPixel) * interpolationValue >> 8);
-            }
-        }
-        // Copy the scanline data to the mask
-        pixelSelection->writeBytes(antialiasedScanline.data(), rect.x(), rect.y() + y, rect.width(), 1);
     }
+    QVector<quint8> result(rect.width() * rect.height());
+
+    auto processRow = [&](int y) {
+        // These pointers point to the individual scanlines of the window
+        quint8 *scanlines[numberOfScanlines];
+        for (quint32 i = 0; i < numberOfScanlines; ++i) {
+            scanlines[i] = source.data() + (y + int(i)) * bytesPerPaddedScanline;
+        }
+        quint8 *antialiasedScanline = result.data() + y * rect.width();
+
+    // Process the pixels in the current scanline
+    for (int x = 0; x < rect.width(); ++x)
+    {
+        // Get the current pixel and neighbors
+        quint8 *pixelPtrM = scanlines[currentScanlineIndex    ] + x + horizontalBorderSize;
+        quint8 *pixelPtrN = scanlines[currentScanlineIndex - 1] + x + horizontalBorderSize;
+        quint8 *pixelPtrS = scanlines[currentScanlineIndex + 1] + x + horizontalBorderSize;
+        const qint32 pixelNW = *(pixelPtrN - 1);
+        const qint32 pixelN  = *(pixelPtrN    );
+        const qint32 pixelNE = *(pixelPtrN + 1);
+        const qint32 pixelW  = *(pixelPtrM - 1);
+        const qint32 pixelM  = *(pixelPtrM    );
+        const qint32 pixelE  = *(pixelPtrM + 1);
+        const qint32 pixelSW = *(pixelPtrS - 1);
+        const qint32 pixelS  = *(pixelPtrS    );
+        const qint32 pixelSE = *(pixelPtrS + 1);
+        // Get the gradients
+        const qint32 rowNSum = (pixelNW >> 2) + (pixelN >> 1) + (pixelNE >> 2);
+        const qint32 rowMSum = (pixelW  >> 2) + (pixelM >> 1) + (pixelE  >> 2);
+        const qint32 rowSSum = (pixelSW >> 2) + (pixelS >> 1) + (pixelSE >> 2);
+        const qint32 colWSum = (pixelNW >> 2) + (pixelW >> 1) + (pixelSW >> 2);
+        const qint32 colMSum = (pixelN  >> 2) + (pixelM >> 1) + (pixelS  >> 2);
+        const qint32 colESum = (pixelNE >> 2) + (pixelE >> 1) + (pixelSE >> 2);
+        const qint32 gradientN = qAbs(rowMSum - rowNSum);
+        const qint32 gradientS = qAbs(rowSSum - rowMSum);
+        const qint32 gradientW = qAbs(colMSum - colWSum);
+        const qint32 gradientE = qAbs(colESum - colMSum);
+        // Get the maximum gradient
+        const qint32 maxGradientNS = qMax(gradientN, gradientS);
+        const qint32 maxGradientWE = qMax(gradientW, gradientE);
+        const qint32 maxGradient = qMax(maxGradientNS, maxGradientWE);
+        // Return early if the gradient is bellow some threshold (given by
+        // the value bellow which the jagged edge is not noticeable)
+        if (maxGradient < edgeThreshold) {
+            antialiasedScanline[x] = pixelM;
+            continue;
+        }
+        // Collect some info about the pixel and neighborhood
+        qint32 neighborPixel, gradient;
+        qint32 pixelOffset, rowMultiplier, colMultiplier;
+        if (maxGradientNS > maxGradientWE) {
+            // Horizontal span
+            if (gradientN > gradientS) {
+                // The edge is formed with the top pixel
+                neighborPixel = pixelN;
+                gradient = gradientN;
+                pixelOffset = -1;
+            } else {
+                // The edge is formed with the bottom pixel
+                neighborPixel = pixelS;
+                gradient = gradientS;
+                pixelOffset = 1;
+            }
+            rowMultiplier = 0;
+            colMultiplier = 1;
+        } else {
+            // Vertical span
+            if (gradientW > gradientE) {
+                // The edge is formed with the left pixel
+                neighborPixel = pixelW;
+                gradient = gradientW;
+                pixelOffset = -1;
+            } else {
+                // The edge is formed with the right pixel
+                neighborPixel = pixelE;
+                gradient = gradientE;
+                pixelOffset = 1;
+            }
+            rowMultiplier = 1;
+            colMultiplier = 0;
+        }
+        // Find the span extremes
+        const qint32 pixelAvg = (neighborPixel + pixelM) >> 1;
+        const qint32 currentPixelDiff = pixelM - pixelAvg;
+        qint32 negativePixelDiff, positivePixelDiff;
+        qint32 negativeSpanEndDistance, positiveSpanEndDistance;
+        bool negativeSpanExtremeValid, positiveSpanExtremeValid;
+        findSpanExtremes(scanlines, x, pixelOffset,
+                         rowMultiplier, colMultiplier,
+                         pixelAvg, gradient >> 2, currentPixelDiff,
+                         &negativeSpanEndDistance, &positiveSpanEndDistance,
+                         &negativePixelDiff, &positivePixelDiff,
+                         &negativeSpanExtremeValid, &positiveSpanExtremeValid);
+        // Get the interpolation value for this pixel given the span extent
+        // and perform linear interpolation between the current pixel and
+        // the edge neighbor
+        qint32 interpolationValue;
+        if (!getInterpolationValue(negativeSpanEndDistance, positiveSpanEndDistance,
+                                   negativePixelDiff, positivePixelDiff, currentPixelDiff,
+                                   negativeSpanExtremeValid, positiveSpanExtremeValid, &interpolationValue)) {
+            antialiasedScanline[x] = pixelM;
+        } else {
+            antialiasedScanline[x] = neighborPixel + ((pixelM - neighborPixel) * interpolationValue >> 8);
+        }
+    }
+    };
+
+    const int bands = (rect.height() >= 64 && qint64(rect.width()) * rect.height() >= 65536)
+        ? qMin(rect.height() / 16, qMax(1, QThreadPool::globalInstance()->maxThreadCount()))
+        : 1;
+    if (bands <= 1) {
+        for (int y = 0; y < rect.height(); ++y) processRow(y);
+    } else {
+        QSemaphore done;
+        for (int b = 0; b < bands; ++b) {
+            const int y0 = rect.height() * b / bands;
+            const int y1 = rect.height() * (b + 1) / bands;
+            QThreadPool::globalInstance()->start([&, y0, y1]() {
+                for (int y = y0; y < y1; ++y) processRow(y);
+                done.release();
+            });
+        }
+        done.acquire(bands);
+    }
+
+    pixelSelection->writeBytes(result.constData(), rect);
 }
 
 KisGrowUntilDarkestPixelSelectionFilter::KisGrowUntilDarkestPixelSelectionFilter(qint32 radius,

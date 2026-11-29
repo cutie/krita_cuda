@@ -6,6 +6,9 @@
  *  stock CPU path (KisOpenGLUpdateInfoBuilder -> glTexSubImage2D -> glGenerateMipmap).
  */
 #include <QtTest>
+#include <KoColorProfile.h>
+#include <QFile>
+#include <KisProofingConfiguration.h>
 #include <kistest.h>
 #include <QElapsedTimer>
 #include <QOffscreenSurface>
@@ -54,6 +57,8 @@ private Q_SLOTS:
     void testPartialDabPresentMatchesCpu_data();
     void testPartialDabPresentMatchesCpu();
     void benchmark4000pxDirtyPresent();
+    void testSoftProofingMatchesCpu();
+    void benchmarkSoftProofingRefresh();
 
 private:
     QOpenGLContext *m_ctx = nullptr;
@@ -424,6 +429,158 @@ void KisGpuCanvasPresentTest::benchmark4000pxDirtyPresent()
                     qPrintable(cs->name()), median(cpuMs), median(gpuMs), gpuFirst, median(cpuMs) / std::max(1e-6, median(gpuMs)));
         std::fflush(stdout);
     }
+}
+
+namespace {
+KisProofingConfigurationSP fograProofing(bool gamutCheck)
+{
+    static const KoColorProfile *fogra = nullptr;
+    if (!fogra) {
+        QFile f("/usr/share/color/icc/colord/FOGRA39L_coated.icc");
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        fogra = KoColorSpaceRegistry::instance()->createColorProfile(CMYKAColorModelID.id(),
+                                                                     Integer8BitsColorDepthID.id(), f.readAll());
+        if (!fogra) return {};
+        KoColorSpaceRegistry::instance()->addProfile(const_cast<KoColorProfile *>(fogra));
+    }
+    KisProofingConfigurationSP cfg(new KisProofingConfiguration);
+    cfg->proofingModel = CMYKAColorModelID.id();
+    cfg->proofingDepth = Integer8BitsColorDepthID.id();
+    cfg->proofingProfile = fogra->name();
+    cfg->conversionIntent = KoColorConversionTransformation::IntentPerceptual;
+    cfg->useBlackPointCompensationFirstTransform = true;
+    cfg->displayFlags = KoColorConversionTransformation::SoftProofing | KoColorConversionTransformation::BlackpointCompensation;
+    if (gamutCheck) cfg->displayFlags |= KoColorConversionTransformation::GamutCheck;
+    cfg->warningColor = KoColor(QColor(0, 255, 0), KoColorSpaceRegistry::instance()->rgb8());
+    return cfg;
+}
+}
+
+void KisGpuCanvasPresentTest::testSoftProofingMatchesCpu()
+{
+    for (bool gamutCheck : {false, true}) {
+        KisProofingConfigurationSP cfg = fograProofing(gamutCheck);
+        QVERIFY2(cfg, "FOGRA39 profile not available");
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        const QRect bounds(0, 0, 1000, 700);
+        KisImageSP image = new KisImage(nullptr, bounds.width(), bounds.height(), cs, "proof");
+        KisPaintLayerSP layer = new KisPaintLayer(image, "L1", OPACITY_OPAQUE_U8);
+        fillPattern(layer->paintDevice(), bounds, 77);
+        image->addNode(layer, image->rootLayer());
+        image->initialRefreshGraph();
+        auto intent = KoColorConversionTransformation::IntentPerceptual;
+        auto flags = KoColorConversionTransformation::HighQuality;
+
+        KisOpenGLImageTexturesSP cpu = KisOpenGLImageTextures::createImageTextures(image, cs->profile(), intent, flags);
+        cpu->setGpuPresentAllowed(false);
+        cpu->initGL(m_ctx->functions());
+        cpu->setProofingConfig(cfg);
+        cpu->recalculateCache(cpu->updateCache(bounds, image), false);
+
+        KisOpenGLImageTexturesSP gpu = KisOpenGLImageTextures::createImageTextures(image, cs->profile(), intent, flags);
+        gpu->setGpuPresentAllowed(true);
+        gpu->initGL(m_ctx->functions());
+        gpu->setProofingConfig(cfg);
+        QVERIFY(gpu->isGpuPresentActive());
+        KisConfig kcfg(true);
+        const int texSize = kcfg.openGLTextureSize();
+        const int levels = kcfg.numMipmapLevels();
+        scribbleTiles(gpu, image, texSize, levels);
+        QVERIFY(gpu->presentFromCpuProjection(bounds, true));
+        KisCudaContext::instance()->synchronizeCompute();
+        glFinish();
+
+        const Diff d = compareAll(cpu, gpu, image, texSize, levels);
+        std::printf("    soft proofing FOGRA39%s: max |CPU - GPU| level0 = %g, mips = %g\n",
+                    gamutCheck ? " + gamut warning" : "", d.level0, d.mips);
+        // The CPU path runs LCMS's 8-bit proofing transform, which LCMS
+        // itself approximates with precalculated tables; the LUT samples the
+        // exact 16-bit transform. ±6 levels covers that difference. With the
+        // gamut warning, only pixels straddling the gamut edge may flip.
+        if (!gamutCheck) {
+            QVERIFY2(d.level0 <= 6.0, "proofing LUT too far from LCMS");
+        } else {
+            // count texels off by more than 6 levels (level 0)
+            std::vector<double> a, b;
+            const GLint fmt = internalFormatOfTile(cpu->getTextureTileCR(0, 0));
+            long bad = 0, total = 0, warnCpu = 0, warnGpu = 0;
+            for (int row = 0; row < numRows(cpu, image); ++row) {
+                for (int col = 0; col < numCols(cpu, image); ++col) {
+                    readLevel(cpu->getTextureTileCR(col, row), 0, texSize, texSize, fmt, a);
+                    readLevel(gpu->getTextureTileCR(col, row), 0, texSize, texSize, fmt, b);
+                    for (size_t i = 0; i + 3 < a.size(); i += 4) {
+                        auto isWarn = [&](const std::vector<double> &v) {
+                            const double sc = scaleFor(fmt);
+                            return std::abs(v[i + 1] * sc - 255) < 3 && v[i] * sc < 3 && v[i + 2] * sc < 3;
+                        };
+                        warnCpu += isWarn(a);
+                        warnGpu += isWarn(b);
+                        double m = 0;
+                        for (int k = 0; k < 3; ++k) m = std::max(m, std::abs(a[i + k] - b[i + k]) * scaleFor(fmt));
+                        bad += m > 6.0;
+                        ++total;
+                    }
+                }
+            }
+            std::printf("    gamut warning: %ld of %ld texels off by more than 6 levels (%.3f%%); warning-coloured cpu=%ld gpu=%ld\n",
+                        bad, total, 100.0 * bad / total, warnCpu, warnGpu);
+            QVERIFY2(bad * 100 < total, "gamut warning differs on more than 1% of texels");
+        }
+    }
+}
+
+void KisGpuCanvasPresentTest::benchmarkSoftProofingRefresh()
+{
+    KisProofingConfigurationSP cfg = fograProofing(false);
+    QVERIFY(cfg);
+    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+    const QRect bounds(0, 0, 4000, 4000);
+    KisImageSP image = new KisImage(nullptr, bounds.width(), bounds.height(), cs, "proof-bench");
+    KisPaintLayerSP layer = new KisPaintLayer(image, "L1", OPACITY_OPAQUE_U8);
+    fillPattern(layer->paintDevice(), bounds, 5);
+    image->addNode(layer, image->rootLayer());
+    image->initialRefreshGraph();
+    auto intent = KoColorConversionTransformation::IntentPerceptual;
+    auto flags = KoColorConversionTransformation::HighQuality;
+
+    KisOpenGLImageTexturesSP cpu = KisOpenGLImageTextures::createImageTextures(image, cs->profile(), intent, flags);
+    cpu->setGpuPresentAllowed(false);
+    cpu->initGL(m_ctx->functions());
+    QElapsedTimer t;
+    t.start();
+    cpu->setProofingConfig(cfg);
+    cpu->recalculateCache(cpu->updateCache(bounds, image), false);
+    glFinish();
+    const double cpuMs = t.nsecsElapsed() * 1e-6;
+
+    KisOpenGLImageTexturesSP gpu = KisOpenGLImageTextures::createImageTextures(image, cs->profile(), intent, flags);
+    gpu->setGpuPresentAllowed(true);
+    gpu->initGL(m_ctx->functions());
+    t.restart();
+    gpu->setProofingConfig(cfg);
+    const double lutMs = t.nsecsElapsed() * 1e-6;
+    QVERIFY(gpu->presentFromCpuProjection(bounds, true));
+    KisCudaContext::instance()->synchronizeCompute();
+    glFinish();
+    const double gpuMs = t.nsecsElapsed() * 1e-6;
+    t.restart();
+    QVERIFY(gpu->presentFromCpuProjection(bounds, true));       // a later full repaint
+    KisCudaContext::instance()->synchronizeCompute();
+    glFinish();
+    const double againMs = t.nsecsElapsed() * 1e-6;
+    // toggling soft proofing off and on again
+    KisProofingConfigurationSP off(new KisProofingConfiguration(*cfg));
+    off->displayFlags.setFlag(KoColorConversionTransformation::SoftProofing, false);
+    gpu->setProofingConfig(off);
+    t.restart();
+    gpu->setProofingConfig(cfg);
+    std::printf("    re-enable: setProofingConfig %.1f ms\n", t.nsecsElapsed() * 1e-6);
+    QVERIFY(gpu->presentFromCpuProjection(bounds, true));
+    KisCudaContext::instance()->synchronizeCompute();
+    glFinish();
+    std::printf("    re-enable soft proofing (cached LUT) + full refresh: %.1f ms\n", t.nsecsElapsed() * 1e-6);
+    std::printf("    4000x4000 soft proofing on (full refresh): cpu=%.1f ms  gpu=%.1f ms (LUT build %.1f ms)  repaint=%.1f ms\n",
+                cpuMs, gpuMs, lutMs, againMs);
 }
 
 KISTEST_MAIN(KisGpuCanvasPresentTest)

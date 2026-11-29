@@ -257,6 +257,29 @@ void KisLayerStyleProjectionPlane::Private::applyComplexPlane(KisPainter *painte
     }
 }
 
+bool KisLayerStyleProjectionPlane::flattenSimple(QVector<FlatPlane> *before, QVector<FlatPlane> *after) const
+{
+    before->clear();
+    after->clear();
+    if (!m_d->style->isEnabled()) return true;
+    if (m_d->hasOverlayStyles() || m_d->hasKnockoutStyles()) return false;
+
+    const qreal layerOpacity = qreal(m_d->sourceLayer->opacity()) / OPACITY_OPAQUE_U8;
+    const QBitArray layerFlags = m_d->sourceLayer->channelFlags();
+    auto collect = [&](const QVector<KisLayerStyleFilterProjectionPlaneSP> &planes, QVector<FlatPlane> *out) {
+        for (const KisLayerStyleFilterProjectionPlaneSP &plane : planes) {
+            for (const KisMultipleProjection::Plane &p : plane->renderedPlanes()) {
+                out->append({p.device, p.compositeOpId,
+                             KritaUtils::mergeOpacityF(qreal(p.opacity) / OPACITY_OPAQUE_U8, layerOpacity),
+                             KritaUtils::mergeChannelFlags(p.channelFlags, layerFlags)});
+            }
+        }
+    };
+    collect(m_d->stylesBefore, before);
+    collect(m_d->stylesAfter, after);
+    return true;
+}
+
 void KisLayerStyleProjectionPlane::apply(KisPainter *painter, const QRect &rect)
 {
     KisLayerProjectionPlaneSP sourcePlane = m_d->sourceProjectionPlane.toStrongRef();
