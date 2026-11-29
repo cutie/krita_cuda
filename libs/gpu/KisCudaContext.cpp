@@ -5,6 +5,7 @@
 
 #include <QMutex>
 #include <QMutexLocker>
+#include <QOpenGLContext>
 #include <QtGui/qopengl.h>
 #include <cuda_gl_interop.h>
 #include <cstring>
@@ -216,7 +217,7 @@ KisCudaGLTextureInterop::~KisCudaGLTextureInterop()
 bool KisCudaGLTextureInterop::registerGLTexture2D(unsigned int glTextureId, bool writeDiscard)
 {
     unregister();
-    if (glTextureId == 0 || !KisCudaContext::instance()->isAvailable()) {
+    if (glTextureId == 0 || !KisCudaContext::instance()->isAvailable() || !QOpenGLContext::currentContext()) {
         return false;
     }
     cudaSetDevice(KisCudaContext::instance()->primaryDevice());
@@ -239,7 +240,9 @@ void KisCudaGLTextureInterop::unregister()
         unmapSurface(nullptr);
     }
     if (m_resource != nullptr) {
-        cudaGraphicsUnregisterResource(m_resource);
+        if (QOpenGLContext::currentContext()) {
+            cudaGraphicsUnregisterResource(m_resource);
+        }
         m_resource = nullptr;
     }
 }
@@ -251,7 +254,7 @@ bool KisCudaGLTextureInterop::isRegistered() const
 
 cudaSurfaceObject_t KisCudaGLTextureInterop::mapSurface(cudaStream_t stream)
 {
-    if (!m_resource) {
+    if (!m_resource || !QOpenGLContext::currentContext()) {
         return 0;
     }
     if (m_mapped && m_surface != 0) {
@@ -287,6 +290,8 @@ void KisCudaGLTextureInterop::unmapSurface(cudaStream_t stream)
         cudaDestroySurfaceObject(m_surface);
         m_surface = 0;
     }
-    cudaGraphicsUnmapResources(1, &m_resource, stream);
+    if (QOpenGLContext::currentContext()) {
+        cudaGraphicsUnmapResources(1, &m_resource, stream);
+    }
     m_mapped = false;
 }

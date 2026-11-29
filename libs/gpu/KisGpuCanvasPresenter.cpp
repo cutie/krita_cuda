@@ -8,6 +8,7 @@
 #include "KisGpuTileCache.h"
 
 #include <QHash>
+#include <QOpenGLContext>
 #include <QtGui/qopengl.h>
 #include <cuda_gl_interop.h>
 
@@ -174,7 +175,11 @@ struct KisGpuCanvasPresenter::Private {
             e.arrays[i] = nullptr;
         }
         if (e.resource) {
-            cudaGraphicsUnregisterResource(e.resource);
+            // Never call cudaGraphicsUnregisterResource without a live, current GL context
+            // (NVIDIA libcuda crashes if the owning GL context was already destroyed).
+            if (QOpenGLContext::currentContext()) {
+                cudaGraphicsUnregisterResource(e.resource);
+            }
             e.resource = nullptr;
         }
     }
@@ -298,6 +303,7 @@ KisGpuCanvasPresenter::~KisGpuCanvasPresenter()
 
 bool KisGpuCanvasPresenter::isAvailableForCurrentGLContext()
 {
+    if (!QOpenGLContext::currentContext()) return false;
     KisCudaContext *ctx = KisCudaContext::instance();
     if (!ctx->isAvailable()) return false;
 
@@ -370,7 +376,7 @@ bool KisGpuCanvasPresenter::usesColorLut() const
 
 bool KisGpuCanvasPresenter::preRegisterTexture(unsigned int textureId)
 {
-    if (!m_d->configured || textureId == 0) return false;
+    if (!m_d->configured || textureId == 0 || !QOpenGLContext::currentContext()) return false;
     if (m_d->textures.contains(textureId)) return true;
     cudaSetDevice(KisCudaContext::instance()->primaryDevice());
     TextureEntry e;
@@ -403,7 +409,7 @@ bool KisGpuCanvasPresenter::present(const KisGpuLayerMirror &projection,
                                     const quint8 *defaultPixel,
                                     bool generateMips)
 {
-    if (!m_d->configured || imageBounds.isEmpty()) return false;
+    if (!m_d->configured || imageBounds.isEmpty() || !QOpenGLContext::currentContext()) return false;
     if (srcFormatFor(projection.format()) != m_d->srcFormat) return false;
     if (targets.isEmpty()) return true;
 

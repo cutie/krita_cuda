@@ -230,6 +230,13 @@ void KisOpenGLCanvas2::initializeGL()
 {
     d->renderer->initializeGL();
     KisOpenGLSync::init(context());
+    if (QOpenGLContext *ctx = context()) {
+        connect(ctx, &QOpenGLContext::aboutToBeDestroyed, this, [this]() {
+            if (d && d->renderer && d->renderer->openGLImageTextures()) {
+                d->renderer->openGLImageTextures()->releaseGpuInterop();
+            }
+        }, Qt::DirectConnection);
+    }
 }
 
 void KisOpenGLCanvas2::resizeGL(int width, int height)
