@@ -91,6 +91,10 @@
 #include <signal.h>
 #endif
 
+#ifdef Q_OS_UNIX
+#include <csignal>
+#endif
+
 #if defined HAVE_KCRASH
 #include <kcrash.h>
 #elif defined USE_DRMINGW
@@ -216,6 +220,12 @@ Java_org_krita_android_JNIWrappers_openFileFromIntent(JNIEnv* /*env*/,
 
 extern "C" MAIN_EXPORT int MAIN_FN(int argc, char **argv)
 {
+#ifdef Q_OS_UNIX
+    // Prevent broken pipes (e.g. MLT/PipeWire audio teardown or plugin sockets on tab switch)
+    // from silently terminating Krita without a crash handler.
+    signal(SIGPIPE, SIG_IGN);
+#endif
+
 #ifdef Q_OS_ANDROID
     KisAndroidUtils::performInitialSetup();
 #endif
