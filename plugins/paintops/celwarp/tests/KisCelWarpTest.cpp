@@ -108,6 +108,21 @@ private Q_SLOTS:
         }
     }
 
+    // Big images get a coarser grid; it must stay a power of two (a 6-px
+    // grid made KisLiquifyTransformWorker assert and abort Krita).
+    void testLargeImageGrid()
+    {
+        for (QSize sz : {QSize(3000, 3000), QSize(5000, 3500), QSize(9000, 7000)}) {
+            KisImageSP image = new KisImage(0, sz.width(), sz.height(), KoColorSpaceRegistry::instance()->rgb8(), "big");
+            KisPaintDeviceSP dev = makeDevice(image);
+            auto s = session(dev);
+            QVERIFY(s->worker());
+            const int p = s->m_precision;
+            QVERIFY2((p & (p - 1)) == 0, qPrintable(QString::number(p)));
+            QCOMPARE(s->worker()->originalPoints().size(), s->worker()->gridSize().width() * s->worker()->gridSize().height());
+        }
+    }
+
     // A warped two-colour edge only ever shows the two colours or a blend
     // of exactly those two: no halos, no ringing, no invented colours.
     void testNoNewColours()

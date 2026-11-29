@@ -64,7 +64,11 @@ KisCelWarpSession::KisCelWarpSession(KisPaintDeviceSP dev)
         m_srcBounds = dev->extent() | QRect(0, 0, 1, 1);
     }
     const qreal area = qreal(m_srcBounds.width()) * m_srcBounds.height();
-    m_precision = qMax(4, int(std::ceil(std::sqrt(area / MAX_GRID_POINTS))));
+    // The grid code aligns with a bitmask (calcGridDimension): the spacing
+    // must be a power of two, or KisLiquifyTransformWorker asserts.
+    const int wanted = qMax(4, int(std::ceil(std::sqrt(area / MAX_GRID_POINTS))));
+    m_precision = 4;
+    while (m_precision < wanted) m_precision *= 2;
     m_snapshot->setDefaultPixel(dev->defaultPixel());
     reset();
 }
