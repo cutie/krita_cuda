@@ -448,6 +448,22 @@ public Q_SLOTS:
     bool setPixelData(QByteArray value, int x, int y, int w, int h);
 
     /**
+     * @brief setDirtyRect tells Krita that this node's pixels changed inside the given
+     * rectangle, so the image recomposites (and the canvas repaints) just that area.
+     *
+     * setPixelData() writes the paint device without telling anyone; before this, the
+     * only way to show the change was Document.refreshProjection(), which recomposites
+     * the whole image and blocks. Like setPixelData() itself, this is NOT undoable: it
+     * only schedules a projection update.
+     *
+     * @param x left edge, in image pixels
+     * @param y top edge
+     * @param w width
+     * @param h height
+     */
+    void setDirtyRect(int x, int y, int w, int h);
+
+    /**
      * @brief bounds return the exact bounds of the node's paint device
      * @return the bounds, or an empty QRect if the node has no paint device or is empty.
      */

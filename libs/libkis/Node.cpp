@@ -610,6 +610,12 @@ bool Node::setPixelData(QByteArray value, int x, int y, int w, int h)
     return true;
 }
 
+void Node::setDirtyRect(int x, int y, int w, int h)
+{
+    if (!d->node || w <= 0 || h <= 0) return;
+    d->node->setDirty(QRect(x, y, w, h));
+}
+
 QRect Node::bounds() const
 {
     if (!d->node) return QRect();
