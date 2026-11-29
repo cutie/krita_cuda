@@ -1,0 +1,286 @@
+/*
+ *  SPDX-FileCopyrightText: 2026 Krita contributors
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "KisCelWarpSession.h"
+
+#include <cmath>
+
+#include <KoCompositeOpRegistry.h>
+#include <kis_algebra_2d.h>
+#include <kis_default_bounds_base.h>
+#include <kis_four_point_interpolator_backward.h>
+#include <kis_grid_interpolation_tools.h>
+#include <kis_liquify_transform_worker.h>
+#include <kis_paint_device.h>
+#include <kis_painter.h>
+
+namespace {
+QMutex s_registryMutex;
+QVector<QSharedPointer<KisCelWarpSession>> s_registry;
+
+const int MAX_HISTORY = 12;          // undo steps that keep the grid
+const int MAX_GRID_POINTS = 300000;  // bounds the grid's memory per state
+}
+
+QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquire(KisPaintDeviceSP dev)
+{
+    QMutexLocker l(&s_registryMutex);
+
+    for (int i = s_registry.size() - 1; i >= 0; --i) {
+        if (!s_registry[i]->m_device) s_registry.removeAt(i);
+    }
+    for (const auto &s : s_registry) {
+        if (s->m_device.data() != dev.data()) continue;
+
+        QMutexLocker sl(&s->m_mutex);
+        const bool untouched = !s->m_history.isEmpty()
+            && s->m_history.last().seqNo == dev->sequenceNumber();
+        if (!untouched && !s->restoreMatching()) {
+            s->reset();      // the warped area was edited by something else: commit
+        }
+        return s;
+    }
+
+    QSharedPointer<KisCelWarpSession> s(new KisCelWarpSession(dev));
+    s_registry.append(s);
+    return s;
+}
+
+void KisCelWarpSession::commitAll()
+{
+    QMutexLocker l(&s_registryMutex);
+    s_registry.clear();
+}
+
+KisCelWarpSession::KisCelWarpSession(KisPaintDeviceSP dev)
+    : m_device(dev)
+    , m_snapshot(new KisPaintDevice(dev->colorSpace()))
+    , m_scratch(new KisPaintDevice(dev->colorSpace()))
+{
+    m_srcBounds = dev->defaultBounds()->bounds();
+    if (m_srcBounds.isEmpty()) {
+        m_srcBounds = dev->extent() | QRect(0, 0, 1, 1);
+    }
+    const qreal area = qreal(m_srcBounds.width()) * m_srcBounds.height();
+    m_precision = qMax(4, int(std::ceil(std::sqrt(area / MAX_GRID_POINTS))));
+    m_snapshot->setDefaultPixel(dev->defaultPixel());
+    reset();
+}
+
+KisCelWarpSession::~KisCelWarpSession()
+{
+}
+
+KisLiquifyTransformWorker *KisCelWarpSession::worker() const
+{
+    return m_worker.data();
+}
+
+void KisCelWarpSession::reset()
+{
+    m_worker.reset(new KisLiquifyTransformWorker(m_srcBounds, nullptr, m_precision));
+    m_touched = QRegion();
+    m_history.clear();
+    m_snapshot->clear();
+}
+
+bool KisCelWarpSession::restoreMatching()
+{
+    for (int i = m_history.size() - 1; i >= 0; --i) {
+        const Entry &e = m_history[i];
+        if (hashTouched(e.touched) != e.hash) continue;
+
+        m_worker.reset(new KisLiquifyTransformWorker(*e.worker));
+        m_touched = e.touched;     // outside it the snapshot is refilled lazily
+        m_history.resize(i + 1);
+        return true;
+    }
+    return false;
+}
+
+quint64 KisCelWarpSession::hashTouched(const QRegion &region) const
+{
+    KisPaintDeviceSP dev = m_device.toStrongRef();
+    if (!dev) return 0;
+
+    const int ps = int(dev->pixelSize());
+    quint64 h = 1469598103934665603ull;          // FNV-1a, 8 bytes at a time
+    QVector<quint8> row;
+    for (const QRect &rc : region) {
+        row.resize(rc.width() * ps + 8);
+        std::fill(row.end() - 8, row.end(), 0);
+        for (int y = rc.top(); y <= rc.bottom(); ++y) {
+            dev->readBytes(row.data(), rc.x(), y, rc.width(), 1);
+            const int words = (rc.width() * ps + 7) / 8;
+            for (int i = 0; i < words; ++i) {
+                quint64 w;
+                std::memcpy(&w, row.constData() + i * 8, 8);
+                h = (h ^ w) * 1099511628211ull;
+            }
+        }
+        h = (h ^ quint64(rc.x() * 31 + rc.y())) * 1099511628211ull;
+    }
+    return h;
+}
+
+void KisCelWarpSession::ensureSnapshot(const QRect &rc)
+{
+    KisPaintDeviceSP dev = m_device.toStrongRef();
+    if (!dev) return;
+
+    const QRegion fresh = QRegion(rc) - m_touched;
+    for (const QRect &r : fresh) {
+        KisPainter::copyAreaOptimized(r.topLeft(), dev, m_snapshot, r);
+    }
+    m_touched += rc;
+}
+
+void KisCelWarpSession::strokeFinished()
+{
+    QMutexLocker l(&m_mutex);
+    KisPaintDeviceSP dev = m_device.toStrongRef();
+    if (!dev) return;
+
+    m_history.append({hashTouched(m_touched), m_touched,
+                      QSharedPointer<KisLiquifyTransformWorker>(new KisLiquifyTransformWorker(*m_worker)),
+                      dev->sequenceNumber()});
+    if (m_history.size() > MAX_HISTORY) m_history.removeFirst();
+}
+
+void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransformWorker *)> &op,
+                                       KisPainter *painter, const KisCelSampler::Params &params)
+{
+    QMutexLocker l(&m_mutex);
+
+    const QVector<QPointF> before = m_worker->transformedPoints();
+    op(m_worker.data());
+    const QVector<QPointF> &after = m_worker->transformedPoints();
+
+    // The destination area that changed: every cell around a moved point,
+    // before and after the move.
+    const QSize gs = m_worker->gridSize();
+    qreal x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    auto grow = [&](const QPointF &p) {
+        x0 = qMin(x0, p.x()); y0 = qMin(y0, p.y());
+        x1 = qMax(x1, p.x()); y1 = qMax(y1, p.y());
+    };
+    for (int i = 0; i < after.size(); ++i) {
+        if (after[i] == before[i]) continue;
+        grow(before[i]);
+        const int c = i % gs.width(), r = i / gs.width();
+        for (int dr = -1; dr <= 1; ++dr) {
+            for (int dc = -1; dc <= 1; ++dc) {
+                const int cc = c + dc, rr = r + dr;
+                if (cc < 0 || rr < 0 || cc >= gs.width() || rr >= gs.height()) continue;
+                grow(after[rr * gs.width() + cc]);
+            }
+        }
+    }
+    if (x0 > x1) return;
+
+    const QRect rc = QRectF(QPointF(x0, y0), QPointF(x1, y1)).toAlignedRect()
+        .adjusted(-2, -2, 2, 2) & m_srcBounds;
+    if (rc.isEmpty()) return;
+
+    const int margin = m_precision + 3 + qMax(0, params.cleanup);
+    ensureSnapshot(rc.adjusted(-margin, -margin, margin, margin) & m_srcBounds);
+    render(rc, m_scratch, params);
+
+    painter->setCompositeOpId(COMPOSITE_COPY);
+    painter->setOpacityU8(OPACITY_OPAQUE_U8);
+    painter->bitBlt(rc.topLeft(), m_scratch, rc);
+}
+
+void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params)
+{
+    using namespace GridIterationTools;
+
+    const KoColorSpace *cs = m_snapshot->colorSpace();
+    const int ps = int(cs->pixelSize());
+    const int w = rc.width();
+
+    QVector<quint8> out(w * rc.height() * ps, 0);      // holes stay transparent
+    QVector<quint8> snap(w * rc.height() * ps);
+    m_snapshot->readBytes(snap.data(), rc);
+
+    struct Op {
+        KisCelWarpSession *s;
+        const QRect &rc;
+        int ps;
+        quint8 *out;
+        const quint8 *snap;
+        KisCelSampler sampler;
+        QVector<quint8> cell;
+
+        void operator()(const QPolygonF &srcP, const QPolygonF &dstP)
+        {
+            const QRect bb = dstP.boundingRect().toAlignedRect() & rc;
+            if (bb.isEmpty()) return;
+
+            const qreal eps = 1e-3;
+            if (KisAlgebra2D::fuzzyPointCompare(srcP, dstP, eps)
+                && KisAlgebra2D::isPolygonPixelAlignedRect(dstP, eps)) {
+                for (int y = bb.top(); y <= bb.bottom(); ++y) {
+                    const size_t o = (size_t(y - rc.y()) * rc.width() + (bb.x() - rc.x())) * ps;
+                    std::memcpy(out + o, snap + o, size_t(bb.width()) * ps);
+                }
+                return;
+            }
+
+            // d(source)/d(destination), constant over the cell: the inverse
+            // of the cell's mean forward derivative.
+            qreal j[4] = {0, 0, 0, 0};
+            const qreal sw = srcP[1].x() - srcP[0].x();
+            const qreal sh = srcP[3].y() - srcP[0].y();
+            if (qAbs(sw) > 1e-6 && qAbs(sh) > 1e-6) {
+                const QPointF fu = ((dstP[1] - dstP[0]) + (dstP[2] - dstP[3])) / (2 * sw);
+                const QPointF fv = ((dstP[3] - dstP[0]) + (dstP[2] - dstP[1])) / (2 * sh);
+                const qreal det = fu.x() * fv.y() - fv.x() * fu.y();
+                if (qAbs(det) > 1e-9) {
+                    j[0] = fv.y() / det;  j[1] = -fv.x() / det;
+                    j[2] = -fu.y() / det; j[3] = fu.x() / det;
+                }
+            }
+
+            const int m = sampler.margin();
+            const QRect sb = srcP.boundingRect().toAlignedRect().adjusted(-m, -m, m, m);
+            cell.resize(sb.width() * sb.height() * ps);
+            s->m_snapshot->readBytes(cell.data(), sb);
+            sampler.setSource(cell.constData(), sb);
+
+            KisFourPointInterpolatorBackward interp(srcP, dstP);
+            const bool valid = interp.isValid(0.1);
+            const qreal noAA[4] = {0, 0, 0, 0};
+            for (int y = bb.top(); y <= bb.bottom(); ++y) {
+                if (valid) interp.setY(y);
+                for (int x = bb.left(); x <= bb.right(); ++x) {
+                    if (!dstP.containsPoint(QPointF(x, y), Qt::OddEvenFill)) continue;
+                    quint8 *px = out + (size_t(y - rc.y()) * rc.width() + (x - rc.x())) * ps;
+                    if (valid) {
+                        interp.setX(x);
+                        sampler.sample(interp.getValue(), j, px);
+                    } else {
+                        sampler.sample(interp.fallbackSourcePoint(), noAA, px);
+                    }
+                }
+            }
+        }
+
+        void finalize() {}
+    };
+
+    Op op{this, rc, ps, out.data(), snap.constData(), KisCelSampler(cs, params), {}};
+    RegularGridIndexesOp indexesOp(m_worker->gridSize());
+    const QRect subGrid = calculateCorrectSubGrid(m_srcBounds, m_precision,
+                                                  m_worker->accumulatedStrokesBounds() | QRectF(rc),
+                                                  m_worker->gridSize());
+    iterateThroughGrid<AlwaysCompletePolygonPolicy>(op, indexesOp, m_worker->gridSize(),
+                                                    m_worker->originalPoints(),
+                                                    m_worker->transformedPoints(), subGrid);
+
+    // Areas the grid doesn't cover (outside the image bounds) stay as they were.
+    dst->clear(rc);
+    dst->writeBytes(out.constData(), rc);
+}
