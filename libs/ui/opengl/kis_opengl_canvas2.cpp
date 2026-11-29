@@ -183,6 +183,10 @@ KisOpenGLCanvas2::~KisOpenGLCanvas2()
 
     makeCurrent();
 
+    if (QOpenGLContext *ctx = context()) {
+        disconnect(ctx, &QOpenGLContext::aboutToBeDestroyed, this, nullptr);
+    }
+
     if (d && d->renderer && d->renderer->openGLImageTextures()) {
         d->renderer->openGLImageTextures()->releaseGpuInterop();
     }
@@ -231,9 +235,10 @@ void KisOpenGLCanvas2::initializeGL()
     d->renderer->initializeGL();
     KisOpenGLSync::init(context());
     if (QOpenGLContext *ctx = context()) {
-        connect(ctx, &QOpenGLContext::aboutToBeDestroyed, this, [this]() {
-            if (d && d->renderer && d->renderer->openGLImageTextures()) {
-                d->renderer->openGLImageTextures()->releaseGpuInterop();
+        QPointer<KisOpenGLImageTextures> weakTex(d->renderer->openGLImageTextures().data());
+        connect(ctx, &QOpenGLContext::aboutToBeDestroyed, this, [weakTex]() {
+            if (weakTex) {
+                weakTex->releaseGpuInterop();
             }
         }, Qt::DirectConnection);
     }
