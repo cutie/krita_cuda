@@ -4,6 +4,10 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <simpletest.h>
+#include <QElapsedTimer>
+#include <cstdio>
+#include <KoColor.h>
+#include "kis_paint_device_frames_interface.h"
 #include <testutil.h>
 #include <kistest.h>
 
@@ -14,6 +18,9 @@
 #include <kis_undo_stores.h>
 
 #include "KisSpriteLayer.h"
+#include "KisSpriteDrawingMenu.h"
+#include <QMenu>
+#include <QStyle>
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
 #include "kis_keyframe_channel.h"
@@ -33,6 +40,7 @@ class KisSpriteLayerTest : public QObject
     {
         image->animationInterface()->switchCurrentTimeAsync(t);
         image->waitForDone();
+        QCoreApplication::processEvents();      // queued time-change handlers, as in the app
     }
 
     QColor colorAt(KisImageSP image, KisNodeSP node, int t, const QPoint &p)
@@ -68,6 +76,69 @@ class KisSpriteLayerTest : public QObject
     }
 
 private Q_SLOTS:
+    // CELWARP-style env gate: SPRITE_BENCH=1 times the live update after a
+    // stroke on a set frame at the size of the user's slow file
+    void benchLiveUpdate()
+    {
+        if (qEnvironmentVariableIsEmpty("SPRITE_BENCH")) QSKIP("set SPRITE_BENCH=1");
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 2267, 1851, cs(), "bench");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = new KisPaintLayer(image, "set", OPACITY_OPAQUE_U8);
+        image->addNode(set);
+        set->enableAnimation();
+        KisKeyframeChannel *ch = set->getKeyframeChannel(KisKeyframeChannel::Raster.id(), true);
+        KUndo2Command parent;
+        if (!ch->keyframeAt(0)) ch->addKeyframe(0, &parent);
+        seek(image, 0);
+        // a busy drawing: noise over most of the canvas
+        {
+            QImage art(2000, 1600, QImage::Format_ARGB32);
+            for (int y = 0; y < art.height(); ++y) {
+                QRgb *row = reinterpret_cast<QRgb *>(art.scanLine(y));
+                for (int x = 0; x < art.width(); ++x) row[x] = qRgba((x * 7) & 255, (y * 13) & 255, (x ^ y) & 255, 255);
+            }
+            set->paintDevice()->convertFromQImage(art, nullptr, 100, 100);
+        }
+        KisSpriteLayerSP sprite = new KisSpriteLayer(image, "sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(sprite);
+        sprite->setDrawingSet(set);
+        for (int t : {0, 4, 8, 12}) sprite->showDrawing(t, 0, nullptr);
+        image->waitForDone();
+        sprite->syncChanged();          // baseline: seen
+        image->waitForDone();
+
+        QElapsedTimer timer;
+        for (int round = 0; round < 3; ++round) {
+            set->paintDevice()->fill(QRect(500 + round * 40, 500, 60, 60), KoColor(Qt::black, cs()));  // a "stroke"
+            timer.start();
+            KisPaintDeviceSP px = sprite->drawingPixels(0);
+            const qint64 tRead = timer.nsecsElapsed();
+            auto *sch = dynamic_cast<KisRasterKeyframeChannel *>(sprite->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+            const int fid = sch->keyframeAt<KisRasterKeyframe>(0)->frameID();
+            timer.start();
+            sprite->paintDevice()->framesInterface()->uploadFrame(fid, px);
+            const qint64 tUpload = timer.nsecsElapsed();
+            timer.start();
+            sprite->setDirty();
+            image->waitForDone();
+            const qint64 tDirty = timer.nsecsElapsed();
+            timer.start();
+            sprite->invalidateTimes({0});
+            const qint64 tInval = timer.nsecsElapsed();
+            timer.start();
+            set->paintDevice()->fill(QRect(500 + round * 40, 600, 60, 60), KoColor(Qt::black, cs()));
+            sprite->syncChanged();
+            const qint64 tSync = timer.nsecsElapsed();
+            image->waitForDone();
+            const qint64 tSyncAll = timer.nsecsElapsed();
+            std::printf("    read %.1f ms  upload %.1f ms  setDirty+render %.1f ms  invalidate %.1f ms | "
+                        "syncChanged %.1f ms (+render %.1f ms)\n",
+                        tRead / 1e6, tUpload / 1e6, tDirty / 1e6, tInval / 1e6, tSync / 1e6, tSyncAll / 1e6);
+        }
+        std::fflush(stdout);
+    }
+
     void testShowLiveCopyRoundTrip()
     {
         QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
@@ -115,6 +186,28 @@ private Q_SLOTS:
         QCOMPARE(colorAt(image, sprite, 8, p), QColor(Qt::green));
         QCOMPARE(colorAt(image, sprite, 4, p), QColor(Qt::blue));       // drawing 5 untouched
 
+        // painting on the sprite itself writes back into the set's drawing,
+        // and every keyframe showing that drawing follows
+        {
+            seek(image, 8);                                  // sprite shows drawing 0 here (clone of frame 0)
+            sprite->rememberCurrent();
+            sprite->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::magenta, cs()));
+            sprite->syncChanged();
+            image->waitForDone();
+            const QPoint q(11, 11);
+            QCOMPARE(colorAt(image, set, 0, q), QColor(Qt::magenta));      // the set's drawing 0
+            QCOMPARE(colorAt(image, sprite, 1, q), QColor(Qt::magenta));   // the other keyframe showing it
+            QCOMPARE(colorAt(image, set, 5, q), QColor(Qt::blue));         // drawing 5 untouched
+            QCOMPARE(colorAt(image, sprite, 4, q), QColor(Qt::blue));
+            // and a set edit afterwards still flows the other way
+            seek(image, 0);
+            sprite->rememberCurrent();
+            set->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::green, cs()));
+            sprite->syncChanged();
+            image->waitForDone();
+            QCOMPARE(colorAt(image, sprite, 8, q), QColor(Qt::green));
+        }
+
         // duplicating the layer keeps the link
         KisSpriteLayerSP copy = qobject_cast<KisSpriteLayer *>(sprite->clone().data());
         QVERIFY(copy);
@@ -135,7 +228,8 @@ private Q_SLOTS:
         QCOMPARE(KisSpriteLayer::drawingName(image, sprite->drawingSetUuid(), 5), QString("O"));
         QCOMPARE(KisSpriteLayer::drawingName(image, sprite->drawingSetUuid(), 0), QString());
         const QImage thumb = sprite->drawingThumbnail(5, 48);
-        QVERIFY(!thumb.isNull() && thumb.width() <= 48 && thumb.height() <= 48);
+        QCOMPARE(thumb.size(), QSize(48, 48));        // a 10 px drawing fills the icon
+        QVERIFY(qAlpha(thumb.pixel(24, 24)) > 0);
 
         // copying the image (what playback's render clones do) keeps it alive
         // and the copy's sprite layer still finds its set
@@ -147,6 +241,27 @@ private Q_SLOTS:
             QVERIFY(cloned);
             QCOMPARE(cloned->drawingSet(), KisLayerUtils::findNodeByName(clone->root(), "set"));
             QCOMPARE(cloned->drawingAt(4), 5);
+        }
+
+        // the drawing menu shows big previews (like File > Open Recent), also
+        // as a submenu the way the layer docker builds it
+        {
+            // as in Krita (main.cc): menu icons are hidden app-wide
+            QCoreApplication::setAttribute(Qt::AA_DontShowIconsInMenus, true);
+            QMenu parentMenu;
+            QMenu *sub = parentMenu.addMenu("Show Drawing");
+            KisSpriteDrawingMenu::populate(sub, sprite, image, 4);
+            QCOMPARE(sub->style()->pixelMetric(QStyle::PM_SmallIconSize, nullptr, sub), 64);
+            QVERIFY(sub->actions().size() >= 4);       // No Drawing, separator, 2 drawings, ...
+            int shownPreviews = 0;
+            for (QAction *a : sub->actions()) {
+                shownPreviews += !a->icon().isNull() && a->isIconVisibleInMenu();
+            }
+            QCOMPARE(shownPreviews, 2);
+            if (!qEnvironmentVariableIsEmpty("SPRITE_MENU_DUMP")) {
+                sub->adjustSize();
+                sub->grab().save(qEnvironmentVariable("SPRITE_MENU_DUMP"));
+            }
         }
 
         // .kra round trip: a sprite layer again, same link, same pixels

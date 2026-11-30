@@ -6,6 +6,7 @@
 #include "KisSpriteLayer.h"
 
 #include <QDomElement>
+#include <QPainter>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTimer>
@@ -67,6 +68,7 @@ KisSpriteLayer::KisSpriteLayer(const KisSpriteLayer &rhs)
 KisSpriteLayer::~KisSpriteLayer()
 {
     disconnect(m_imageConnection);
+    disconnect(m_timeConnection);
 }
 
 QIcon KisSpriteLayer::icon() const
@@ -78,6 +80,7 @@ void KisSpriteLayer::setImage(KisImageWSP image)
 {
     KisPaintLayer::setImage(image);
     disconnect(m_imageConnection);
+    disconnect(m_timeConnection);
     // No strong reference here: while KisImage copies itself (render clones
     // for playback) it has no owner yet, and a temporary KisImageSP dropping
     // back to zero deletes the half-built image.
@@ -85,6 +88,12 @@ void KisSpriteLayer::setImage(KisImageWSP image)
     if (img) {
         m_imageConnection = connect(img, &KisImage::sigImageModified, this, [this]() { slotImageModified(); },
                                     Qt::QueuedConnection);
+        if (KisImageAnimationInterface *anim = img->animationInterface()) {
+            // frame switched: remember what both sides look like now, so the
+            // first stroke on the new frame is recognised as an edit
+            m_timeConnection = connect(anim, &KisImageAnimationInterface::sigUiTimeChanged, this,
+                                       [this](int) { rememberCurrent(); }, Qt::QueuedConnection);
+        }
     }
 }
 
@@ -187,7 +196,22 @@ QImage KisSpriteLayer::drawingThumbnail(int drawing, int size) const
 {
     KisPaintDeviceSP px = drawingPixels(drawing);
     if (!px || px->exactBounds().isEmpty()) return QImage();
-    return px->createThumbnail(size, size, Qt::KeepAspectRatio);
+    // fill a size x size square: small drawings scale UP (crisp pixels) -
+    // menu icons never upscale, so a tiny mouth would stay a few pixels
+    // crop to the drawing itself (the thumbnail overloads use the tile extent)
+    const QRect bounds = px->exactBounds();
+    const qreal k = qMin<qreal>(1.0, qreal(size) / qMax(bounds.width(), bounds.height()));
+    QImage thumb = px->createThumbnailUncached(qMax(1, qRound(bounds.width() * k)), qMax(1, qRound(bounds.height() * k)),
+                                       bounds);
+    const bool small = thumb.width() < size && thumb.height() < size;
+    thumb = thumb.scaled(size, size, Qt::KeepAspectRatio,
+                         small ? Qt::FastTransformation : Qt::SmoothTransformation);
+    QImage square(size, size, QImage::Format_ARGB32_Premultiplied);
+    square.fill(Qt::transparent);
+    QPainter p(&square);
+    p.drawImage((size - thumb.width()) / 2, (size - thumb.height()) / 2, thumb);
+    p.end();
+    return square;
 }
 
 QString KisSpriteLayer::drawingName(KisImageSP image, const QString &setUuid, int drawing)
@@ -207,6 +231,92 @@ void KisSpriteLayer::setDrawingName(KisImageSP image, const QString &setUuid, in
     image->addAnnotation(KisAnnotationSP(new KisAnnotation(NAMES_ANNOTATION, "Sprite drawing names",
                                                            QJsonDocument(all).toJson(QJsonDocument::Compact))));
     image->setModifiedWithoutUndo();
+}
+
+int KisSpriteLayer::setFrameIdOf(int drawing) const
+{
+    KisRasterKeyframeChannel *ch = rasterChannel(drawingSet());
+    KisRasterKeyframeSP kf = ch ? ch->keyframeAt<KisRasterKeyframe>(drawing) : KisRasterKeyframeSP();
+    return kf ? kf->frameID() : -1;
+}
+
+void KisSpriteLayer::rememberCurrent()
+{
+    if (KisNodeSP set = drawingSet()) {
+        if (KisPaintDeviceSP dev = set->paintDevice()) {
+            const int f = dev->framesInterface()->currentFrameId();
+            if (!m_seenSeq.contains(f)) m_seenSeq.insert(f, dev->sequenceNumber());
+        }
+    }
+    // only frames without a baseline: a queued call landing after a quick
+    // edit must not swallow that edit
+    const int f = paintDevice()->framesInterface()->currentFrameId();
+    if (!m_ownSeq.contains(f)) m_ownSeq.insert(f, paintDevice()->sequenceNumber());
+}
+
+void KisSpriteLayer::refreshDrawing(int drawing)
+{
+    resolvePending();
+    KisRasterKeyframeChannel *ch = rasterChannel(this);
+    KisPaintDeviceSP px = ch ? drawingPixels(drawing) : KisPaintDeviceSP();
+    if (!px) return;
+    QList<int> changedTimes;
+    QSet<int> done;
+    for (int t : ch->allKeyframeTimes()) {
+        KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
+        if (!kf || done.contains(kf->frameID()) || m_frameDrawing.value(kf->frameID(), -1) != drawing) continue;
+        done.insert(kf->frameID());
+        paintDevice()->framesInterface()->uploadFrame(kf->frameID(), px);
+        m_ownSeq.remove(kf->frameID());       // off-screen frames get a fresh baseline when shown
+        changedTimes += ch->timesForFrameID(kf->frameID()).values();
+    }
+    if (changedTimes.isEmpty()) return;
+    // our own write is not an edit
+    m_ownSeq.insert(paintDevice()->framesInterface()->currentFrameId(), paintDevice()->sequenceNumber());
+    setDirty();
+    invalidateTimes(changedTimes);
+}
+
+bool KisSpriteLayer::pushBackEdit()
+{
+    // painted on directly? edits land on this layer's current frame
+    KisPaintDeviceSP own = paintDevice();
+    const int ownFrame = own->framesInterface()->currentFrameId();
+    const int ownSeq = own->sequenceNumber();
+    const int seen = m_ownSeq.value(ownFrame, INT_MIN);
+    m_ownSeq.insert(ownFrame, ownSeq);
+    if (seen == INT_MIN || seen == ownSeq) return false;    // no baseline yet / unchanged
+
+    const int drawing = m_frameDrawing.value(ownFrame, -1);
+    KisNodeSP set = drawingSet();
+    const int setFrame = drawing >= 0 ? setFrameIdOf(drawing) : -1;
+    if (setFrame < 0 || !set->paintDevice()) return false;      // blank / detached keyframe: stays its own
+
+    // write the edited frame into the set's drawing
+    KisPaintDeviceSP setDev = set->paintDevice();
+    KisPaintDeviceSP px = new KisPaintDevice(own->colorSpace());
+    own->framesInterface()->writeFrameToDevice(ownFrame, px);
+    if (!(*px->colorSpace() == *setDev->colorSpace())) px->convertTo(setDev->colorSpace());
+    setDev->framesInterface()->uploadFrame(setFrame, px);
+    if (setDev->framesInterface()->currentFrameId() == setFrame) {
+        m_seenSeq.insert(setFrame, setDev->sequenceNumber());    // our write, not an edit in the set
+    } else {
+        m_seenSeq.remove(setFrame);                              // fresh baseline when it is shown
+    }
+    set->setDirty();
+    if (KisImageSP img = image().toStrongRef()) {
+        for (int t : rasterChannel(set)->timesForFrameID(setFrame)) {
+            img->animationInterface()->invalidateFrames(KisTimeSpan::calculateNodeIdenticalFrames(set.data(), t),
+                                                        img->bounds());
+        }
+        // and to every other sprite layer of this set (this one's clones share the frame already)
+        const QString uuid = m_setUuid;
+        KisLayerUtils::recursiveApplyNodes(img->root(), [this, uuid, drawing](KisNodeSP node) {
+            KisSpriteLayer *other = qobject_cast<KisSpriteLayer *>(node.data());
+            if (other && other != this && other->drawingSetUuid() == uuid) other->refreshDrawing(drawing);
+        });
+    }
+    return true;
 }
 
 void KisSpriteLayer::resyncAll()
@@ -238,6 +348,8 @@ void KisSpriteLayer::syncChanged()
     if (!setCh || !ch || !set->paintDevice()) return;
     resolvePending();
 
+    if (pushBackEdit()) return;      // edited here: the set now follows this layer
+
     // edits land on the set's current frame; its sequence number says
     // whether that drawing changed since it was last copied
     KisPaintDeviceSP setDev = set->paintDevice();
@@ -257,10 +369,12 @@ void KisSpriteLayer::syncChanged()
         if (!drawingsOfFrame.contains(d)) continue;
         if (KisPaintDeviceSP px = drawingPixels(d)) {
             paintDevice()->framesInterface()->uploadFrame(kf->frameID(), px);
+            m_ownSeq.remove(kf->frameID());
             changedTimes += ch->timesForFrameID(kf->frameID()).values();
         }
     }
     if (changedTimes.isEmpty()) return;
+    m_ownSeq.insert(paintDevice()->framesInterface()->currentFrameId(), paintDevice()->sequenceNumber());
     setDirty();
     invalidateTimes(changedTimes);
 }

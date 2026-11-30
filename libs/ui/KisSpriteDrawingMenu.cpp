@@ -11,6 +11,8 @@
 #include <QInputDialog>
 #include <QMenu>
 #include <QPixmap>
+#include <QProxyStyle>
+#include <QStyleFactory>
 #include <memory>
 
 #include <klocalizedstring.h>
@@ -18,6 +20,32 @@
 
 #include "kis_image.h"
 #include "kis_processing_applicator.h"
+
+namespace
+{
+/// Big menu icons, the way File > Open Recent shows file previews
+/// (KRecentFilesIconProxyStyle).
+class PreviewIconStyle : public QProxyStyle
+{
+public:
+    using QProxyStyle::QProxyStyle;
+    int pixelMetric(PixelMetric metric, const QStyleOption *option = nullptr, const QWidget *widget = nullptr) const override
+    {
+        if (metric == QStyle::PM_SmallIconSize) return 64;
+        return QProxyStyle::pixelMetric(metric, option, widget);
+    }
+};
+
+void usePreviewIcons(QMenu *menu)
+{
+    // like Open Recent: Fusion underneath, other styles ignore the proxy's icon size
+    QString base = menu->style()->objectName();
+    if (base != QLatin1String("windows")) base = QStringLiteral("fusion");
+    QStyle *style = new PreviewIconStyle(QStyleFactory::create(base));
+    style->setParent(menu);
+    menu->setStyle(style);
+}
+}
 
 namespace KisSpriteDrawingMenu
 {
@@ -61,6 +89,7 @@ void populate(QMenu *menu, KisSpriteLayerSP sprite, KisImageSP image, int time)
         menu->addAction(i18n("The drawing set is gone"))->setEnabled(false);
         return;
     }
+    usePreviewIcons(menu);
     const int shown = sprite->drawingAt(time);
     QActionGroup *group = new QActionGroup(menu);
     QAction *none = menu->addAction(i18n("No Drawing"));
@@ -74,7 +103,10 @@ void populate(QMenu *menu, KisSpriteLayerSP sprite, KisImageSP image, int time)
     menu->addSeparator();
     for (int d : drawings) {
         const QString label = i18nc("drawing name (set frame)", "%1  (frame %2)", displayName(image, sprite, d), d);
-        QAction *a = menu->addAction(QIcon(QPixmap::fromImage(sprite->drawingThumbnail(d, 48))), label);
+        QAction *a = menu->addAction(QIcon(QPixmap::fromImage(sprite->drawingThumbnail(d, 96))), label);
+        // Krita hides menu icons app-wide (Qt::AA_DontShowIconsInMenus);
+        // previews opt back in, like File > Open Recent does
+        a->setIconVisibleInMenu(true);
         a->setCheckable(true);
         a->setChecked(d == shown);
         group->addAction(a);

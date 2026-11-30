@@ -28,8 +28,12 @@ class KUndo2Command;
  * The link (set uuid + which drawing each keyframe shows) is saved as extra
  * attributes that stock Krita ignores.
  *
- * Live link: after every stroke / undo (image modified) a changed drawing
- * of the set is copied again into the keyframes that show it.
+ * Live link, both ways, after every stroke / undo (image modified):
+ * - a drawing edited in the set is copied again into the keyframes that show it;
+ * - a sprite keyframe painted on directly is written back into its drawing in
+ *   the set, and from there to every keyframe / sprite layer showing it.
+ * Which side changed is told by per-frame sequence numbers, remembered after
+ * every sync and every frame switch (so the first stroke after scrubbing counts).
  *
  * Drawings are identified by their keyframe time in the set.
  * ponytail: moving a set's keyframes re-points the sprites at whatever now
@@ -79,6 +83,9 @@ public:
     static QString drawingName(KisImageSP image, const QString &setUuid, int drawing);
     static void setDrawingName(KisImageSP image, const QString &setUuid, int drawing, const QString &name);
 
+    /// Copy `drawing` from the set into every keyframe of this layer showing it.
+    void refreshDrawing(int drawing);
+
     /// Copy every drawing again (also those that look unchanged).
     void resyncAll();
 
@@ -91,6 +98,9 @@ private:
     void resolvePending() const;
     KisPaintDeviceSP drawingPixels(int drawing) const;
     void syncChanged();
+    bool pushBackEdit();
+    void rememberCurrent();
+    int setFrameIdOf(int drawing) const;
     void invalidateTimes(const QList<int> &times);
     void slotImageModified();
 
@@ -103,8 +113,13 @@ private:
     mutable QMap<int, int> m_pending;
     /// set frameID -> set device sequence number when last copied
     QHash<int, int> m_seenSeq;
+    /// own frameID -> own device sequence number after our last write / look
+    QHash<int, int> m_ownSeq;
     QMetaObject::Connection m_imageConnection;
+    QMetaObject::Connection m_timeConnection;
     bool m_syncQueued {false};
+
+    friend class KisSpriteLayerTest;
 };
 
 typedef KisSharedPtr<KisSpriteLayer> KisSpriteLayerSP;
