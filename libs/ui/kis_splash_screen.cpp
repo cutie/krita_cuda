@@ -144,10 +144,12 @@ void KisSplashScreen::updateSplashImage()
         p.setRenderHint(QPainter::TextAntialiasing, true);
 
         // Distinctive dark-emerald/cyan CUDA atmosphere tint so it stands out immediately from vanilla Krita Beta
-        QLinearGradient tint(0, 0, width, height);
-        tint.setColorAt(0.0, QColor(4, 24, 28, 175));
-        tint.setColorAt(0.55, QColor(8, 32, 24, 120));
-        tint.setColorAt(1.0, QColor(4, 16, 22, 200));
+        // soft shade at the top (logo, loading text) and bottom (badge); the art stays untinted
+        QLinearGradient tint(0, 0, 0, height);
+        tint.setColorAt(0.0, QColor(4, 16, 22, 150));
+        tint.setColorAt(0.28, QColor(4, 16, 22, 0));
+        tint.setColorAt(0.75, QColor(4, 16, 22, 0));
+        tint.setColorAt(1.0, QColor(4, 16, 22, 140));
         p.fillRect(0, 0, width, height, tint);
 
         // Glowing NVIDIA-green -> Electric-cyan top & bottom accent bars
@@ -365,6 +367,10 @@ KisSplashScreen::Source KisSplashScreen::getImageSource()
     QString resourcePath = QStringLiteral(":/splash/hd.jpg");
 #else
     QString resourcePath = QStringLiteral(":/splash/0.png");
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    resourcePath = QStringLiteral(":/splash/cuda.jpg");
+    artistCredit.clear();
+#endif
     // TODO: Re-add the holiday splash...
 #if 0
     QDate currentDate = QDate::currentDate();
