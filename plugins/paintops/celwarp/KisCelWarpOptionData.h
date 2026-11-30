@@ -8,7 +8,7 @@
 
 #include <QtGlobal>
 
-#include "KisCelSampler.h"
+#include <KisCelSampler.h>
 
 class KisPropertiesConfiguration;
 

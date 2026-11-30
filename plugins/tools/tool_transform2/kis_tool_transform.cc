@@ -10,6 +10,7 @@
  */
 
 #include "kis_tool_transform.h"
+#include <KisSpriteLayer.h>
 
 
 #include <math.h>
@@ -1010,6 +1011,12 @@ void KisToolTransform::startStroke(ToolTransformArgs::TransformMode mode, bool f
     }
     // Overlay preview is never used when transforming an externally provided image
     m_currentlyUsingOverlayPreviewStyle = m_preferOverlayPreviewStyle && !externalSource;
+    // a sprite in Animate mode is posed by the in-place strategy (it keys the
+    // pose); the overlay strategy would rewrite its drawing
+    for (KisNodeSP node : rootNodes) {
+        KisSpriteLayer *sprite = dynamic_cast<KisSpriteLayer *>(node.data());
+        if (sprite && sprite->mode() == KisSpriteLayer::Animate) m_currentlyUsingOverlayPreviewStyle = false;
+    }
 
     KisStrokeStrategy *strategy = 0;
 

@@ -7,3 +7,7 @@ krita_add_broken_unit_test(TransformStrokeStrategyTest.cpp
     ../../../../sdk/tests/stroke_testing_utils.cpp
     TEST_NAME TransformStrokeStrategyTest
     LINK_LIBRARIES kritatooltransform_static kritaui kritaimage kritatestsdk)
+
+kis_add_test(SpriteTransformTest.cpp
+    TEST_NAME SpriteTransformTest
+    LINK_LIBRARIES kritatooltransform_static kritaui kritaimage kritatestsdk)

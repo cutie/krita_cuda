@@ -411,6 +411,17 @@ void KisNodeManager::setup(KisKActionCollection * actionCollection, KisActionMan
         m_d->view->showFloatingMessage(i18n("No drawing"), QIcon());
     });
 
+    // sprite layer: Animate (pose the instance) <-> Edit Drawing (change the drawing)
+    action = actionManager->createAction("sprite_toggle_mode");
+    connect(action, &QAction::triggered, this, [this]() {
+        KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(activeNode().data());
+        if (!sprite) return;
+        const bool edit = sprite->mode() == KisSpriteLayer::Animate;
+        sprite->setMode(edit ? KisSpriteLayer::EditDrawing : KisSpriteLayer::Animate);
+        m_d->view->showFloatingMessage(edit ? i18n("Sprite: Edit Drawing (changes the drawing everywhere)")
+                                            : i18n("Sprite: Animate (poses this instance)"), QIcon());
+    });
+
     // sprite layer: pick the drawing from a menu at the cursor
     action = actionManager->createAction("sprite_pick_drawing");
     connect(action, &QAction::triggered, this, [this]() {

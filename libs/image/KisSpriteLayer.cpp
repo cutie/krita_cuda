@@ -12,11 +12,17 @@
 #include <QTimer>
 #include <QUuid>
 #include <algorithm>
+#include <QtMath>
 #include <climits>
+#include <cstring>
+#include <thread>
 
 #include <kis_icon_utils.h>
 
+#include "KisCelSampler.h"
 #include "kis_annotation.h"
+#include "kis_default_bounds_node_wrapper.h"
+#include "kis_scalar_keyframe_channel.h"
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
 #include "kis_layer_utils.h"
@@ -29,6 +35,13 @@ namespace {
 const char *ATTR_SET = "sprite-set";
 const char *ATTR_DRAWINGS = "sprite-drawings";
 const char *NAMES_ANNOTATION = "krita-cuda/drawing-names";
+const char *ATTR_MODE = "sprite-mode";
+const char *ATTR_SAMPLING = "sprite-sampling";
+
+qreal poseDefault(const QString &id)
+{
+    return (id == KisKeyframeChannel::ScaleX.id() || id == KisKeyframeChannel::ScaleY.id()) ? 100.0 : 0.0;
+}
 
 QJsonObject readNames(KisImageSP image)
 {
@@ -63,6 +76,19 @@ KisSpriteLayer::KisSpriteLayer(const KisSpriteLayer &rhs)
         }
     }
     for (auto it = rhs.m_pending.begin(); it != rhs.m_pending.end(); ++it) m_pending.insert(it.key(), it.value());
+
+    m_mode = rhs.m_mode;
+    m_sampling = rhs.m_sampling;
+    // a node copy only carries opacity and raster: copy the pose channels
+    for (const QString &id : poseChannelIds()) {
+        auto *src = dynamic_cast<KisScalarKeyframeChannel *>(rhs.getKeyframeChannel(id));
+        if (!src) continue;
+        auto *ch = new KisScalarKeyframeChannel(*src);
+        ch->setNode(this);
+        ch->setDefaultBounds(new KisDefaultBoundsNodeWrapper(this));
+        addKeyframeChannel(ch);
+        watchPoseChannel(ch);
+    }
 }
 
 KisSpriteLayer::~KisSpriteLayer()
@@ -102,6 +128,7 @@ void KisSpriteLayer::setDrawingSet(KisNodeSP set)
     m_set = set;
     m_setUuid = set ? set->uuid().toString() : QString();
     m_seenSeq.clear();
+    rememberCurrent();
 }
 
 KisNodeSP KisSpriteLayer::drawingSet() const
@@ -190,6 +217,7 @@ void KisSpriteLayer::showDrawing(int time, int drawing, KUndo2Command *parent)
     }
     setDirty();
     invalidateTimes({time});
+    rememberCurrent();      // baselines now, so the first edit after this is recognised
 }
 
 QImage KisSpriteLayer::drawingThumbnail(int drawing, int size) const
@@ -319,6 +347,382 @@ bool KisSpriteLayer::pushBackEdit()
     return true;
 }
 
+// ---- pose ---------------------------------------------------------------
+
+bool KisSpriteLayer::Pose::isIdentity() const
+{
+    return qFuzzyIsNull(x) && qFuzzyIsNull(y) && qFuzzyIsNull(rotation)
+        && qFuzzyCompare(scaleX, 100.0) && qFuzzyCompare(scaleY, 100.0);
+}
+
+bool KisSpriteLayer::Pose::operator==(const Pose &o) const
+{
+    return qFuzzyCompare(1 + x, 1 + o.x) && qFuzzyCompare(1 + y, 1 + o.y)
+        && qFuzzyCompare(1 + rotation, 1 + o.rotation)
+        && qFuzzyCompare(scaleX, o.scaleX) && qFuzzyCompare(scaleY, o.scaleY);
+}
+
+QList<QString> KisSpriteLayer::poseChannelIds()
+{
+    return {KisKeyframeChannel::PositionX.id(), KisKeyframeChannel::PositionY.id(),
+            KisKeyframeChannel::RotationZ.id(), KisKeyframeChannel::ScaleX.id(),
+            KisKeyframeChannel::ScaleY.id()};
+}
+
+bool KisSpriteLayer::supportsKeyframeChannel(const QString &id)
+{
+    return poseChannelIds().contains(id) || KisPaintLayer::supportsKeyframeChannel(id);
+}
+
+KisKeyframeChannel *KisSpriteLayer::requestKeyframeChannel(const QString &id)
+{
+    if (!poseChannelIds().contains(id)) return KisPaintLayer::requestKeyframeChannel(id);
+    KoID koid;
+    for (const KoID &k : {KisKeyframeChannel::PositionX, KisKeyframeChannel::PositionY, KisKeyframeChannel::RotationZ,
+                          KisKeyframeChannel::ScaleX, KisKeyframeChannel::ScaleY}) {
+        if (k.id() == id) koid = k;
+    }
+    auto *ch = new KisScalarKeyframeChannel(koid, new KisDefaultBoundsNodeWrapper(this));
+    ch->setNode(this);
+    ch->setDefaultValue(poseDefault(id));
+    ch->setDefaultInterpolationMode(KisScalarKeyframe::Constant);     // hold, unless a key says tween
+    watchPoseChannel(ch);
+    enableAnimation();
+    return ch;
+}
+
+void KisSpriteLayer::watchPoseChannel(KisKeyframeChannel *channel)
+{
+    // any key edit (docker, timeline, curves, undo, transform tool) re-renders
+    // the pose: the cache revision moves at once, in the editing thread, so a
+    // render right after the edit already sees it; dirtying follows in the GUI thread
+    auto bump = [this]() {
+        m_poseRevision.fetchAndAddOrdered(1);
+        QMetaObject::invokeMethod(this, [this]() { poseChanged(); }, Qt::QueuedConnection);
+    };
+    connect(channel, &KisKeyframeChannel::sigAddedKeyframe, this, bump, Qt::DirectConnection);
+    connect(channel, &KisKeyframeChannel::sigKeyframeHasBeenRemoved, this, bump, Qt::DirectConnection);
+    connect(channel, &KisKeyframeChannel::sigKeyframeChanged, this, bump, Qt::DirectConnection);
+}
+
+QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QRect &b)
+{
+    const QPointF c(qRound(b.x() + b.width() / 2.0), qRound(b.y() + b.height() / 2.0));
+    QTransform t;
+    t.translate(c.x() + pose.x, c.y() + pose.y);
+    t.rotate(pose.rotation);
+    t.scale(pose.scaleX / 100.0, pose.scaleY / 100.0);
+    t.translate(-c.x(), -c.y());
+    return t;
+}
+
+KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, const QRect &b)
+{
+    // row-vector matrix of scale-then-rotate: m11 = sx cos, m12 = sx sin,
+    // m21 = -sy sin, m22 = sy cos
+    Pose p;
+    const qreal sx = std::hypot(t.m11(), t.m12());
+    if (sx < 1e-9) return p;
+    p.rotation = qRadiansToDegrees(std::atan2(t.m12(), t.m11()));
+    const qreal det = t.m11() * t.m22() - t.m12() * t.m21();
+    p.scaleX = sx * 100.0;
+    p.scaleY = det / sx * 100.0;                     // negative: flipped
+    // a horizontal flip reads as rotation 180 + vertical flip: prefer the flip
+    if (qAbs(qAbs(p.rotation) - 180.0) < 1e-6 && p.scaleY < 0) {
+        p.rotation = 0;
+        p.scaleX = -p.scaleX;
+        p.scaleY = -p.scaleY;
+    }
+    // tidy tiny float noise so exact poses stay exact
+    auto snap = [](qreal v, qreal step) { const qreal r = qRound(v / step) * step; return qAbs(v - r) < 1e-6 ? r : v; };
+    p.rotation = snap(p.rotation, 1.0);
+    p.scaleX = snap(p.scaleX, 1.0);
+    p.scaleY = snap(p.scaleY, 1.0);
+    const QPointF c(qRound(b.x() + b.width() / 2.0), qRound(b.y() + b.height() / 2.0));
+    const QPointF moved = t.map(c) - c;
+    p.x = snap(moved.x(), 1.0);
+    p.y = snap(moved.y(), 1.0);
+    return p;
+}
+
+void KisSpriteLayer::poseChanged()
+{
+    m_poseRevision.fetchAndAddOrdered(1);
+    KisImageSP img = image().toStrongRef();
+    if (!img) return;
+    setDirty(img->bounds());
+    img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
+}
+
+KisSpriteLayer::Pose KisSpriteLayer::poseAt(int time) const
+{
+    auto value = [&](const KoID &id) {
+        auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(getKeyframeChannel(id.id()));
+        return (ch && ch->keyframeCount() > 0) ? ch->valueAt(time) : poseDefault(id.id());
+    };
+    Pose p;
+    p.x = value(KisKeyframeChannel::PositionX);
+    p.y = value(KisKeyframeChannel::PositionY);
+    p.rotation = value(KisKeyframeChannel::RotationZ);
+    p.scaleX = value(KisKeyframeChannel::ScaleX);
+    p.scaleY = value(KisKeyframeChannel::ScaleY);
+    return p;
+}
+
+bool KisSpriteLayer::hasPoseKeyAt(int time) const
+{
+    for (const QString &id : poseChannelIds()) {
+        KisKeyframeChannel *ch = getKeyframeChannel(id);
+        if (ch && ch->keyframeAt(time)) return true;
+    }
+    return false;
+}
+
+void KisSpriteLayer::setPoseValue(const QString &channelId, int time, qreal value, KUndo2Command *parent)
+{
+    auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(getKeyframeChannel(channelId, true));
+    if (!ch) return;
+    if (KisScalarKeyframeSP kf = ch->keyframeAt<KisScalarKeyframe>(time)) {
+        kf->setValue(value, parent);
+    } else {
+        ch->addScalarKeyframe(time, value, parent);
+    }
+}
+
+void KisSpriteLayer::setPose(int time, const Pose &pose, KUndo2Command *parent)
+{
+    setPoseValue(KisKeyframeChannel::PositionX.id(), time, pose.x, parent);
+    setPoseValue(KisKeyframeChannel::PositionY.id(), time, pose.y, parent);
+    setPoseValue(KisKeyframeChannel::RotationZ.id(), time, pose.rotation, parent);
+    setPoseValue(KisKeyframeChannel::ScaleX.id(), time, pose.scaleX, parent);
+    setPoseValue(KisKeyframeChannel::ScaleY.id(), time, pose.scaleY, parent);
+}
+
+void KisSpriteLayer::clearPoseKeys(int time, KUndo2Command *parent)
+{
+    for (const QString &id : poseChannelIds()) {
+        KisKeyframeChannel *ch = getKeyframeChannel(id);
+        if (ch && ch->keyframeAt(time)) ch->removeKeyframe(time, parent);
+    }
+}
+
+void KisSpriteLayer::setMode(Mode mode)
+{
+    if (m_mode == mode) return;
+    m_mode = mode;
+    poseChanged();
+    baseNodeChangedCallback();       // the layers docker shows the mode
+}
+
+void KisSpriteLayer::setSampling(Sampling sampling)
+{
+    if (m_sampling == sampling) return;
+    m_sampling = sampling;
+    poseChanged();
+}
+
+bool KisSpriteLayer::posedAt(int time, Pose *pose) const
+{
+    if (m_mode == EditDrawing) return false;
+    bool keyed = false;
+    for (const QString &id : poseChannelIds()) {
+        KisKeyframeChannel *ch = getKeyframeChannel(id);
+        keyed = keyed || (ch && ch->keyframeCount() > 0);
+    }
+    if (!keyed) return false;
+    *pose = poseAt(time);
+    return !pose->isIdentity();
+}
+
+QRect KisSpriteLayer::amortizedProjectionRectForCleanupInChangePass() const
+{
+    KisPaintDeviceSP dev = KisPaintLayer::original();
+    Pose pose;
+    if (!dev || hasEffectMasks() || !posedAt(dev->defaultBounds()->currentTime(), &pose)) {
+        return KisPaintLayer::amortizedProjectionRectForCleanupInChangePass();
+    }
+    const QRect bounds = dev->exactBoundsAmortized();
+    return bounds.isEmpty() ? bounds : poseTransform(gridPose(pose), bounds).mapRect(QRectF(bounds)).toAlignedRect();
+}
+
+KisPaintDeviceSP KisSpriteLayer::original() const
+{
+    KisPaintDeviceSP dev = KisPaintLayer::original();
+    if (m_mode == EditDrawing || !dev) return dev;
+    bool keyed = false;
+    for (const QString &id : poseChannelIds()) {
+        KisKeyframeChannel *ch = getKeyframeChannel(id);
+        keyed = keyed || (ch && ch->keyframeCount() > 0);
+    }
+    if (!keyed) return dev;
+
+    const int time = dev->defaultBounds()->currentTime();
+    PosedKey key;
+    key.time = time;
+    key.frameId = dev->framesInterface() ? dev->framesInterface()->currentFrameId() : -1;
+    key.seq = dev->sequenceNumber();
+    key.revision = m_poseRevision.loadAcquire();
+    key.sampling = int(m_sampling);
+
+    QMutexLocker l(&m_posedMutex);
+    if (!(key == m_posedKey)) {
+        const Pose pose = poseAt(time);
+        m_posed = pose.isIdentity() ? KisPaintDeviceSP() : renderPosed(dev, pose);
+        m_posedKey = key;
+    }
+    return m_posed ? m_posed : dev;
+}
+
+KisSpriteLayer::Pose KisSpriteLayer::gridPose(const Pose &pose, bool *quarter) const
+{
+    Pose p = pose;
+    const bool q = std::fmod(qAbs(p.rotation), 90.0) < 1e-9 && qAbs(qAbs(p.scaleX) - 100) < 1e-9
+                   && qAbs(qAbs(p.scaleY) - 100) < 1e-9;
+    if (q && m_sampling == Crisp) {
+        p.x = qRound(p.x);
+        p.y = qRound(p.y);
+    }
+    if (quarter) *quarter = q;
+    return p;
+}
+
+KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &pose) const
+{
+    const KoColorSpace *cs = src->colorSpace();
+    KisPaintDeviceSP dst = new KisPaintDevice(cs);
+    dst->setDefaultBounds(src->defaultBounds());
+    const QRect bounds = src->exactBounds();
+    if (bounds.isEmpty()) return dst;
+
+    // forward map in pixel-corner coordinates: p' = R S (p - c) + c + t,
+    // pivot c on the grid so moves, flips and quarter turns stay exact
+    bool quarter = false;
+    const Pose p = gridPose(pose, &quarter);
+    const bool wholeMove = p.x == std::round(p.x) && p.y == std::round(p.y);
+
+    // a plain move: the drawing's own tiles, shifted
+    if (quarter && wholeMove && std::fmod(qAbs(p.rotation), 360.0) < 1e-9 && p.scaleX > 0 && p.scaleY > 0) {
+        KisPaintDeviceSP moved = new KisPaintDevice(*src);
+        moved->moveTo(src->x() + int(p.x), src->y() + int(p.y));
+        return moved;
+    }
+
+    const QTransform fwd = poseTransform(p, bounds);
+    bool invertible = false;
+    const QTransform inv = fwd.inverted(&invertible);
+    if (!invertible) return dst;
+    const QRect out = fwd.mapRect(QRectF(bounds)).toAlignedRect();
+    const int ps = int(src->colorSpace()->pixelSize());
+
+    // flips / quarter turns on the grid: every output pixel is one input pixel
+    if (quarter && wholeMove) {
+        QVector<quint8> srcBytes(bounds.width() * bounds.height() * ps);
+        src->readBytes(srcBytes.data(), bounds);
+        QVector<quint8> outBytes(out.width() * out.height() * ps, 0);
+        for (int y = 0; y < out.height(); ++y) {
+            for (int x = 0; x < out.width(); ++x) {
+                const QPointF s = inv.map(QPointF(out.x() + x + 0.5, out.y() + y + 0.5));
+                const int sx = int(std::floor(s.x())) - bounds.x(), sy = int(std::floor(s.y())) - bounds.y();
+                if (sx < 0 || sy < 0 || sx >= bounds.width() || sy >= bounds.height()) continue;
+                std::memcpy(outBytes.data() + (size_t(y) * out.width() + x) * ps,
+                            srcBytes.constData() + (size_t(sy) * bounds.width() + sx) * ps, size_t(ps));
+            }
+        }
+        dst->writeBytes(outBytes.constData(), out);
+        return dst;
+    }
+
+    KisCelSampler::Params params;
+    params.kind = m_sampling == Crisp ? KisCelSampler::Cel : KisCelSampler::Bilinear;
+    params.antialias = false;
+    KisCelSampler sampler(cs, params);
+    const QRect srcRect = bounds.adjusted(-sampler.margin(), -sampler.margin(), sampler.margin(), sampler.margin());
+    QVector<quint8> srcBytes(srcRect.width() * srcRect.height() * ps);
+    src->readBytes(srcBytes.data(), srcRect);
+    sampler.setSource(srcBytes.constData(), srcRect);
+
+    // d(source)/d(dest) for the sampler (constant for an affine map)
+    const qreal j[4] = {inv.m11(), inv.m21(), inv.m12(), inv.m22()};
+    QVector<quint8> outBytes(out.width() * out.height() * ps, 0);
+    // rows split across the cores (the sampler only reads its source)
+    const int threads = qBound(1, int(std::thread::hardware_concurrency()), qMax(1, out.height() / 16));
+    auto rows = [&](int from, int to) {
+        for (int y = from; y < to; ++y) {
+            for (int x = 0; x < out.width(); ++x) {
+                const QPointF s = inv.map(QPointF(out.x() + x + 0.5, out.y() + y + 0.5)) - QPointF(0.5, 0.5);
+                sampler.sample(s, j, outBytes.data() + (size_t(y) * out.width() + x) * ps);
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    const int step = (out.height() + threads - 1) / threads;
+    for (int k = 1; k < threads; ++k) pool.emplace_back(rows, k * step, qMin(out.height(), (k + 1) * step));
+    rows(0, qMin(out.height(), step));
+    for (std::thread &t : pool) t.join();
+    dst->writeBytes(outBytes.constData(), out);
+    return dst;
+}
+
+qint32 KisSpriteLayer::x() const
+{
+    const int px = paintDevice()->x();
+    if (m_mode == EditDrawing || !graphListener()) return px;
+    return px + qRound(poseAt(paintDevice()->defaultBounds()->currentTime()).x);
+}
+
+qint32 KisSpriteLayer::y() const
+{
+    const int py = paintDevice()->y();
+    if (m_mode == EditDrawing || !graphListener()) return py;
+    return py + qRound(poseAt(paintDevice()->defaultBounds()->currentTime()).y);
+}
+
+void KisSpriteLayer::setX(qint32 x)
+{
+    // Animate mode: the Move tool keys the position, the drawing stays put;
+    // not in an image yet (the .kra loader placing the layer): the drawing's own offset
+    if (m_mode == EditDrawing || !graphListener()) { paintDevice()->setX(x); return; }
+    setPoseValue(KisKeyframeChannel::PositionX.id(), paintDevice()->defaultBounds()->currentTime(),
+                 x - paintDevice()->x(), nullptr);
+}
+
+void KisSpriteLayer::setY(qint32 y)
+{
+    // not in an image yet (the .kra loader placing the layer): the drawing's own offset
+    if (m_mode == EditDrawing || !graphListener()) { paintDevice()->setY(y); return; }
+    setPoseValue(KisKeyframeChannel::PositionY.id(), paintDevice()->defaultBounds()->currentTime(),
+                 y - paintDevice()->y(), nullptr);
+}
+
+// ---- skins --------------------------------------------------------------
+
+void KisSpriteLayer::switchDrawingSet(KisNodeSP newSet)
+{
+    resolvePending();
+    KisImageSP img = image().toStrongRef();
+    const QList<int> oldDrawings = drawings();
+    const QString oldUuid = m_setUuid;
+    setDrawingSet(newSet);
+    const QList<int> newDrawings = drawings();
+    QHash<QString, int> byName;
+    for (int d : newDrawings) {
+        const QString n = drawingName(img, m_setUuid, d);
+        if (!n.isEmpty()) byName.insert(n, d);
+    }
+    for (auto it = m_frameDrawing.begin(); it != m_frameDrawing.end(); ++it) {
+        const int d = it.value();
+        if (d < 0) continue;
+        const QString n = drawingName(img, oldUuid, d);
+        if (!n.isEmpty() && byName.contains(n)) {
+            it.value() = byName.value(n);
+        } else {
+            const int at = oldDrawings.indexOf(d);
+            it.value() = (at >= 0 && at < newDrawings.size()) ? newDrawings[at] : NoDrawing;
+        }
+    }
+    resyncAll();
+}
+
 void KisSpriteLayer::resyncAll()
 {
     m_seenSeq.clear();
@@ -355,8 +759,11 @@ void KisSpriteLayer::syncChanged()
     KisPaintDeviceSP setDev = set->paintDevice();
     const int setFrame = setDev->framesInterface()->currentFrameId();
     const int seq = setDev->sequenceNumber();
-    if (m_seenSeq.value(setFrame, INT_MIN) == seq) return;
-    m_seenSeq.insert(setFrame, seq);     // first look copies too: the edit may be what we see first
+    // first look at this frame: just remember it. Copying here would
+    // overwrite an edit made on the sprite before anything was recorded.
+    if (!m_seenSeq.contains(setFrame)) { m_seenSeq.insert(setFrame, seq); return; }
+    if (m_seenSeq.value(setFrame) == seq) return;
+    m_seenSeq.insert(setFrame, seq);
 
     const QSet<int> drawingsOfFrame = setCh->timesForFrameID(setFrame);   // clones share it
     QList<int> changedTimes;
@@ -421,6 +828,11 @@ void KisSpriteLayer::saveSpriteAttributes(QDomElement &element) const
     }
     for (auto it = m_pending.begin(); it != m_pending.end(); ++it) pairs << QString("%1:%2").arg(it.key()).arg(it.value());
     element.setAttribute(ATTR_DRAWINGS, pairs.join(','));
+    element.setAttribute(ATTR_MODE, m_mode == EditDrawing ? "edit" : "animate");
+    element.setAttribute(ATTR_SAMPLING, m_sampling == Smooth ? "smooth" : "crisp");
+    // x()/y() include the pose in Animate mode; the file keeps the drawing's own offset
+    element.setAttribute("x", paintDevice()->x());
+    element.setAttribute("y", paintDevice()->y());
 }
 
 bool KisSpriteLayer::isSpriteElement(const QDomElement &element)
@@ -431,6 +843,8 @@ bool KisSpriteLayer::isSpriteElement(const QDomElement &element)
 void KisSpriteLayer::loadSpriteAttributes(const QDomElement &element)
 {
     m_setUuid = element.attribute(ATTR_SET);
+    m_mode = element.attribute(ATTR_MODE) == "edit" ? EditDrawing : Animate;
+    m_sampling = element.attribute(ATTR_SAMPLING) == "smooth" ? Smooth : Crisp;
     m_set = KisNodeWSP();
     m_pending.clear();
     for (const QString &pair : element.attribute(ATTR_DRAWINGS).split(',', Qt::SkipEmptyParts)) {

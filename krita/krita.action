@@ -2633,6 +2633,18 @@
       <isCheckable>false</isCheckable>
       <statusTip/>
     </Action>
+    <Action name="sprite_toggle_mode">
+      <icon>transform_icons_main</icon>
+      <text>Sprite: Toggle Animate / Edit Drawing</text>
+      <whatsThis/>
+      <toolTip>Animate poses this sprite without changing its drawing; Edit Drawing changes the drawing everywhere it is used</toolTip>
+      <iconText>Animate / Edit</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
     <Action name="sprite_pick_drawing">
       <icon>view-list-details</icon>
       <text>Sprite: Pick Drawing...</text>

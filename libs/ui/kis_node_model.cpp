@@ -577,7 +577,8 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
         const int drawing = sprite->drawingAt(image->animationInterface()->currentUITime());
         const QString shown = drawing == -1 ? i18n("no keyframe")
                                             : KisSpriteDrawingMenu::displayName(image, sprite, drawing);
-        return i18nc("sprite layer info: drawing set · drawing", "%1 · %2", set->name(), shown);
+        const QString info = i18nc("sprite layer info: drawing set · drawing", "%1 · %2", set->name(), shown);
+        return sprite->mode() == KisSpriteLayer::EditDrawing ? info + i18n(" · editing drawing") : info;
     }
     case KisNodeModel::InfoTextRole: {
         // These layer types' opacity and blending modes cannot be changed,

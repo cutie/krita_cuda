@@ -14,7 +14,7 @@
 
 #include <kis_types.h>
 
-#include "KisCelSampler.h"
+#include <KisCelSampler.h>
 #include "KisCelTrace.h"
 #include "KisCelLines.h"
 

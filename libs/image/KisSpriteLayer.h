@@ -6,9 +6,12 @@
 #ifndef KIS_SPRITE_LAYER_H
 #define KIS_SPRITE_LAYER_H
 
+#include <QAtomicInt>
 #include <QHash>
 #include <QMap>
+#include <QMutex>
 #include <QPointer>
+#include <QTransform>
 
 #include "kis_paint_layer.h"
 
@@ -35,6 +38,17 @@ class KUndo2Command;
  * Which side changed is told by per-frame sequence numbers, remembered after
  * every sync and every frame switch (so the first stroke after scrubbing counts).
  *
+ * Pose (OpenToonz Animate tool / Harmony pegs): the layer's own scalar
+ * channels PositionX/Y, RotationZ (degrees), ScaleX/Y (percent, negative =
+ * flipped) place the drawing without changing it. In Animate mode,
+ * original() is the current frame's drawing rendered through the pose (from
+ * the untouched drawing every time, crisp or smooth), and the Move tool keys
+ * the position. In Edit Drawing mode the pose is not shown and moves / paint
+ * change the drawing itself. Pivot: the drawing's bounds centre, on the pixel
+ * grid, so moves, flips and 90 degree turns are exact.
+ * ponytail: the paint device keeps the unposed drawings, so stock Krita shows
+ * sprites unposed (and warns about the unknown channels).
+ *
  * Drawings are identified by their keyframe time in the set.
  * ponytail: moving a set's keyframes re-points the sprites at whatever now
  * sits at the old time; give drawings ids if that bites.
@@ -49,6 +63,54 @@ public:
 
     /// A keyframe that shows nothing until the next keyframe.
     static constexpr int NoDrawing = -2;
+
+    enum Mode { Animate = 0, EditDrawing = 1 };
+    enum Sampling { Crisp = 0, Smooth = 1 };
+
+    /// Where the drawing sits at a frame (identity: 0, 0, 0, 100, 100).
+    struct Pose {
+        qreal x {0}, y {0}, rotation {0}, scaleX {100}, scaleY {100};
+        bool isIdentity() const;
+        bool operator==(const Pose &o) const;
+    };
+    static QList<QString> poseChannelIds();
+    /// The pose as an image-space transform of a drawing with these bounds
+    /// (pivot: the bounds centre on the pixel grid).
+    static QTransform poseTransform(const Pose &pose, const QRect &drawingBounds);
+    /// The pose whose transform is `t` (position, rotation, scale, flip;
+    /// shear and perspective are dropped).
+    static Pose poseFromTransform(const QTransform &t, const QRect &drawingBounds);
+
+    Mode mode() const { return m_mode; }
+    void setMode(Mode mode);
+    Sampling sampling() const { return m_sampling; }
+    void setSampling(Sampling sampling);
+
+    Pose poseAt(int time) const;
+    /// Key one pose value (a pose channel id) at `time`. Undoable via `parent`.
+    void setPoseValue(const QString &channelId, int time, qreal value, KUndo2Command *parent);
+    /// Key the whole pose at `time`.
+    void setPose(int time, const Pose &pose, KUndo2Command *parent);
+    /// Remove the pose keys at `time`.
+    void clearPoseKeys(int time, KUndo2Command *parent);
+    bool hasPoseKeyAt(int time) const;
+
+    /**
+     * Skins: draw from another drawing set. Each keyframe keeps "the same
+     * drawing", matched by name, else by position in the set.
+     */
+    void switchDrawingSet(KisNodeSP set);
+
+    // rendering and the Move tool see the posed drawing (Animate mode)
+    KisPaintDeviceSP original() const override;
+    /// The posed bounds without rendering the pose (the update walker asks on the GUI thread).
+    QRect amortizedProjectionRectForCleanupInChangePass() const override;
+    qint32 x() const override;
+    qint32 y() const override;
+    void setX(qint32 x) override;
+    void setY(qint32 y) override;
+    KisKeyframeChannel *requestKeyframeChannel(const QString &id) override;
+    bool supportsKeyframeChannel(const QString &id) override;
 
     KisNodeSP clone() const override { return KisNodeSP(new KisSpriteLayer(*this)); }
     QIcon icon() const override;
@@ -103,6 +165,13 @@ private:
     int setFrameIdOf(int drawing) const;
     void invalidateTimes(const QList<int> &times);
     void slotImageModified();
+    void watchPoseChannel(KisKeyframeChannel *channel);
+    void poseChanged();
+    KisPaintDeviceSP renderPosed(KisPaintDeviceSP src, const Pose &pose) const;
+    /// Animate mode with pose keys: the pose at `time` (identity: not posed).
+    bool posedAt(int time, Pose *pose) const;
+    /// The pose as rendered: Crisp flips / quarter turns move by whole pixels.
+    Pose gridPose(const Pose &pose, bool *quarter = nullptr) const;
 
     QString m_setUuid;
     mutable KisNodeWSP m_set;
@@ -118,6 +187,20 @@ private:
     QMetaObject::Connection m_imageConnection;
     QMetaObject::Connection m_timeConnection;
     bool m_syncQueued {false};
+
+    Mode m_mode {Animate};
+    Sampling m_sampling {Crisp};
+    QAtomicInt m_poseRevision {0};
+    struct PosedKey {
+        int time {-1}, frameId {-1}, seq {-1}, revision {-1}, sampling {-1};
+        bool operator==(const PosedKey &o) const {
+            return time == o.time && frameId == o.frameId && seq == o.seq
+                && revision == o.revision && sampling == o.sampling;
+        }
+    };
+    mutable QMutex m_posedMutex;
+    mutable PosedKey m_posedKey;
+    mutable KisPaintDeviceSP m_posed;      ///< null: the pose is identity
 
     friend class KisSpriteLayerTest;
 };

@@ -6,6 +6,10 @@
 
 #include "inplace_transform_stroke_strategy.h"
 
+#include <optional>
+#include <KisSpriteLayer.h>
+#include <kis_scalar_keyframe_channel.h>
+
 #include <QMutex>
 #include <QMutexLocker>
 #include <QElapsedTimer>
@@ -58,6 +62,49 @@
 #include "kis_image_animation_interface.h"
 #include "KisAnimAutoKey.h"
 #include "krita_utils.h"
+
+
+namespace {
+/// A sprite layer in Animate mode: transforming it keys its pose (OpenToonz
+/// Animate tool / Harmony Animate mode) instead of rewriting its drawing.
+KisSpriteLayer *animatedSprite(KisNodeSP node)
+{
+    KisSpriteLayer *sprite = dynamic_cast<KisSpriteLayer *>(node.data());
+    return (sprite && sprite->mode() == KisSpriteLayer::Animate) ? sprite : nullptr;
+}
+
+/// Sets the pose at one frame; undo restores each channel's key (or its absence).
+class SpritePoseCommand : public KUndo2Command
+{
+public:
+    SpritePoseCommand(KisSpriteLayerSP sprite, int time, const KisSpriteLayer::Pose &pose)
+        : m_sprite(sprite), m_time(time), m_pose(pose)
+    {
+        for (const QString &id : KisSpriteLayer::poseChannelIds()) {
+            auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(sprite->getKeyframeChannel(id));
+            KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(time) : KisScalarKeyframeSP();
+            m_before.insert(id, kf ? std::optional<qreal>(kf->value()) : std::nullopt);
+        }
+    }
+    void redo() override { m_sprite->setPose(m_time, m_pose, nullptr); }
+    void undo() override
+    {
+        for (auto it = m_before.begin(); it != m_before.end(); ++it) {
+            if (it.value()) {
+                m_sprite->setPoseValue(it.key(), m_time, *it.value(), nullptr);
+            } else if (KisKeyframeChannel *ch = m_sprite->getKeyframeChannel(it.key())) {
+                if (ch->keyframeAt(m_time)) ch->removeKeyframe(m_time, nullptr);
+            }
+        }
+    }
+
+private:
+    KisSpriteLayerSP m_sprite;
+    int m_time;
+    KisSpriteLayer::Pose m_pose;
+    QHash<QString, std::optional<qreal>> m_before;
+};
+}
 
 
 struct InplaceTransformStrokeStrategy::Private
@@ -566,7 +613,8 @@ void InplaceTransformStrokeStrategy::initStrokeCallback()
                 } else {
                     /// We shouldn't include masks or layer styles into the handles rect,
                     /// in the end, we process the paint device only
-                    srcRect |= node->paintDevice() ? node->paintDevice()->exactBounds() : node->exactBounds();
+                    srcRect |= animatedSprite(node) ? node->exactBounds()      // the posed sprite
+                             : node->paintDevice() ? node->paintDevice()->exactBounds() : node->exactBounds();
                 }
             }
         }
@@ -579,6 +627,10 @@ void InplaceTransformStrokeStrategy::initStrokeCallback()
 
         const QRect imageBoundsRect = m_d->imageRoot->projection()->defaultBounds()->bounds();
         m_d->previewLevelOfDetail = calculatePreferredLevelOfDetail(srcRect & imageBoundsRect);
+        // a posed sprite has no pixel cache to preview at low resolution
+        for (KisNodeSP node : m_d->processedNodes) {
+            if (animatedSprite(node)) m_d->previewLevelOfDetail = -1;
+        }
 
         if (m_d->previewLevelOfDetail > 0) {
             for (auto it = m_d->prevDirtyRects.begin(); it != m_d->prevDirtyRects.end(); ++it) {
@@ -768,6 +820,21 @@ void InplaceTransformStrokeStrategy::transformNode(KisNodeSP node, const ToolTra
     CommandGroup commandGroup =
         levelOfDetail > 0 ? TransformLod : Transform;
 
+    if (KisSpriteLayer *sprite = animatedSprite(node)) {
+        // free transform only: the pose has no shear / perspective / warp
+        if (config.mode() != ToolTransformArgs::FREE_TRANSFORM || levelOfDetail > 0) return;
+        const int time = sprite->paintDevice()->defaultBounds()->currentTime();
+        const QRect drawing = sprite->paintDevice()->exactBounds();
+        const QRect oldRect = node->exactBounds();
+        // the tool works on what is shown (the posed sprite): compose with the pose
+        const QTransform toolTransform = KisTransformUtils::createTransformWorker(config, 0, 0).transform();
+        const QTransform composed = KisSpriteLayer::poseTransform(sprite->poseAt(time), drawing) * toolTransform;
+        executeAndAddCommand(new SpritePoseCommand(sprite, time, KisSpriteLayer::poseFromTransform(composed, drawing)),
+                             commandGroup, KisStrokeJobData::CONCURRENT);
+        addDirtyRect(node, oldRect | node->exactBounds(), levelOfDetail);
+        return;
+    }
+
     if (KisExternalLayer *extLayer =
         dynamic_cast<KisExternalLayer*>(node.data())) {
 
@@ -872,6 +939,8 @@ void InplaceTransformStrokeStrategy::transformNode(KisNodeSP node, const ToolTra
 
 void InplaceTransformStrokeStrategy::createCacheAndClearNode(KisNodeSP node)
 {
+    if (animatedSprite(node)) return;        // its drawing is never touched
+
     KisPaintDeviceSP device;
     CommandGroup commandGroup = Clear;
 

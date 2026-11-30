@@ -27,6 +27,7 @@
 #include "kis_layer_utils.h"
 #include "kis_paint_layer.h"
 #include "kis_raster_keyframe_channel.h"
+#include "kis_scalar_keyframe_channel.h"
 
 /// Sprite layers: per-keyframe drawings of a set, clones, live update,
 /// duplication, and a .kra round trip.
@@ -137,6 +138,230 @@ private Q_SLOTS:
                         tRead / 1e6, tUpload / 1e6, tDirty / 1e6, tInval / 1e6, tSync / 1e6, tSyncAll / 1e6);
         }
         std::fflush(stdout);
+    }
+
+    void testPoseModesSkins()
+    {
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 64, 64, cs(), "pose");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = makeSet(image);        // drawing 0 red, 5 blue: 10x10 at (10,10)
+        // an asymmetric mark so flips and turns are visible: green pixel at the top-left corner
+        seek(image, 0);
+        set->paintDevice()->fill(QRect(10, 10, 1, 1), KoColor(Qt::green, cs()));
+
+        KisSpriteLayerSP sprite = new KisSpriteLayer(image, "sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(sprite);
+        sprite->setDrawingSet(set);
+        sprite->showDrawing(0, 0, nullptr);
+        image->waitForDone();
+        auto at = [&](int t, int x, int y) {
+            seek(image, t);
+            KoColor c;
+            sprite->original()->pixel(x, y, &c);
+            return c.toQColor();
+        };
+
+        // no pose: the drawing as it is
+        QCOMPARE(at(0, 10, 10), QColor(Qt::green));
+        QCOMPARE(at(0, 19, 19), QColor(Qt::red));
+
+        // move +7, +3: exact, the drawing itself untouched
+        KisSpriteLayer::Pose p;
+        p.x = 7; p.y = 3;
+        sprite->setPose(0, p, nullptr);
+        QCOMPARE(at(0, 17, 13), QColor(Qt::green));
+        QCOMPARE(at(0, 26, 22), QColor(Qt::red));
+        QCOMPARE(at(0, 10, 10).alpha(), 0);
+        KoColor raw;
+        sprite->paintDevice()->pixel(10, 10, &raw);
+        QCOMPARE(raw.toQColor(), QColor(Qt::green));             // unposed copy unchanged
+        set->paintDevice()->pixel(10, 10, &raw);
+        QCOMPARE(raw.toQColor(), QColor(Qt::green));             // the original too
+
+        // flip horizontally (crisp): the corner mark moves to the right edge, exact
+        p = KisSpriteLayer::Pose();
+        p.scaleX = -100;
+        sprite->setPose(0, p, nullptr);
+        QCOMPARE(at(0, 19, 10), QColor(Qt::green));
+        QCOMPARE(at(0, 10, 10), QColor(Qt::red));
+
+        // quarter turn (crisp): still only the drawing's two colours, exact square
+        p = KisSpriteLayer::Pose();
+        p.rotation = 90;
+        sprite->setPose(0, p, nullptr);
+        seek(image, 0);
+        QCOMPARE(sprite->original()->exactBounds().size(), QSize(10, 10));
+        QSet<QRgb> colours;
+        {
+            const QImage img = sprite->original()->convertToQImage(nullptr, 0, 0, 64, 64);
+            for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                if (qAlpha(img.pixel(x, y))) colours.insert(img.pixel(x, y));
+            }
+        }
+        QCOMPARE(colours.size(), 2);                              // red + green, nothing invented
+
+        // smooth sampling at 30 degrees blends (new colours), crisp does not
+        p.rotation = 30;
+        sprite->setPose(0, p, nullptr);
+        auto colourCount = [&]() {
+            seek(image, 0);
+            QSet<QRgb> cs2;
+            const QImage img = sprite->original()->convertToQImage(nullptr, 0, 0, 64, 64);
+            for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                if (qAlpha(img.pixel(x, y))) cs2.insert(img.pixel(x, y));     // any visible pixel
+            }
+            return cs2.size();
+        };
+        const int crispColours = colourCount();
+        sprite->setSampling(KisSpriteLayer::Smooth);
+        const int smoothColours = colourCount();
+        QVERIFY(crispColours <= 2);
+        QVERIFY(smoothColours > 2);
+        sprite->setSampling(KisSpriteLayer::Crisp);
+
+        // tween: linear from x=0 at frame 0 to x=10 at frame 10 -> x=5 at frame 5
+        sprite->clearPoseKeys(0, nullptr);
+        sprite->setPoseValue(KisKeyframeChannel::PositionX.id(), 0, 0, nullptr);
+        sprite->setPoseValue(KisKeyframeChannel::PositionX.id(), 10, 10, nullptr);
+        auto *px = dynamic_cast<KisScalarKeyframeChannel *>(sprite->getKeyframeChannel(KisKeyframeChannel::PositionX.id()));
+        px->keyframeAt<KisScalarKeyframe>(0)->setInterpolationMode(KisScalarKeyframe::Linear);
+        QCOMPARE(sprite->poseAt(5).x, 5.0);
+        QCOMPARE(at(5, 15, 10), QColor(Qt::green));
+        // hold (default) on a second channel
+        sprite->setPoseValue(KisKeyframeChannel::PositionY.id(), 0, 0, nullptr);
+        sprite->setPoseValue(KisKeyframeChannel::PositionY.id(), 10, 4, nullptr);
+        QCOMPARE(sprite->poseAt(5).y, 0.0);
+
+        // Edit Drawing mode: shown unposed
+        sprite->setMode(KisSpriteLayer::EditDrawing);
+        QCOMPARE(at(5, 10, 10), QColor(Qt::green));
+        sprite->setMode(KisSpriteLayer::Animate);
+
+        // the Move tool path (setX) keys the position, the drawing does not move
+        seek(image, 5);
+        const int x0 = sprite->x();
+        sprite->setX(x0 + 3);
+        QCOMPARE(sprite->x(), x0 + 3);
+        QCOMPARE(sprite->paintDevice()->x(), 0);
+        QVERIFY(sprite->hasPoseKeyAt(5));
+
+        // duplicate keeps the pose
+        KisSpriteLayerSP copy = qobject_cast<KisSpriteLayer *>(sprite->clone().data());
+        QCOMPARE(copy->poseAt(10).x, 10.0);
+        QCOMPARE(copy->sampling(), KisSpriteLayer::Crisp);
+
+        // skins: a second set whose drawings are named like the first's, in another order
+        KisSpriteLayer::setDrawingName(image, set->uuid().toString(), 0, "A");
+        KisSpriteLayer::setDrawingName(image, set->uuid().toString(), 5, "O");
+        KisPaintLayerSP night = new KisPaintLayer(image, "night", OPACITY_OPAQUE_U8);
+        image->addNode(night);
+        night->enableAnimation();
+        KisKeyframeChannel *nch = night->getKeyframeChannel(KisKeyframeChannel::Raster.id(), true);
+        KUndo2Command parent;
+        if (!nch->keyframeAt(0)) nch->addKeyframe(0, &parent);
+        nch->addKeyframe(3, &parent);
+        seek(image, 0);
+        night->paintDevice()->fill(QRect(10, 10, 10, 10), KoColor(Qt::darkBlue, cs()));   // "O" at frame 0
+        seek(image, 3);
+        night->paintDevice()->fill(QRect(10, 10, 10, 10), KoColor(Qt::darkRed, cs()));    // "A" at frame 3
+        KisSpriteLayer::setDrawingName(image, night->uuid().toString(), 0, "O");
+        KisSpriteLayer::setDrawingName(image, night->uuid().toString(), 3, "A");
+        sprite->showDrawing(20, 5, nullptr);         // frame 20 shows "O"
+        sprite->switchDrawingSet(night);
+        QCOMPARE(sprite->drawingAt(0), 3);           // "A" -> night's "A"
+        QCOMPARE(sprite->drawingAt(20), 0);          // "O" -> night's "O"
+        sprite->clearPoseKeys(0, nullptr);
+        for (int t : {5, 10}) sprite->clearPoseKeys(t, nullptr);
+        seek(image, 20);
+        KoColor c;
+        sprite->paintDevice()->pixel(15, 15, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::darkBlue));
+
+        // .kra: pose channels, mode and sampling survive
+        sprite->setPoseValue(KisKeyframeChannel::RotationZ.id(), 0, 90, nullptr);
+        sprite->setSampling(KisSpriteLayer::Smooth);
+        doc->exportDocumentSync("sprite_pose.kra", doc->mimeType());
+        QScopedPointer<KisDocument> doc2(KisPart::instance()->createDocument());
+        QVERIFY(doc2->loadNativeFormat("sprite_pose.kra"));
+        KisSpriteLayerSP s2 = qobject_cast<KisSpriteLayer *>(
+            KisLayerUtils::findNodeByName(doc2->image()->root(), "sprite").data());
+        QVERIFY(s2);
+        QCOMPARE(s2->poseAt(0).rotation, 90.0);
+        QCOMPARE(s2->sampling(), KisSpriteLayer::Smooth);
+        QCOMPARE(s2->paintDevice()->x(), 0);         // the saved offset is the drawing's, not the pose
+    }
+
+    /// The update walker asks for the layer's bounds on the GUI thread: that
+    /// must be the posed bounds, and must not render the pose to find them.
+    void testPosedBoundsDoNotRender()
+    {
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 64, 64, cs(), "bounds");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = makeSet(image);
+        seek(image, 0);
+        KisSpriteLayerSP sprite = new KisSpriteLayer(image, "sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(sprite);
+        sprite->setDrawingSet(set);
+        sprite->showDrawing(0, 0, nullptr);
+        image->waitForDone();
+        sprite->paintDevice()->fill(QRect(10, 10, 20, 6), KoColor(Qt::red, cs()));
+
+        KisSpriteLayer::Pose p;
+        p.x = 5; p.y = -2; p.rotation = 90;
+        sprite->setPose(0, p, nullptr);
+        sprite->m_posed = nullptr;                    // drop any render the edit made
+        sprite->m_posedKey = {};
+        const QRect cheap = sprite->amortizedProjectionRectForCleanupInChangePass();
+        QVERIFY(!sprite->m_posed);                    // no render happened
+        QCOMPARE(cheap, sprite->original()->exactBounds());
+    }
+
+    void testInstancesShareDrawingsNotPoses()
+    {
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 64, 64, cs(), "instances");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = makeSet(image);
+        seek(image, 0);
+        set->paintDevice()->fill(QRect(10, 10, 1, 1), KoColor(Qt::green, cs()));   // marks the left edge
+
+        KisSpriteLayerSP a = new KisSpriteLayer(image, "sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(a);
+        a->setDrawingSet(set);
+        a->showDrawing(0, 0, nullptr);
+        image->waitForDone();
+
+        // a second instance (what Add Instance makes), flipped
+        KisSpriteLayerSP b = qobject_cast<KisSpriteLayer *>(a->clone().data());
+        b->setName("sprite 2");
+        image->addNode(b);
+        image->waitForDone();
+        KisSpriteLayer::Pose flip;
+        flip.scaleX = -100;
+        b->setPose(0, flip, nullptr);
+
+        auto px = [&](KisSpriteLayerSP l, int x, int y) {
+            seek(image, 0);
+            KoColor c;
+            l->original()->pixel(x, y, &c);
+            return c.toQColor();
+        };
+        QCOMPARE(px(a, 10, 10), QColor(Qt::green));      // a: as drawn
+        QCOMPARE(px(b, 19, 10), QColor(Qt::green));      // b: mirrored
+        QVERIFY(a->poseAt(0).isIdentity());
+
+        // edit the drawing through b (Edit Drawing): the set and a follow, b stays flipped
+        b->setMode(KisSpriteLayer::EditDrawing);
+        seek(image, 0);
+        b->rememberCurrent();
+        b->paintDevice()->fill(QRect(12, 12, 2, 2), KoColor(Qt::yellow, cs()));
+        b->syncChanged();
+        image->waitForDone();
+        b->setMode(KisSpriteLayer::Animate);
+        QCOMPARE(px(a, 12, 12), QColor(Qt::yellow));
+        QCOMPARE(px(b, 17, 12), QColor(Qt::yellow));     // mirrored position
     }
 
     void testShowLiveCopyRoundTrip()
