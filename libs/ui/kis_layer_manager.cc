@@ -6,6 +6,8 @@
  */
 
 #include "kis_layer_manager.h"
+#include "KisSpriteLayer.h"
+#include "kis_raster_keyframe_channel.h"
 
 #include <QRect>
 #include <QApplication>
@@ -717,6 +719,26 @@ KisNodeSP KisLayerManager::addCloneLayer(KisNodeList nodes)
     }
 
     return lastClonedNode;
+}
+
+KisNodeSP KisLayerManager::addSpriteLayer(KisNodeSP activeNode)
+{
+    KisImageWSP image = m_view->image();
+    KisPaintLayer *set = qobject_cast<KisPaintLayer *>(activeNode.data());
+    KisRasterKeyframeChannel *ch = set ? dynamic_cast<KisRasterKeyframeChannel *>(
+        set->getKeyframeChannel(KisKeyframeChannel::Raster.id())) : nullptr;
+    if (!set || !ch || ch->keyframeCount() == 0 || qobject_cast<KisSpriteLayer *>(activeNode.data())) {
+        m_view->showFloatingMessage(i18n("A sprite layer takes its drawings from the selected layer. "
+                                         "Select an animated paint layer with one keyframe per drawing, "
+                                         "then add the sprite layer again."), QIcon());
+        return KisNodeSP();
+    }
+    KisSpriteLayerSP sprite = new KisSpriteLayer(image.data(), image->nextLayerName(i18n("Sprite Layer")),
+                                                 OPACITY_OPAQUE_U8, set->colorSpace());
+    sprite->setDrawingSet(activeNode);
+    sprite->showDrawing(0, ch->firstKeyframeTime(), nullptr);   // part of the layer: undone with it
+    addLayerCommon(activeNode, sprite, true, 0);
+    return sprite;
 }
 
 KisNodeSP KisLayerManager::addShapeLayer(KisNodeSP activeNode)

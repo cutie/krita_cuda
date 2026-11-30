@@ -128,6 +128,17 @@ void NodeDelegate::paint(QPainter *p, const QStyleOptionViewItem &o, const QMode
 
         drawFrame(p, option, index);
 
+        // sprite layers: violet tint and accent bar, so they never read as a
+        // paint layer or a group
+        if (index.column() != NodeView::SELECTED_COL && index.column() != NodeView::VISIBILITY_COL
+            && !index.data(KisNodeModel::SpriteInfoRole).toString().isEmpty()) {
+            const QColor accent(176, 104, 255);
+            QColor tint = accent;
+            tint.setAlpha(34);
+            p->fillRect(option.rect, tint);
+            p->fillRect(QRect(option.rect.left(), option.rect.top(), 3, option.rect.height()), accent);
+        }
+
         if (index.column() == NodeView::SELECTED_COL) {
             drawSelectedButton(p, o, index, style);
         } else if (index.column() == NodeView::VISIBILITY_COL) {
@@ -378,11 +389,14 @@ void NodeDelegate::drawText(QPainter *p, const QStyleOptionViewItem &option, con
     const QString text = index.data(Qt::DisplayRole).toString();
     const QString elided = p->fontMetrics().elidedText(text, Qt::ElideRight, rc.width());
     KisConfig cfg(true);
-    if (cfg.layerInfoTextStyle() == KisConfig::LayerInfoTextStyle::INFOTEXT_NONE) {
+    // sprite layers always show their set and drawing, whatever the info-text setting
+    const QString spriteInfo = index.data(KisNodeModel::SpriteInfoRole).toString();
+    if (spriteInfo.isEmpty() && cfg.layerInfoTextStyle() == KisConfig::LayerInfoTextStyle::INFOTEXT_NONE) {
         p->drawText(rc, Qt::AlignLeft | Qt::AlignVCenter, elided);
     }
     else {
-        const QString infoText = index.data(KisNodeModel::InfoTextRole).toString();
+        const QString infoText = spriteInfo.isEmpty() ? index.data(KisNodeModel::InfoTextRole).toString()
+                                                      : spriteInfo;
         if (infoText.isEmpty()) {
             p->drawText(rc, Qt::AlignLeft | Qt::AlignVCenter, elided);
         } else {

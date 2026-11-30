@@ -85,6 +85,8 @@ private Q_SLOTS:
     KisNodeSP addGroupLayer(KisNodeSP activeNode);
 
     KisNodeSP addCloneLayer(KisNodeList nodes);
+    /// A sprite layer showing drawings of the active (animated paint) layer.
+    KisNodeSP addSpriteLayer(KisNodeSP activeNode);
 
     KisNodeSP addShapeLayer(KisNodeSP activeNode);
 

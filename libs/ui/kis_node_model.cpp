@@ -5,6 +5,8 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "kis_node_model.h"
+#include "KisSpriteDrawingMenu.h"
+#include "kis_image_animation_interface.h"
 
 #include <iostream>
 
@@ -565,6 +567,17 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
     }
     case KisNodeModel::IsAnimatedRole: {
         return node->isAnimated();
+    }
+    case KisNodeModel::SpriteInfoRole: {
+        KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(node.data());
+        if (!sprite) return QString();
+        KisImageSP image = sprite->image().toStrongRef();
+        KisNodeSP set = sprite->drawingSet();
+        if (!image || !set) return i18n("sprite · set missing");
+        const int drawing = sprite->drawingAt(image->animationInterface()->currentUITime());
+        const QString shown = drawing == -1 ? i18n("no keyframe")
+                                            : KisSpriteDrawingMenu::displayName(image, sprite, drawing);
+        return i18nc("sprite layer info: drawing set · drawing", "%1 · %2", set->name(), shown);
     }
     case KisNodeModel::InfoTextRole: {
         // These layer types' opacity and blending modes cannot be changed,

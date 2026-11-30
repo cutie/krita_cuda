@@ -2609,6 +2609,66 @@
       <isCheckable>false</isCheckable>
       <statusTip/>
     </Action>
+    <Action name="add_new_sprite_layer">
+      <icon>spriteLayer</icon>
+      <text>Add &amp;Sprite Layer</text>
+      <whatsThis/>
+      <toolTip>Add a Sprite Layer showing drawings of the active animated layer</toolTip>
+      <iconText>Sprite Layer</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="sprite_no_drawing">
+      <icon>visible</icon>
+      <text>Sprite: No Drawing</text>
+      <whatsThis/>
+      <toolTip>The sprite layer shows nothing from the current frame until its next keyframe</toolTip>
+      <iconText>No Drawing</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="sprite_pick_drawing">
+      <icon>view-list-details</icon>
+      <text>Sprite: Pick Drawing...</text>
+      <whatsThis/>
+      <toolTip>Choose the drawing the sprite layer shows from the current frame on</toolTip>
+      <iconText>Pick Drawing</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="sprite_next_drawing">
+      <icon>arrow-right</icon>
+      <text>Sprite: Next Drawing</text>
+      <whatsThis/>
+      <toolTip>Show the next drawing of the sprite layer's set from the current frame on</toolTip>
+      <iconText>Next Drawing</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="sprite_previous_drawing">
+      <icon>arrow-left</icon>
+      <text>Sprite: Previous Drawing</text>
+      <whatsThis/>
+      <toolTip>Show the previous drawing of the sprite layer's set from the current frame on</toolTip>
+      <iconText>Previous Drawing</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
     <Action name="add_new_shape_layer">
       <icon>vectorLayer</icon>
       <text>Add &amp;Vector Layer</text>

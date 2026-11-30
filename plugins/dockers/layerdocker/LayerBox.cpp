@@ -91,6 +91,8 @@
 #include "NodeView.h"
 #include "SyncButtonAndAction.h"
 #include "KisMenuStyleDontCloseOnAlt.h"
+#include "KisSpriteDrawingMenu.h"
+#include "kis_image_animation_interface.h"
 
 class LayerBoxStyle : public QProxyStyle
 {
@@ -622,6 +624,7 @@ void LayerBox::setCanvas(KoCanvasBase *canvas)
         addActionToMenu(m_newLayerMenu, "add_new_paint_layer");
         addActionToMenu(m_newLayerMenu, "add_new_group_layer");
         addActionToMenu(m_newLayerMenu, "add_new_clone_layer");
+        addActionToMenu(m_newLayerMenu, "add_new_sprite_layer");
         addActionToMenu(m_newLayerMenu, "add_new_shape_layer");
         addActionToMenu(m_newLayerMenu, "add_new_adjustment_layer");
         addActionToMenu(m_newLayerMenu, "add_new_fill_layer");
@@ -1178,6 +1181,7 @@ void LayerBox::slotImageTimeChanged(int time)
 {
     Q_UNUSED(time);
     updateUI();
+    m_wdgLayerBox->listLayers->viewport()->update();
 }
 
 void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
@@ -1219,6 +1223,22 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
 
         menu.addSeparator();
 
+        // sprite layers: switch the drawing shown from the current frame on
+        if (singleNode) {
+            if (KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(activeNode.data())) {
+                if (KisImageSP image = sprite->image().toStrongRef()) {
+                    menu.addSection(i18n("Sprite"));
+                    addActionToMenu(&menu, "sprite_next_drawing");
+                    addActionToMenu(&menu, "sprite_previous_drawing");
+                    addActionToMenu(&menu, "sprite_no_drawing");
+                    QMenu *drawings = menu.addMenu(i18n("Show Drawing"));
+                    KisSpriteDrawingMenu::populate(drawings, sprite, image,
+                                                   image->animationInterface()->currentTime());
+                    menu.addSeparator();
+                }
+            }
+        }
+
         addActionToMenu(&menu, "cut_layer_clipboard");
         addActionToMenu(&menu, "copy_layer_clipboard");
         addActionToMenu(&menu, "paste_layer_from_clipboard");
@@ -1259,6 +1279,7 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
             addActionToMenu(addLayerMenu, "add_new_selection_mask");
             addLayerMenu->addSeparator();
             addActionToMenu(addLayerMenu, "add_new_clone_layer");
+            addActionToMenu(addLayerMenu, "add_new_sprite_layer");
 
             QMenu *convertToMenu = menu.addMenu(i18n("&Convert"));
             addActionToMenu(convertToMenu, "convert_to_paint_layer");
@@ -1276,6 +1297,7 @@ void LayerBox::updateLayerOpMenu(const QModelIndex &index, QMenu &menu) {
         } else {
             QMenu *addLayerMenu = menu.addMenu(i18n("&Add"));
             addActionToMenu(addLayerMenu, "add_new_clone_layer");
+            addActionToMenu(addLayerMenu, "add_new_sprite_layer");
         }
 
         menu.addSeparator();

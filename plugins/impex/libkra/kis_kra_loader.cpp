@@ -5,6 +5,7 @@
  */
 
 #include "kis_kra_loader.h"
+#include "KisSpriteLayer.h"
 
 #include <QApplication>
 #include <QStringList>
@@ -1097,10 +1098,15 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
 KisNodeSP KisKraLoader::loadPaintLayer(const QDomElement& element, KisImageSP image,
                                        const QString& name, const KoColorSpace* cs, quint32 opacity)
 {
-    Q_UNUSED(element);
     KisPaintLayer* layer;
 
-    layer = new KisPaintLayer(image, name, opacity, cs);
+    if (KisSpriteLayer::isSpriteElement(element)) {
+        KisSpriteLayer *sprite = new KisSpriteLayer(image, name, opacity, cs);
+        sprite->loadSpriteAttributes(element);
+        layer = sprite;
+    } else {
+        layer = new KisPaintLayer(image, name, opacity, cs);
+    }
     Q_CHECK_PTR(layer);
     return layer;
 

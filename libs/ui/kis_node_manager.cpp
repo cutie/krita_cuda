@@ -80,6 +80,14 @@
 #include <libs/image/kis_layer_properties_icons.h>
 #include <libs/image/commands/kis_node_property_list_command.h>
 #include <KisSynchronizedConnection.h>
+#include "KisSpriteLayer.h"
+#include "KisSpriteDrawingMenu.h"
+#include <QCursor>
+#include <QMenu>
+#include "kis_image_animation_interface.h"
+#include <kis_command_utils.h>
+#include <kis_processing_applicator.h>
+#include <memory>
 
 struct KisNodeManager::Private {
     Private(KisNodeManager *_q, KisViewManager *v)
@@ -367,6 +375,56 @@ void KisNodeManager::setup(KisKActionCollection * actionCollection, KisActionMan
     NEW_LAYER_ACTION("add_new_group_layer", "KisGroupLayer");
 
     NEW_LAYER_ACTION("add_new_clone_layer", "KisCloneLayer");
+
+    NEW_LAYER_ACTION("add_new_sprite_layer", "KisSpriteLayer");
+
+    // sprite layer: show the next / previous drawing of its set from the current frame on
+    for (const int step : {1, -1}) {
+        action = actionManager->createAction(step > 0 ? "sprite_next_drawing" : "sprite_previous_drawing");
+        connect(action, &QAction::triggered, this, [this, step]() {
+            KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(activeNode().data());
+            KisImageSP image = m_d->view->image();
+            if (!sprite || !image) return;
+            const QList<int> drawings = sprite->drawings();
+            if (drawings.isEmpty()) {
+                m_d->view->showFloatingMessage(i18n("This sprite layer's drawing set is gone."), QIcon());
+                return;
+            }
+            const int time = image->animationInterface()->currentTime();
+            const int at = drawings.indexOf(sprite->drawingAt(time));
+            const int n = drawings.size();
+            const int drawing = drawings[at < 0 ? 0 : ((at + step) % n + n) % n];
+            KisSpriteDrawingMenu::showDrawing(image, sprite, time, drawing);
+            m_d->view->showFloatingMessage(i18n("%1 (%2 of %3)", KisSpriteDrawingMenu::displayName(image, sprite, drawing),
+                                                drawings.indexOf(drawing) + 1, n), QIcon());
+        });
+    }
+
+    // sprite layer: show nothing from the current frame on
+    action = actionManager->createAction("sprite_no_drawing");
+    connect(action, &QAction::triggered, this, [this]() {
+        KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(activeNode().data());
+        KisImageSP image = m_d->view->image();
+        if (!sprite || !image) return;
+        KisSpriteDrawingMenu::showDrawing(image, sprite, image->animationInterface()->currentTime(),
+                                          KisSpriteLayer::NoDrawing);
+        m_d->view->showFloatingMessage(i18n("No drawing"), QIcon());
+    });
+
+    // sprite layer: pick the drawing from a menu at the cursor
+    action = actionManager->createAction("sprite_pick_drawing");
+    connect(action, &QAction::triggered, this, [this]() {
+        KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(activeNode().data());
+        KisImageSP image = m_d->view->image();
+        if (!sprite || !image) {
+            m_d->view->showFloatingMessage(i18n("Select a sprite layer first."), QIcon());
+            return;
+        }
+        QMenu menu(m_d->view->mainWindowAsQWidget());
+        menu.addSection(i18n("Show Drawing"));
+        KisSpriteDrawingMenu::populate(&menu, sprite, image, image->animationInterface()->currentTime());
+        menu.exec(QCursor::pos());
+    });
 
     NEW_LAYER_ACTION("add_new_shape_layer", "KisShapeLayer");
 
@@ -664,6 +722,8 @@ KisNodeSP  KisNodeManager::createNode(const QString & nodeType, bool quiet, KisP
         return m_d->layerManager.addGeneratorLayer(activeNode);
     } else if (nodeType == "KisShapeLayer") {
         return m_d->layerManager.addShapeLayer(activeNode);
+    } else if (nodeType == "KisSpriteLayer") {
+        return m_d->layerManager.addSpriteLayer(activeNode);
     } else if (nodeType == "KisCloneLayer") {
         KisNodeList nodes = selectedNodes();
         if (nodes.isEmpty()) {

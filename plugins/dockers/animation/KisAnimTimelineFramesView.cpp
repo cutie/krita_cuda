@@ -17,6 +17,8 @@
 #include <QApplication>
 #include <QDropEvent>
 #include <QMenu>
+#include "KisSpriteDrawingMenu.h"
+#include "kis_image.h"
 #include <QScrollBar>
 #include <QScroller>
 #include <QDrag>
@@ -1625,6 +1627,14 @@ void KisAnimTimelineFramesView::createFrameEditingMenuActions(QMenu *menu, bool 
     int maxColumn = 0;
     calculateSelectionMetrics(minColumn, maxColumn, rows, true);
     bool selectionExists = minColumn != maxColumn;
+
+    // sprite layers: pick which drawing this frame shows
+    if (KisSpriteLayerSP sprite = qobject_cast<KisSpriteLayer *>(m_d->model->nodeAt(currentIndex()).data())) {
+        if (KisImageSP image = sprite->image().toStrongRef()) {
+            QMenu *drawings = menu->addMenu(i18n("Show Drawing"));
+            KisSpriteDrawingMenu::populate(drawings, sprite, image, currentIndex().column());
+        }
+    }
 
     menu->addSection(i18n("Edit Frames:"));
     menu->addSeparator();

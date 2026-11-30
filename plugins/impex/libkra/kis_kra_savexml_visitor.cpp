@@ -6,6 +6,7 @@
  */
 
 #include "kis_kra_savexml_visitor.h"
+#include "KisSpriteLayer.h"
 #include "kis_kra_tags.h"
 #include "kis_kra_utils.h"
 #include "kis_layer_properties_icons.h"
@@ -145,6 +146,9 @@ void KisSaveXmlVisitor::loadPaintLayerAttributes(const QDomElement &el, KisPaint
 bool KisSaveXmlVisitor::visit(KisPaintLayer *layer)
 {
     QDomElement layerElement = savePaintLayerAttributes(layer, m_doc, true);
+    if (KisSpriteLayer *sprite = dynamic_cast<KisSpriteLayer *>(layer)) {
+        sprite->saveSpriteAttributes(layerElement);
+    }
     m_elem.appendChild(layerElement);
     m_count++;
     return saveMasks(layer, layerElement);

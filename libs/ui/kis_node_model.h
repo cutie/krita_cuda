@@ -110,6 +110,9 @@ public:
         // shows that mask's properties dialog.
         LayerColorOverlayPropertiesRole,
 
+        /// Sprite layers: "set name · drawing shown now"; empty for other nodes.
+        SpriteInfoRole,
+
         /// This is to ensure that we can extend the data role in the future, since it's not possible to add a role after BeginThumbnailRole (due to "Hack")
         ReservedRole = Qt::UserRole + 99,
 
