@@ -14,7 +14,7 @@ void KisCelWarpOptionData::read(const KisPropertiesConfiguration *s)
     amount = s->getDouble("CelWarp/amount", d.amount);
     diameter = s->getDouble("CelWarp/diameter", d.diameter);
     spacing = s->getDouble("CelWarp/spacing", d.spacing);
-    sampler = KisCelSampler::Kind(qBound(0, s->getInt("CelWarp/sampler", d.sampler), 1));
+    sampler = KisCelSampler::Kind(qBound(0, s->getInt("CelWarp/sampler", d.sampler), 5));
     smoothness = s->getDouble("CelWarp/smoothness", d.smoothness);
     lineBias = s->getDouble("CelWarp/lineBias", d.lineBias);
     antialias = s->getBool("CelWarp/antialias", d.antialias);

@@ -23,7 +23,7 @@ struct KisCelWarpOptionData
     KisCelSampler::Kind sampler {KisCelSampler::Cel};
     qreal smoothness {0.5};
     qreal lineBias {0.3};
-    bool antialias {true};
+    bool antialias {false};   // off: no new colours (palette-exact)
     int cleanup {0};          // mode-filter radius, 0 = off
 
     void read(const KisPropertiesConfiguration *setting);

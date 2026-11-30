@@ -4,6 +4,10 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <simpletest.h>
+#include <functional>
+#include <KoColorModelStandardIds.h>
+#include <cstdio>
+#include <QPainter>
 
 #include <QRandomGenerator>
 #include <QSet>
@@ -106,6 +110,250 @@ private Q_SLOTS:
             s->render(QRect(0, 0, N, N), out, {KisCelSampler::Cel, 0.5, bias, true});
             QCOMPARE(pixels(out), pixels(dev));
         }
+    }
+
+    // Not a check: CELWARP_STROKE_DUMP=prefix renders a realistic Move
+    // stroke (preset settings) over cel art, for eyeballing artifacts.
+    void testDumpMoveStroke()
+    {
+        if (qEnvironmentVariableIsEmpty("CELWARP_STROKE_DUMP")) QSKIP("set CELWARP_STROKE_DUMP");
+        const QSize sz(400, 300);
+        KisImageSP image = new KisImage(0, sz.width(), sz.height(), KoColorSpaceRegistry::instance()->rgb8(), "stroke");
+        KisPaintDeviceSP dev = new KisPaintDevice(image->colorSpace());
+        dev->setDefaultBounds(new KisDefaultBounds(image));
+        {
+            QImage art(sz, QImage::Format_ARGB32);
+            art.fill(QColor(240, 230, 200));
+            QPainter p(&art);
+            p.setRenderHint(QPainter::Antialiasing, qEnvironmentVariableIsSet("CELWARP_AA_ART"));
+            p.setPen(QPen(QColor(30, 25, 30), 3));
+            p.setBrush(QColor(80, 120, 220));
+            p.drawEllipse(QPointF(140, 150), 90, 90);
+            p.setBrush(QColor(230, 90, 80));
+            p.drawRect(240, 60, 120, 180);
+            p.setPen(QPen(QColor(30, 25, 30), 1));
+            for (int i = 0; i < 12; ++i) p.drawLine(250, 80 + i * 13, 350, 72 + i * 13);
+            p.end();
+            dev->convertFromQImage(art, nullptr);
+        }
+        const QImage before = dev->convertToQImage(nullptr, 0, 0, sz.width(), sz.height());
+        KisCelWarpSession s(dev);
+        KisPainter painter(dev);
+        const int kind = qEnvironmentVariableIntValue("CELWARP_KIND");     // default Cel
+        const KisCelSampler::Params params{KisCelSampler::Kind(kind), 0.5, 0.3,
+                                           qEnvironmentVariableIsSet("CELWARP_AA"), 0};
+        // three strokes: a drag across the circle, a push into the rect, a swirl-like curve
+        const QVector<QVector<QPointF>> strokes = {
+            {QPointF(60, 150), QPointF(230, 120)},
+            {QPointF(300, 260), QPointF(300, 150)},
+            {QPointF(120, 230), QPointF(200, 260), QPointF(260, 200)},
+        };
+        const qreal radius = 40, sigma = radius / 3.0, amount = 0.6, spacing = 4;
+        for (const auto &path : strokes) {
+            QPointF prev = path.first();
+            for (int seg = 0; seg + 1 < path.size(); ++seg) {
+                const QPointF a = path[seg], b = path[seg + 1];
+                const int steps = int(std::ceil(QLineF(a, b).length() / spacing));
+                for (int i = 1; i <= steps; ++i) {
+                    const QPointF pos = a + (b - a) * (qreal(i) / steps);
+                    s.applyAndRender([&](KisLiquifyTransformWorker *w) {
+                        w->translatePoints(prev, (pos - prev) * amount, sigma, false, 1.0);
+                    }, &painter, params);
+                    prev = pos;
+                }
+            }
+        }
+        const QImage after = dev->convertToQImage(nullptr, 0, 0, sz.width(), sz.height());
+        QImage both(sz.width() * 2 + 10, sz.height(), QImage::Format_ARGB32);
+        both.fill(Qt::white);
+        QPainter bp(&both);
+        bp.drawImage(0, 0, before);
+        bp.drawImage(sz.width() + 10, 0, after);
+        bp.end();
+        both.scaled(both.size() * 2).save(qEnvironmentVariable("CELWARP_STROKE_DUMP") + ".png");
+        // transparent holes are an obvious artifact: the art is opaque
+        int holes = 0;
+        for (int y = 0; y < sz.height(); ++y)
+            for (int x = 0; x < sz.width(); ++x) holes += qAlpha(after.pixel(x, y)) < 255;
+        std::printf("    non-opaque pixels after the strokes: %d\n", holes);
+    }
+
+    // Not a check: CELWARP_IDEAL_DUMP=prefix scores sampler settings against
+    // the ideal (the same vector art and warp rendered at 8x, box-downsampled).
+    void testCompareWithIdeal()
+    {
+        if (qEnvironmentVariableIsEmpty("CELWARP_IDEAL_DUMP")) QSKIP("set CELWARP_IDEAL_DUMP");
+        const QSize sz(400, 300);
+        auto drawArt = [](QPainter &p) {
+            p.setPen(QPen(QColor(30, 25, 30), 3));
+            p.setBrush(QColor(80, 120, 220));
+            p.drawEllipse(QPointF(140, 150), 90, 90);
+            p.setBrush(QColor(230, 90, 80));
+            p.drawRect(240, 60, 120, 180);
+            p.setPen(QPen(QColor(30, 25, 30), 1));
+            for (int i = 0; i < 12; ++i) p.drawLine(250, 80 + i * 13, 350, 72 + i * 13);
+        };
+        // warp a device whose art is drawn at `scale`, strokes scaled to match
+        auto run = [&](int scale, bool aaArt, const KisCelSampler::Params &params) {
+            const QSize s2 = sz * scale;
+            KisImageSP image = new KisImage(0, s2.width(), s2.height(), KoColorSpaceRegistry::instance()->rgb8(), "ideal");
+            KisPaintDeviceSP dev = new KisPaintDevice(image->colorSpace());
+            dev->setDefaultBounds(new KisDefaultBounds(image));
+            QImage art(s2, QImage::Format_ARGB32);
+            art.fill(QColor(240, 230, 200));
+            QPainter p(&art);
+            p.setRenderHint(QPainter::Antialiasing, aaArt);
+            p.scale(scale, scale);
+            drawArt(p);
+            p.end();
+            dev->convertFromQImage(art, nullptr);
+            KisCelWarpSession s(dev);
+            KisPainter painter(dev);
+            const QVector<QVector<QPointF>> strokes = {
+                {QPointF(60, 150), QPointF(230, 120)},
+                {QPointF(300, 260), QPointF(300, 150)},
+                {QPointF(120, 230), QPointF(200, 260), QPointF(260, 200)},
+            };
+            const qreal sigma = 40.0 / 3.0 * scale, amount = 0.6, spacing = 4.0 * scale;
+            // Krita pixel x has its centre at painter x + 0.5; at `scale` that
+            // centre is pixel scale*x + (scale-1)/2, so map stroke points the
+            // same way or the ideal's warp is offset by ~0.44 px
+            const qreal off = (scale - 1) / 2.0;
+            const QPointF o(off, off);
+            for (const auto &path : strokes) {
+                QPointF prev = path.first() * scale + o;
+                for (int seg = 0; seg + 1 < path.size(); ++seg) {
+                    const QPointF a = path[seg] * scale + o, b = path[seg + 1] * scale + o;
+                    const int steps = int(std::ceil(QLineF(a, b).length() / spacing));
+                    for (int i = 1; i <= steps; ++i) {
+                        const QPointF pos = a + (b - a) * (qreal(i) / steps);
+                        s.applyAndRender([&](KisLiquifyTransformWorker *w) {
+                            w->translatePoints(prev, (pos - prev) * amount, sigma, false, 1.0);
+                        }, &painter, params);
+                        prev = pos;
+                    }
+                }
+            }
+            QImage out = dev->convertToQImage(nullptr, 0, 0, s2.width(), s2.height());
+            if (scale == 1) return out;
+            QImage down(sz, QImage::Format_ARGB32);            // box filter
+            for (int y = 0; y < sz.height(); ++y) {
+                for (int x = 0; x < sz.width(); ++x) {
+                    int acc[4] = {0, 0, 0, 0};
+                    for (int j = 0; j < scale; ++j) for (int i = 0; i < scale; ++i) {
+                        const QRgb c = out.pixel(x * scale + i, y * scale + j);
+                        acc[0] += qRed(c); acc[1] += qGreen(c); acc[2] += qBlue(c); acc[3] += qAlpha(c);
+                    }
+                    const int n = scale * scale;
+                    down.setPixel(x, y, qRgba(acc[0] / n, acc[1] / n, acc[2] / n, acc[3] / n));
+                }
+            }
+            return down;
+        };
+        auto score = [&](const QImage &a, const QImage &b) {
+            double sum = 0; int bad = 0;
+            for (int y = 0; y < sz.height(); ++y) for (int x = 0; x < sz.width(); ++x) {
+                const QRgb p = a.pixel(x, y), q = b.pixel(x, y);
+                const int d = qMax(qMax(qAbs(qRed(p) - qRed(q)), qAbs(qGreen(p) - qGreen(q))),
+                                   qMax(qAbs(qBlue(p) - qBlue(q)), qAbs(qAlpha(p) - qAlpha(q))));
+                sum += d; bad += d > 40;
+            }
+            return std::make_pair(sum / (sz.width() * sz.height()), bad);
+        };
+        const bool aaArt = qEnvironmentVariableIsSet("CELWARP_AA_ART");
+        const QImage ideal = run(8, true, {KisCelSampler::Bilinear, 0.5, 0.3, true, 0});
+        struct V { const char *name; KisCelSampler::Params p; };
+        const V variants[] = {
+            {"bilinear", {KisCelSampler::Bilinear, 0.5, 0.3, true, 0}},
+            {"cel default", {KisCelSampler::Cel, 0.5, 0.3, true, 0}},
+            {"cel no-AA", {KisCelSampler::Cel, 0.5, 0.3, false, 0}},
+            {"cel smooth0", {KisCelSampler::Cel, 0.0, 0.3, true, 0}},
+            {"cel bias0", {KisCelSampler::Cel, 0.5, 0.0, true, 0}},
+            {"cel cleanup1", {KisCelSampler::Cel, 0.5, 0.3, true, 1}},
+        };
+        QImage sheet(sz.width() * 4, sz.height() * 2, QImage::Format_ARGB32);
+        sheet.fill(Qt::white);
+        QPainter sp(&sheet);
+        sp.drawImage(0, 0, ideal);
+        sp.drawText(5, 15, "ideal (8x)");
+        int k = 1;
+        for (const V &v : variants) {
+            const QImage r = run(1, aaArt, v.p);
+            const auto sc = score(r, ideal);
+            std::printf("    %-14s mean |d| = %.2f   pixels off by >40: %d\n", v.name, sc.first, sc.second);
+            sp.drawImage((k % 4) * sz.width(), (k / 4) * sz.height(), r);
+            sp.drawText((k % 4) * sz.width() + 5, (k / 4) * sz.height() + 15, v.name);
+            ++k;
+        }
+        sp.end();
+        sheet.save(qEnvironmentVariable("CELWARP_IDEAL_DUMP") + ".png");
+        std::fflush(stdout);
+    }
+
+    // The same drag on layers that differ in one property each must warp the
+    // same way as on a plain RGBA8 layer.
+    void testLayerVariants()
+    {
+        auto plainResult = [&](std::function<void(KisPaintDeviceSP &, KisPainter &)> setup, QString *why) {
+            KisPaintDeviceSP dev = makeDevice(m_image);
+            fillCel(dev);
+            KisPaintDeviceSP target = dev;
+            QScopedPointer<KisPainter> painter(new KisPainter(dev));
+            setup(target, *painter);
+            KisCelWarpSession *s = new KisCelWarpSession(target);
+            QScopedPointer<KisCelWarpSession> guard(s);
+            const KisCelSampler::Params params{KisCelSampler::Cel, 0.5, 0.3, false, 0};
+            QPointF prev(30, 47);
+            for (int i = 1; i <= 20; ++i) {
+                const QPointF pos(30 + i * 1.5, 47);
+                s->applyAndRender([&](KisLiquifyTransformWorker *w) {
+                    w->translatePoints(prev, (pos - prev) * 0.8, 8, false, 1.0);
+                }, painter.data(), params);
+                prev = pos;
+            }
+            KisPaintDeviceSP rgb = new KisPaintDevice(*target);
+            rgb->convertTo(KoColorSpaceRegistry::instance()->rgb8());
+            Q_UNUSED(why);
+            return pixels(rgb);
+        };
+        const QVector<quint32> reference = plainResult([](KisPaintDeviceSP &, KisPainter &) {}, nullptr);
+        QVector<quint32> original(N * N);
+        { KisPaintDeviceSP d = makeDevice(m_image); fillCel(d); original = pixels(d); }
+        QVERIFY(reference != original);
+
+        struct Variant { const char *name; std::function<void(KisPaintDeviceSP &, KisPainter &)> setup; };
+        const KoColorSpace *rgb16 = KoColorSpaceRegistry::instance()->rgb16();
+        const KoColorSpace *f32 = KoColorSpaceRegistry::instance()->colorSpace(
+            RGBAColorModelID.id(), Float32BitsColorDepthID.id(), QString());
+        const Variant variants[] = {
+            {"16-bit", [&](KisPaintDeviceSP &d, KisPainter &p) { d->convertTo(rgb16); p.begin(d); }},
+            {"float32", [&](KisPaintDeviceSP &d, KisPainter &p) { d->convertTo(f32); p.begin(d); }},
+            {"moved layer (offset)", [&](KisPaintDeviceSP &d, KisPainter &p) {
+                 // same pixels in image space, stored with an offset
+                 KisPaintDeviceSP o = makeDevice(m_image);
+                 o->setX(17); o->setY(-9);
+                 KisPainter::copyAreaOptimized(QPoint(0, 0), d, o, QRect(0, 0, N, N));
+                 d = o; p.begin(d); }},
+            {"alpha locked", [&](KisPaintDeviceSP &d, KisPainter &p) {
+                 p.setChannelFlags(d->colorSpace()->channelFlags(true, false)); }},
+        };
+        QStringList broken;
+        for (const Variant &v : variants) {
+            const QVector<quint32> r = plainResult(v.setup, nullptr);
+            int diff = 0, unchanged = 0;
+            for (int i = 0; i < N * N; ++i) {
+                diff += std::abs(int(r[i] & 0xff) - int(reference[i] & 0xff)) > 2 ||
+                        std::abs(int((r[i] >> 8) & 0xff) - int((reference[i] >> 8) & 0xff)) > 2 ||
+                        std::abs(int((r[i] >> 16) & 0xff) - int((reference[i] >> 16) & 0xff)) > 2 ||
+                        std::abs(int(r[i] >> 24) - int(reference[i] >> 24)) > 2;
+                unchanged += r[i] == original[i];
+            }
+            std::printf("    %-22s differs from plain on %d px (%d px unchanged from the original)\n",
+                        v.name, diff, unchanged);
+            if (diff > 20) broken << v.name;
+        }
+        std::fflush(stdout);
+        QVERIFY2(broken.isEmpty(), qPrintable(broken.join(", ")));
     }
 
     // Big images get a coarser grid; it must stay a power of two (a 6-px
@@ -211,6 +459,91 @@ private Q_SLOTS:
         };
         QVERIFY(redPixels(0) > 0);
         QCOMPARE(redPixels(1), 0);
+    }
+
+    // Antialiasing off: every output pixel is a colour of the input, also
+    // where strokes squeeze the art (no averaging of sub-samples).
+    void testPaletteExactWithoutAntialias_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("cel") << int(KisCelSampler::Cel);
+        QTest::newRow("regions") << int(KisCelSampler::Regions);
+        QTest::newRow("traced") << int(KisCelSampler::Traced);
+        QTest::newRow("traced coverage") << int(KisCelSampler::TracedCoverage);
+        QTest::newRow("centreline") << int(KisCelSampler::Centreline);
+    }
+    void testPaletteExactWithoutAntialias()
+    {
+        KisPaintDeviceSP dev = makeDevice(m_image);
+        fillCel(dev);
+        QSet<quint32> palette;
+        for (quint32 p : pixels(dev)) palette.insert(p);
+        auto s = session(dev);
+        KisPainter painter(dev);
+        QFETCH(int, kind);
+        const KisCelSampler::Params params{KisCelSampler::Kind(kind), 0.5, 0.3, false, 0};
+        QPointF prev(20, 48);
+        for (int i = 1; i <= 30; ++i) {            // a hard drag: strong squeeze ahead of it
+            const QPointF pos(20 + i * 2.0, 48 + 6 * std::sin(i * 0.4));
+            s->applyAndRender([&](KisLiquifyTransformWorker *w) {
+                w->translatePoints(prev, (pos - prev) * 0.9, 10, false, 1.0);
+            }, &painter, params);
+            prev = pos;
+        }
+        const QVector<quint32> out = pixels(dev);
+        QVERIFY(out != QVector<quint32>());
+        int invented = 0;
+        for (quint32 p : out) invented += !palette.contains(p);
+        QCOMPARE(invented, 0);
+    }
+
+    // Centreline: lines come back as whole pixel-perfect lines after a
+    // squeeze (no dashes), fills keep their colour.
+    void testCentrelineKeepsLinesWhole()
+    {
+        KisPaintDeviceSP dev = makeDevice(m_image);
+        QImage art(N, N, QImage::Format_ARGB32);
+        art.fill(QColor(240, 230, 200));
+        {
+            QPainter p(&art);
+            p.setRenderHint(QPainter::Antialiasing, false);
+            p.setPen(QPen(QColor(30, 25, 30), 1));
+            for (int i = 0; i < 6; ++i) p.drawLine(10, 20 + i * 10, 85, 14 + i * 11);   // 6 thin lines
+        }
+        dev->convertFromQImage(art, nullptr);
+        auto s = session(dev);
+        KisPainter painter(dev);
+        const KisCelSampler::Params params{KisCelSampler::Centreline, 0.5, 0.3, false, 0};
+        QPointF prev(30, 50);
+        for (int i = 1; i <= 20; ++i) {                    // drag down across the lines: squeezes them
+            const QPointF pos(30 + i * 0.5, 50 + i * 1.5);
+            s->applyAndRender([&](KisLiquifyTransformWorker *w) {
+                w->translatePoints(prev, (pos - prev) * 0.8, 10, false, 1.0);
+            }, &painter, params);
+            prev = pos;
+        }
+        const QImage out = dev->convertToQImage(nullptr, 0, 0, N, N);
+        QVERIFY(out != art.convertToFormat(out.format()));
+        // dark pixels, 8-connected components: 6 lines in, 6 lines out
+        QVector<int> seen(N * N, 0);
+        int components = 0;
+        for (int i = 0; i < N * N; ++i) {
+            if (seen[i] || qGray(out.pixel(i % N, i / N)) > 100) continue;
+            ++components;
+            QVector<int> st = {i};
+            seen[i] = 1;
+            while (!st.isEmpty()) {
+                const int j = st.takeLast();
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                    const int x = j % N + dx, y = j / N + dy;
+                    if (x < 0 || y < 0 || x >= N || y >= N) continue;
+                    const int k = y * N + x;
+                    if (!seen[k] && qGray(out.pixel(x, y)) <= 100) { seen[k] = 1; st.append(k); }
+                }
+            }
+        }
+        if (!qEnvironmentVariableIsEmpty("CELWARP_DUMP")) out.scaled(N * 6, N * 6).save(qEnvironmentVariable("CELWARP_DUMP") + "-centreline.png");
+        QCOMPARE(components, 6);
     }
 
     // Many dabs written incrementally through the painter must equal one

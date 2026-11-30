@@ -51,7 +51,11 @@
 class KisCelSampler
 {
 public:
-    enum Kind { Cel = 0, Bilinear = 1 };
+    /// Regions: each colour's area blurred (gaussian, sigma 1 px), the
+    /// strongest wins. Traced / TracedCoverage are rendered through
+    /// KisCelTraceCache by the session; here they fall back to Cel.
+    enum Kind { Cel = 0, Bilinear = 1, Regions = 2, Traced = 3, TracedCoverage = 4, Centreline = 5 };
+    static bool isTraced(Kind k) { return k == Traced || k == TracedCoverage; }
 
     struct Params {
         Kind kind {Cel};
@@ -60,6 +64,11 @@ public:
         bool antialias {true};
         int cleanup {0};
     };
+    /// Every output pixel is a colour of the source.
+    static bool isPaletteExact(const Params &p)
+    {
+        return p.kind != Bilinear && !(p.kind == Cel && p.antialias);
+    }
 
     KisCelSampler(const KoColorSpace *cs, const Params &p)
         : m_cs(cs)
@@ -98,6 +107,10 @@ public:
         const qreal fx = s.x() - x0;
         const qreal fy = s.y() - y0;
 
+        if (m_p.kind == Regions) {
+            sampleRegions(s, x0, y0, dst);
+            return;
+        }
         if (m_p.kind == Bilinear) {
             const quint8 *px[4] = {tap(x0, y0), tap(x0 + 1, y0), tap(x0, y0 + 1), tap(x0 + 1, y0 + 1)};
             qint16 w[4] = {qint16(qRound((1 - fx) * (1 - fy) * 255)), qint16(qRound(fx * (1 - fy) * 255)),
@@ -163,7 +176,7 @@ public:
         }
 
         const quint8 *cA = pix[lfirst[a]];
-        if (!m_p.antialias || b < 0) {
+        if (!m_p.antialias || b < 0 || m_p.kind != Cel) {
             std::memcpy(dst, cA, size_t(m_ps));
             return;
         }
@@ -195,6 +208,38 @@ public:
     }
 
 private:
+    /// Gaussian-blurred colour masks at `s` (6x6 taps), argmax; thin-line
+    /// bias as in Cel. Never blends.
+    void sampleRegions(const QPointF &s, int x0, int y0, quint8 *dst) const
+    {
+        quint64 lkey[36];
+        qreal lscore[36];
+        int lcount[36];
+        const quint8 *lpix[36];
+        int nl = 0;
+        for (int r = -2; r <= 3; ++r) {
+            const qreal dy = y0 + r - s.y();
+            for (int c = -2; c <= 3; ++c) {
+                const qreal dx = x0 + c - s.x();
+                quint64 k;
+                const quint8 *p = tap(x0 + c, y0 + r, &k);
+                const qreal w = std::exp(-(dx * dx + dy * dy) / 2);
+                int l = 0;
+                while (l < nl && lkey[l] != k) ++l;
+                if (l == nl) { lkey[l] = k; lscore[l] = 0; lcount[l] = 0; lpix[l] = p; ++nl; }
+                lscore[l] += w;
+                lcount[l]++;
+            }
+        }
+        int best = 0;
+        qreal bestAdj = -1;
+        for (int l = 0; l < nl; ++l) {
+            const qreal adj = lscore[l] * (1 + m_p.lineBias * (1.0 - lcount[l] / 36.0));
+            if (adj > bestAdj) { bestAdj = adj; best = l; }
+        }
+        std::memcpy(dst, lpix[best], size_t(m_ps));
+    }
+
     void modeFilter()
     {
         const int w = m_rect.width(), h = m_rect.height(), r = m_p.cleanup;

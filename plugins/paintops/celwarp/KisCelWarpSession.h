@@ -15,6 +15,8 @@
 #include <kis_types.h>
 
 #include "KisCelSampler.h"
+#include "KisCelTrace.h"
+#include "KisCelLines.h"
 
 class KisLiquifyTransformWorker;
 class KisPainter;
@@ -67,6 +69,7 @@ public:
 private:
     explicit KisCelWarpSession(KisPaintDeviceSP dev);
     void reset();
+    QVector<QPointF> pinnedPoints() const;
     bool restoreMatching();
     quint64 hashTouched(const QRegion &region) const;
 
@@ -83,6 +86,9 @@ private:
     QRect m_srcBounds;
     int m_precision {8};
     QScopedPointer<KisLiquifyTransformWorker> m_worker;
+    QScopedPointer<KisCelTraceCache> m_trace;
+    QScopedPointer<KisCelLines> m_lines;           ///< Centreline: lines + fill-only source
+    QScopedPointer<KisCelTraceCache> m_fillTrace;  ///< Centreline: traced fill-only source   ///< traced snapshot, made on first traced render
     QRegion m_touched;
     QVector<Entry> m_history;
     QMutex m_mutex;

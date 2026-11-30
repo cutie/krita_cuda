@@ -50,15 +50,22 @@ KisCelWarpOptionWidget::KisCelWarpOptionWidget()
     m_spacing = slider(0.01, 0.5, 2, i18n("Spacing:"), i18n("Dab spacing, as a share of the diameter."));
 
     m_sampler = new QComboBox(page);
-    m_sampler->addItems({i18n("Cel (flat colours, crisp edges)"), i18n("Bilinear (painterly)")});
+    m_sampler->addItems({i18n("Cel (flat colours, crisp edges)"), i18n("Bilinear (painterly)"),
+                         i18n("Smooth regions (no new colours, drops 1-px lines)"),
+                         i18n("Traced curves (no new colours)"),
+                         i18n("Traced curves + coverage (no new colours, slower)"),
+                         i18n("Traced curves + redrawn lines (no new colours)")});
+    m_sampler->setToolTip(i18n("Traced modes trace each flat colour into Bezier curves (potrace) and redraw "
+                               "the warped curves as pixels: smoothest when the warp stretches the art."));
     form->addRow(i18n("Resampling:"), m_sampler);
     m_smoothness = slider(0.0, 1.0, 2, i18n("Edge smoothing:"),
                           i18n("0 follows the pixels exactly; higher rounds off staircases. "
                                "Above 0.5, 1-px details can vanish and unwarped pixels may change."));
     m_lineBias = slider(0.0, 1.0, 2, i18n("Thin line bias:"),
                         i18n("Keeps 1-px outlines and highlights connected."));
-    m_antialias = new QCheckBox(i18n("Antialias edges"), page);
-    m_antialias->setToolTip(i18n("Blend 1 px between two neighbouring colours; off keeps the palette exact."));
+    m_antialias = new QCheckBox(i18n("Antialias edges (blends colours)"), page);
+    m_antialias->setToolTip(i18n("On: a 1-px blend between neighbouring colours, and squeezed areas are "
+                                 "averaged. Off: every pixel stays one of the colours already in the art."));
     form->addRow(QString(), m_antialias);
     m_cleanup = new QComboBox(page);
     m_cleanup->addItems({i18n("Off"), i18n("Light (3x3)"), i18n("Medium (5x5)"), i18n("Strong (7x7)")});
