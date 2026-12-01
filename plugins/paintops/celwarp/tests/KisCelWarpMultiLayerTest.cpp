@@ -4,7 +4,9 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <simpletest.h>
+#include <QDir>
 #include <QElapsedTimer>
+#include <algorithm>
 #include <cmath>
 #include <kistest.h>
 
@@ -46,9 +48,10 @@ class KisCelWarpMultiLayerTest : public QObject
     }
 
     void stroke(KisImageSP image, KisNodeSP current, KisNodeList selected,
-                const QVector<QPointF> &path = {QPointF(40, 64), QPointF(80, 64)}, qreal diameter = 60)
+                const QVector<QPointF> &path = {QPointF(40, 64), QPointF(80, 64)}, qreal diameter = 60,
+                KisPaintOpSettingsSP settings = nullptr)
     {
-        KisPaintOpSettingsSP settings = KisPaintOpRegistry::instance()->createSettings(
+        if (!settings) settings = KisPaintOpRegistry::instance()->createSettings(
             KoID("celwarpbrush"), KisGlobalResourcesInterface::instance());
         QVERIFY(settings);
         QVERIFY(settings->paintsSelectedLayers());
@@ -153,6 +156,47 @@ private Q_SLOTS:
         image->waitForDone();
         QCOMPARE(bytes(lines->paintDevice()), before);
         QCOMPARE(bytes(fill->paintDevice()), before);
+    }
+
+    /// CELWARP_PRESETS=<paintoppresets dir>: every Expand / Shrink preset loads,
+    /// is in its mode and warps two selected layers alike.
+    void testExpandShrinkPresets()
+    {
+        const QString dir = qEnvironmentVariable("CELWARP_PRESETS");
+        if (dir.isEmpty()) QSKIP("set CELWARP_PRESETS");
+        const QStringList files = QDir(dir).entryList({"v)_Cel_Warp_Expand*.kpp", "v)_Cel_Warp_Shrink*.kpp"});
+        QCOMPARE(files.size(), 12);
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        QVector<QPointF> scrub;                                   // back and forth over the square
+        for (int i = 0; i < 12; ++i) scrub << QPointF(i % 2 ? 70 : 58, 64);
+        for (const QString &f : files) {
+            const bool expand = f.contains("Expand");
+            KisPaintOpPresetSP preset(new KisPaintOpPreset(dir + "/" + f));
+            QVERIFY2(preset->load(KisGlobalResourcesInterface::instance()), qPrintable(f));
+            QCOMPARE(preset->settings()->getInt("CelWarp/mode"), expand ? 1 : 2);
+            QVERIFY(preset->name().startsWith(expand ? "v) Cel Warp Expand" : "v) Cel Warp Shrink"));
+
+            KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 128, 128, cs, "preset");
+            KisPaintLayerSP a = new KisPaintLayer(image, "a", OPACITY_OPAQUE_U8);
+            KisPaintLayerSP b = new KisPaintLayer(image, "b", OPACITY_OPAQUE_U8);
+            for (KisPaintLayerSP l : {a, b}) {
+                image->addNode(l);
+                l->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+                l->paintDevice()->fill(QRect(54, 54, 20, 20), KoColor(Qt::red, cs));
+            }
+            image->waitForDone();
+            const QByteArray before = bytes(a->paintDevice());
+            const quint32 redPx = reinterpret_cast<const quint32 *>(before.constData())[64 * 128 + 64];
+            auto red = [&](const QByteArray &px) {
+                const quint32 *p = reinterpret_cast<const quint32 *>(px.constData());
+                return std::count(p, p + px.size() / 4, redPx);
+            };
+            stroke(image, a, {a, b}, scrub, 60, preset->settings()->clone());
+            const QByteArray after = bytes(a->paintDevice());
+            QCOMPARE(bytes(b->paintDevice()), after);               // both layers, the same warp
+            QVERIFY2(expand ? red(after) > red(before) : red(after) < red(before),
+                     qPrintable(QString("%1: red %2 -> %3").arg(f).arg(red(before)).arg(red(after))));
+        }
     }
 };
 
