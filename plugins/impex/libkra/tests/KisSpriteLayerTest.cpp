@@ -15,6 +15,7 @@
 #include <KisPart.h>
 #include <KoColor.h>
 #include <KoColorSpaceRegistry.h>
+#include <KoCompositeOpRegistry.h>
 #include <kis_undo_stores.h>
 
 #include "KisSpriteLayer.h"
@@ -316,6 +317,49 @@ private Q_SLOTS:
         const QRect cheap = sprite->amortizedProjectionRectForCleanupInChangePass();
         QVERIFY(!sprite->m_posed);                    // no render happened
         QCOMPARE(cheap, sprite->original()->exactBounds());
+    }
+
+    /// A wash stroke on a flipped sprite lands where you painted it: the
+    /// merge carries it back through the pose into the drawing.
+    void testPaintThroughPose()
+    {
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 64, 64, cs(), "paint through");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = makeSet(image);            // drawing 0: red 10x10 at (10,10)
+        seek(image, 0);
+        KisSpriteLayerSP sprite = new KisSpriteLayer(image, "sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(sprite);
+        sprite->setDrawingSet(set);
+        sprite->showDrawing(0, 0, nullptr);
+        image->waitForDone();
+        QVERIFY(sprite->supportsNonIndirectPainting());  // unposed: any brush
+
+        KisSpriteLayer::Pose flip;
+        flip.scaleX = -100;
+        sprite->setPose(0, flip, nullptr);
+        QVERIFY(sprite->isPosed());
+        QVERIFY(!sprite->supportsNonIndirectPainting());  // posed: wash mode only
+
+        // a blue dab at canvas (18, 12): the flipped sprite shows drawing pixel (11, 12) there
+        KisPaintDeviceSP stroke = sprite->paintDevice()->createCompositionSourceDevice();
+        stroke->fill(QRect(18, 12, 1, 1), KoColor(Qt::blue, cs()));
+        sprite->setTemporaryTarget(stroke);
+        sprite->setTemporaryCompositeOp(COMPOSITE_OVER);
+        sprite->setTemporaryOpacity(OPACITY_OPAQUE_F);
+        sprite->mergeToLayer(sprite, nullptr, kundo2_noi18n("stroke"), -1);
+        image->waitForDone();
+
+        KoColor c;
+        sprite->paintDevice()->pixel(11, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // into the drawing, mirrored back
+        sprite->paintDevice()->pixel(18, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::red));           // not where the unposed drawing is
+        sprite->original()->pixel(18, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // and shown where it was painted
+
+        sprite->setMode(KisSpriteLayer::EditDrawing);
+        QVERIFY(sprite->supportsNonIndirectPainting());   // Edit Drawing: paints the drawing directly
     }
 
     void testInstancesShareDrawingsNotPoses()

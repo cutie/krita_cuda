@@ -103,6 +103,21 @@ public:
 
     // rendering and the Move tool see the posed drawing (Animate mode)
     KisPaintDeviceSP original() const override;
+
+    /// Posed in Animate mode at the current frame (what you see is moved,
+    /// turned or flipped away from the drawing's own pixels).
+    bool isPosed() const;
+    /// Posed: strokes must go through the temporary target (wash mode), so
+    /// they can be mapped back through the pose when merged.
+    bool supportsNonIndirectPainting() const override;
+    void mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parentCommand, const KUndo2MagicString &transactionText,
+                              int timedID, QVector<KisRunnableStrokeJobData *> *jobs) override;
+
+protected:
+    /// Posed: carry each drawing pixel back from where the pose shows it.
+    void writeMergeData(KisPainter *painter, KisPaintDeviceSP src, const QRect &rc) override;
+
+public:
     /// The posed bounds without rendering the pose (the update walker asks on the GUI thread).
     QRect amortizedProjectionRectForCleanupInChangePass() const override;
     qint32 x() const override;
@@ -170,6 +185,8 @@ private:
     KisPaintDeviceSP renderPosed(KisPaintDeviceSP src, const Pose &pose) const;
     /// Animate mode with pose keys: the pose at `time` (identity: not posed).
     bool posedAt(int time, Pose *pose) const;
+    bool m_mergePosed {false};
+    QTransform m_mergeFwd;               ///< drawing -> canvas, fixed for one merge
     /// The pose as rendered: Crisp flips / quarter turns move by whole pixels.
     Pose gridPose(const Pose &pose, bool *quarter = nullptr) const;
 

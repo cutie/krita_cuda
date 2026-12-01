@@ -4,6 +4,9 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "KisSpriteLayer.h"
+#include <kis_painter.h>
+#include <KoCompositeOpRegistry.h>
+#include <kis_selection.h>
 
 #include <QDomElement>
 #include <QPainter>
@@ -532,6 +535,75 @@ bool KisSpriteLayer::posedAt(int time, Pose *pose) const
     if (!keyed) return false;
     *pose = poseAt(time);
     return !pose->isIdentity();
+}
+
+bool KisSpriteLayer::isPosed() const
+{
+    KisPaintDeviceSP dev = paintDevice();
+    Pose pose;
+    return dev && posedAt(dev->defaultBounds()->currentTime(), &pose);
+}
+
+bool KisSpriteLayer::supportsNonIndirectPainting() const
+{
+    return !isPosed();
+}
+
+void KisSpriteLayer::mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parentCommand,
+                                          const KUndo2MagicString &transactionText, int timedID,
+                                          QVector<KisRunnableStrokeJobData *> *jobs)
+{
+    // the transform the stroke was painted under: the pivot is the drawing's
+    // bounds now, before the merge jobs grow them
+    KisPaintDeviceSP dev = paintDevice();
+    Pose pose;
+    m_mergePosed = dev && posedAt(dev->defaultBounds()->currentTime(), &pose);
+    if (m_mergePosed) m_mergeFwd = poseTransform(gridPose(pose), dev->exactBounds());
+    KisPaintLayer::mergeToLayerThreaded(layer, parentCommand, transactionText, timedID, jobs);
+}
+
+void KisSpriteLayer::writeMergeData(KisPainter *painter, KisPaintDeviceSP src, const QRect &rc)
+{
+    if (!m_mergePosed) {
+        KisPaintLayer::writeMergeData(painter, src, rc);
+        return;
+    }
+    bool invertible = false;
+    const QTransform inv = m_mergeFwd.inverted(&invertible);
+    if (!invertible) return;
+
+    // the selection is in canvas space, like the stroke: apply it before mapping
+    KisPaintDeviceSP stroke = src;
+    if (KisSelectionSP selection = painter->selection()) {
+        stroke = new KisPaintDevice(src->colorSpace());
+        KisPainter masked(stroke, selection);
+        masked.setCompositeOpId(COMPOSITE_COPY);
+        masked.bitBlt(rc.topLeft(), src, rc);
+        masked.end();
+        painter->setSelection(nullptr);
+    }
+
+    const int ps = int(src->pixelSize());
+    QVector<quint8> in(size_t(rc.width()) * rc.height() * ps);
+    stroke->readBytes(in.data(), rc);
+    const QRect out = inv.mapRect(QRectF(rc)).toAlignedRect();
+    QVector<quint8> mapped(size_t(out.width()) * out.height() * ps);
+    const quint8 *blank = src->defaultPixel().data();
+    for (int i = 0; i < out.width() * out.height(); ++i) std::memcpy(mapped.data() + size_t(i) * ps, blank, size_t(ps));
+    // each drawing pixel takes the stroke pixel the pose puts its centre on:
+    // every canvas pixel lands in exactly one rc, so the merge jobs never overlap
+    for (int y = 0; y < out.height(); ++y) {
+        for (int x = 0; x < out.width(); ++x) {
+            const QPointF c = m_mergeFwd.map(QPointF(out.x() + x + 0.5, out.y() + y + 0.5));
+            const int sx = int(std::floor(c.x())) - rc.x(), sy = int(std::floor(c.y())) - rc.y();
+            if (sx < 0 || sy < 0 || sx >= rc.width() || sy >= rc.height()) continue;
+            std::memcpy(mapped.data() + (size_t(y) * out.width() + x) * ps,
+                        in.constData() + (size_t(sy) * rc.width() + sx) * ps, size_t(ps));
+        }
+    }
+    KisPaintDeviceSP back = new KisPaintDevice(src->colorSpace());
+    back->writeBytes(mapped.constData(), out);
+    painter->bitBlt(out.topLeft(), back, out);
 }
 
 QRect KisSpriteLayer::amortizedProjectionRectForCleanupInChangePass() const

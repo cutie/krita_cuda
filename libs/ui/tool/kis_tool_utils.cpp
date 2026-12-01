@@ -5,6 +5,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <KisSpriteLayer.h>
 #include <kis_tool_utils.h>
 
 #include <KoMixColorsOp.h>
@@ -421,6 +422,9 @@ namespace KisToolUtils {
                 message = i18n("Layer is locked.");
             } else if(!node->visible()) {
                 message = i18n("Layer is invisible.");
+            } else if (blockedNoIndirectPainting && qobject_cast<KisSpriteLayer *>(node.data())) {
+                message = i18n("This sprite is posed: paint in Wash Mode (painted back through the pose), "
+                               "or switch the Sprites docker to Edit Drawing.");
             } else if (blockedNoIndirectPainting) {
                 message = i18n("Layer can be painted in Wash Mode only.");
             } else {
