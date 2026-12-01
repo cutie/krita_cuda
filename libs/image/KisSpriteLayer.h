@@ -77,9 +77,18 @@ public:
     /// The pose as an image-space transform of a drawing with these bounds
     /// (pivot: the bounds centre on the pixel grid).
     static QTransform poseTransform(const Pose &pose, const QRect &drawingBounds);
+    /// The pose as an image-space transform around `pivot`.
+    static QTransform poseTransform(const Pose &pose, const QPointF &pivot);
+    /// The centre of `bounds` on the pixel grid (the pivot a sprite starts with).
+    static QPointF boundsPivot(const QRect &bounds);
     /// The pose whose transform is `t` (position, rotation, scale, flip;
     /// shear and perspective are dropped).
     static Pose poseFromTransform(const QTransform &t, const QRect &drawingBounds);
+    static Pose poseFromTransform(const QTransform &t, const QPointF &pivot);
+    /// What the pose turns, flips and scales around: fixed once the sprite is
+    /// first posed (so growing the drawing never moves it), else the shown
+    /// drawing's bounds centre.
+    QPointF pivot() const;
 
     Mode mode() const { return m_mode; }
     void setMode(Mode mode);
@@ -186,6 +195,9 @@ private:
     /// Animate mode with pose keys: the pose at `time` (identity: not posed).
     bool posedAt(int time, Pose *pose) const;
     bool m_mergePosed {false};
+    QPointF pivotFor(const QRect &bounds) const;
+    QPointF m_pivot;
+    bool m_hasPivot {false};
     QTransform m_mergeFwd;               ///< drawing -> canvas, fixed for one merge
     /// The pose as rendered: Crisp flips / quarter turns move by whole pixels.
     Pose gridPose(const Pose &pose, bool *quarter = nullptr) const;

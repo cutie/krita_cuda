@@ -40,6 +40,7 @@ const char *ATTR_DRAWINGS = "sprite-drawings";
 const char *NAMES_ANNOTATION = "krita-cuda/drawing-names";
 const char *ATTR_MODE = "sprite-mode";
 const char *ATTR_SAMPLING = "sprite-sampling";
+const char *ATTR_PIVOT = "sprite-pivot";
 
 qreal poseDefault(const QString &id)
 {
@@ -82,6 +83,8 @@ KisSpriteLayer::KisSpriteLayer(const KisSpriteLayer &rhs)
 
     m_mode = rhs.m_mode;
     m_sampling = rhs.m_sampling;
+    m_pivot = rhs.m_pivot;
+    m_hasPivot = rhs.m_hasPivot;
     // a node copy only carries opacity and raster: copy the pose channels
     for (const QString &id : poseChannelIds()) {
         auto *src = dynamic_cast<KisScalarKeyframeChannel *>(rhs.getKeyframeChannel(id));
@@ -408,9 +411,33 @@ void KisSpriteLayer::watchPoseChannel(KisKeyframeChannel *channel)
     connect(channel, &KisKeyframeChannel::sigKeyframeChanged, this, bump, Qt::DirectConnection);
 }
 
+QPointF KisSpriteLayer::boundsPivot(const QRect &b)
+{
+    return QPointF(qRound(b.x() + b.width() / 2.0), qRound(b.y() + b.height() / 2.0));
+}
+
+QPointF KisSpriteLayer::pivotFor(const QRect &bounds) const
+{
+    return m_hasPivot ? m_pivot : boundsPivot(bounds);
+}
+
+QPointF KisSpriteLayer::pivot() const
+{
+    return pivotFor(paintDevice()->exactBounds());
+}
+
 QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QRect &b)
 {
-    const QPointF c(qRound(b.x() + b.width() / 2.0), qRound(b.y() + b.height() / 2.0));
+    return poseTransform(pose, boundsPivot(b));
+}
+
+KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, const QRect &b)
+{
+    return poseFromTransform(t, boundsPivot(b));
+}
+
+QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QPointF &c)
+{
     QTransform t;
     t.translate(c.x() + pose.x, c.y() + pose.y);
     t.rotate(pose.rotation);
@@ -419,7 +446,7 @@ QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QRect &b)
     return t;
 }
 
-KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, const QRect &b)
+KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, const QPointF &c)
 {
     // row-vector matrix of scale-then-rotate: m11 = sx cos, m12 = sx sin,
     // m21 = -sy sin, m22 = sy cos
@@ -441,7 +468,6 @@ KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, cons
     p.rotation = snap(p.rotation, 1.0);
     p.scaleX = snap(p.scaleX, 1.0);
     p.scaleY = snap(p.scaleY, 1.0);
-    const QPointF c(qRound(b.x() + b.width() / 2.0), qRound(b.y() + b.height() / 2.0));
     const QPointF moved = t.map(c) - c;
     p.x = snap(moved.x(), 1.0);
     p.y = snap(moved.y(), 1.0);
@@ -483,6 +509,14 @@ bool KisSpriteLayer::hasPoseKeyAt(int time) const
 
 void KisSpriteLayer::setPoseValue(const QString &channelId, int time, qreal value, KUndo2Command *parent)
 {
+    if (!m_hasPivot) {
+        // from now on flips and turns go around this point, however the drawing grows
+        const QRect bounds = paintDevice()->exactBounds();
+        if (!bounds.isEmpty()) {
+            m_pivot = boundsPivot(bounds);
+            m_hasPivot = true;
+        }
+    }
     auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(getKeyframeChannel(channelId, true));
     if (!ch) return;
     if (KisScalarKeyframeSP kf = ch->keyframeAt<KisScalarKeyframe>(time)) {
@@ -558,7 +592,7 @@ void KisSpriteLayer::mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parent
     KisPaintDeviceSP dev = paintDevice();
     Pose pose;
     m_mergePosed = dev && posedAt(dev->defaultBounds()->currentTime(), &pose);
-    if (m_mergePosed) m_mergeFwd = poseTransform(gridPose(pose), dev->exactBounds());
+    if (m_mergePosed) m_mergeFwd = poseTransform(gridPose(pose), pivotFor(dev->exactBounds()));
     KisPaintLayer::mergeToLayerThreaded(layer, parentCommand, transactionText, timedID, jobs);
 }
 
@@ -614,7 +648,8 @@ QRect KisSpriteLayer::amortizedProjectionRectForCleanupInChangePass() const
         return KisPaintLayer::amortizedProjectionRectForCleanupInChangePass();
     }
     const QRect bounds = dev->exactBoundsAmortized();
-    return bounds.isEmpty() ? bounds : poseTransform(gridPose(pose), bounds).mapRect(QRectF(bounds)).toAlignedRect();
+    return bounds.isEmpty() ? bounds
+                            : poseTransform(gridPose(pose), pivotFor(bounds)).mapRect(QRectF(bounds)).toAlignedRect();
 }
 
 KisPaintDeviceSP KisSpriteLayer::original() const
@@ -679,7 +714,7 @@ KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &p
         return moved;
     }
 
-    const QTransform fwd = poseTransform(p, bounds);
+    const QTransform fwd = poseTransform(p, pivotFor(bounds));
     bool invertible = false;
     const QTransform inv = fwd.inverted(&invertible);
     if (!invertible) return dst;
@@ -902,6 +937,7 @@ void KisSpriteLayer::saveSpriteAttributes(QDomElement &element) const
     element.setAttribute(ATTR_DRAWINGS, pairs.join(','));
     element.setAttribute(ATTR_MODE, m_mode == EditDrawing ? "edit" : "animate");
     element.setAttribute(ATTR_SAMPLING, m_sampling == Smooth ? "smooth" : "crisp");
+    if (m_hasPivot) element.setAttribute(ATTR_PIVOT, QString("%1,%2").arg(int(m_pivot.x())).arg(int(m_pivot.y())));
     // x()/y() include the pose in Animate mode; the file keeps the drawing's own offset
     element.setAttribute("x", paintDevice()->x());
     element.setAttribute("y", paintDevice()->y());
@@ -917,6 +953,9 @@ void KisSpriteLayer::loadSpriteAttributes(const QDomElement &element)
     m_setUuid = element.attribute(ATTR_SET);
     m_mode = element.attribute(ATTR_MODE) == "edit" ? EditDrawing : Animate;
     m_sampling = element.attribute(ATTR_SAMPLING) == "smooth" ? Smooth : Crisp;
+    const QStringList pivot = element.attribute(ATTR_PIVOT).split(',');
+    m_hasPivot = pivot.size() == 2;
+    if (m_hasPivot) m_pivot = QPointF(pivot[0].toInt(), pivot[1].toInt());
     m_set = KisNodeWSP();
     m_pending.clear();
     for (const QString &pair : element.attribute(ATTR_DRAWINGS).split(',', Qt::SkipEmptyParts)) {

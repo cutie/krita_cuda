@@ -21,6 +21,7 @@
 #include "KisSpriteLayer.h"
 #include "KisSpriteDrawingMenu.h"
 #include <QMenu>
+#include <QDomDocument>
 #include <QStyle>
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
@@ -357,6 +358,31 @@ private Q_SLOTS:
         QCOMPARE(c.toQColor(), QColor(Qt::red));           // not where the unposed drawing is
         sprite->original()->pixel(18, 12, &c);
         QCOMPARE(c.toQColor(), QColor(Qt::blue));          // and shown where it was painted
+
+        // a dab outside the drawing grows its bounds: the fixed pivot keeps the sprite in place
+        QCOMPARE(sprite->pivot(), QPointF(15, 15));
+        KisPaintDeviceSP outside = sprite->paintDevice()->createCompositionSourceDevice();
+        outside->fill(QRect(5, 12, 1, 1), KoColor(Qt::blue, cs()));   // drawing pixel (24, 12)
+        sprite->setTemporaryTarget(outside);
+        sprite->setTemporaryCompositeOp(COMPOSITE_OVER);
+        sprite->setTemporaryOpacity(OPACITY_OPAQUE_F);
+        sprite->mergeToLayer(sprite, nullptr, kundo2_noi18n("stroke"), -1);
+        image->waitForDone();
+        QCOMPARE(sprite->paintDevice()->exactBounds(), QRect(10, 10, 15, 10));
+        QCOMPARE(sprite->pivot(), QPointF(15, 15));
+        sprite->original()->pixel(18, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // the first dab has not moved
+        sprite->original()->pixel(5, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // the second shows where it was painted
+
+        // the pivot is saved and loaded with the sprite
+        QDomDocument dom;
+        QDomElement el = dom.createElement("layer");
+        sprite->saveSpriteAttributes(el);
+        QCOMPARE(el.attribute("sprite-pivot"), QString("15,15"));
+        KisSpriteLayerSP loaded = new KisSpriteLayer(image, "loaded", OPACITY_OPAQUE_U8, cs());
+        loaded->loadSpriteAttributes(el);
+        QCOMPARE(loaded->pivot(), QPointF(15, 15));
 
         sprite->setMode(KisSpriteLayer::EditDrawing);
         QVERIFY(sprite->supportsNonIndirectPainting());   // Edit Drawing: paints the drawing directly
