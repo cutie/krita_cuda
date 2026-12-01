@@ -311,11 +311,13 @@ private:
 
     const quint8 *tap(int x, int y, quint64 *k = nullptr) const
     {
-        if (!m_rect.contains(x, y)) {
+        // QRect::contains, inline: one unsigned compare per axis (hot: 16 taps a pixel)
+        const unsigned dx = unsigned(x - m_rect.x()), dy = unsigned(y - m_rect.y());
+        if (dx >= unsigned(m_rect.width()) || dy >= unsigned(m_rect.height())) {
             if (k) *k = 0;
             return m_transparent.constData();
         }
-        const int i = (y - m_rect.y()) * m_rect.width() + (x - m_rect.x());
+        const int i = int(dy) * m_rect.width() + int(dx);
         if (k) *k = m_keys[i];
         return m_data + size_t(i) * m_ps;
     }

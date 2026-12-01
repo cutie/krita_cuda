@@ -53,6 +53,9 @@ class KisCelWarpMultiLayerTest : public QObject
         QVERIFY(settings);
         QVERIFY(settings->paintsSelectedLayers());
         settings->setProperty("CelWarp/diameter", diameter);
+        if (qEnvironmentVariableIsSet("CELWARP_BENCH_SAMPLER")) {      // Cel 0 ... Centreline 5
+            settings->setProperty("CelWarp/sampler", qEnvironmentVariableIntValue("CELWARP_BENCH_SAMPLER"));
+        }
         KisPaintOpPresetSP preset(new KisPaintOpPreset());
         preset->setSettings(settings);
 
@@ -75,7 +78,9 @@ private Q_SLOTS:
     {
         if (qEnvironmentVariableIsEmpty("CELWARP_BENCH")) QSKIP("set CELWARP_BENCH=1");
         const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
-        for (int layers : {1, 6}) {
+        QList<int> counts {1, 6};
+        if (qEnvironmentVariableIsSet("CELWARP_BENCH_LAYERS")) counts = {qEnvironmentVariableIntValue("CELWARP_BENCH_LAYERS")};
+        for (int layers : counts) {
             KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 2500, 2500, cs, "bench");
             KisNodeList all;
             for (int n = 0; n < layers; ++n) {

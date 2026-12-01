@@ -54,6 +54,8 @@ private:
     KisPaintDeviceSP m_snapshot;
     int m_pixelSize;
     QHash<quint64, Tile> m_tiles;
+    quint64 m_lastKey {0};
+    Tile *m_lastTile {nullptr};          ///< the last tile looked up; reset on any change to m_tiles
 };
 
 #endif

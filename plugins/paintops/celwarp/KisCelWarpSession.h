@@ -1,3 +1,4 @@
+#include <QPolygonF>
 /*
  *  SPDX-FileCopyrightText: 2026 Krita contributors
  *
@@ -72,6 +73,9 @@ private:
     QVector<QPointF> pinnedPoints() const;
     /// The part of `subGrid` whose cells, warped by `points`, meet `rc`.
     QRect cellsMeeting(const QRect &rc, const QRect &subGrid, const QVector<QPointF> &points) const;
+    /// Where row `y` crosses the polygon's edges, by QPolygonF::containsPoint's
+    /// odd-even rule: (x, y) is inside when an odd number of them are <= x.
+    static int rowCrossings(const QPolygonF &poly, qreal y, qreal *xs);
     bool restoreMatching();
     quint64 hashTouched(const QRegion &region) const;
 

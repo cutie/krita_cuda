@@ -5,6 +5,7 @@
  */
 #include <simpletest.h>
 #include <functional>
+#include <random>
 #include <KoColorModelStandardIds.h>
 #include <cstdio>
 #include <QPainter>
@@ -92,6 +93,40 @@ class KisCelWarpTest : public QObject
     }
 
 private Q_SLOTS:
+    /// The render's per-row inside test is QPolygonF::containsPoint's rule:
+    /// warped grid cells (random, snapped to 1/4 px for exact edge / vertex
+    /// hits, some folded), every pixel centre around them.
+    void testRowCrossingsMatchQt()
+    {
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<qreal> d(-6, 6);
+        int mismatches = 0, inside = 0;
+        for (int cell = 0; cell < 4000; ++cell) {
+            QPolygonF q;
+            const QPointF corners[4] = {{0, 0}, {8, 0}, {8, 8}, {0, 8}};
+            for (const QPointF &c : corners) {
+                QPointF p = c + QPointF(d(rng), d(rng));
+                if (cell % 2) p = QPointF(std::round(p.x() * 4) / 4, std::round(p.y() * 4) / 4);
+                if (cell % 7 == 0) p.setY(std::round(p.y()));     // horizontal edges on rows
+                q << p;
+            }
+            const QRect bb = q.boundingRect().toAlignedRect();
+            qreal xs[16];
+            for (int y = bb.top(); y <= bb.bottom(); ++y) {
+                const int n = KisCelWarpSession::rowCrossings(q, y, xs);
+                for (int x = bb.left(); x <= bb.right(); ++x) {
+                    int left = 0;
+                    for (int k = 0; k < n; ++k) left += xs[k] <= x;
+                    const bool qt = q.containsPoint(QPointF(x, y), Qt::OddEvenFill);
+                    mismatches += qt != bool(left & 1);
+                    inside += qt;
+                }
+            }
+        }
+        QVERIFY(inside > 10000);
+        QCOMPARE(mismatches, 0);
+    }
+
     void initTestCase()
     {
         m_image = new KisImage(0, N, N, KoColorSpaceRegistry::instance()->rgb8(), "celwarp");

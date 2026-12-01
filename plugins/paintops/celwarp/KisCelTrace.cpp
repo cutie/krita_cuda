@@ -55,12 +55,14 @@ KisCelTraceCache::KisCelTraceCache(KisPaintDeviceSP snapshot)
 
 void KisCelTraceCache::clear()
 {
+    m_lastTile = nullptr;
     m_tiles.clear();
 }
 
 void KisCelTraceCache::invalidate(const QRect &rc)
 {
     if (rc.isEmpty() || m_tiles.isEmpty()) return;
+    m_lastTile = nullptr;
     // a tile depends on its margin too
     const QRect grown = rc.adjusted(-MARGIN, -MARGIN, MARGIN, MARGIN);
     const int c0 = floorDiv(grown.left(), TILE), c1 = floorDiv(grown.right(), TILE);
@@ -74,11 +76,18 @@ void KisCelTraceCache::invalidate(const QRect &rc)
 
 KisCelTraceCache::Tile &KisCelTraceCache::tileFor(const QPoint &tilePos)
 {
-    auto it = m_tiles.find(key(tilePos));
-    if (it != m_tiles.end()) return it.value();
-    Tile &t = m_tiles[key(tilePos)];
-    trace(t, tilePos);
-    return t;
+    const quint64 k = key(tilePos);
+    if (m_lastTile && m_lastKey == k) return *m_lastTile;
+    auto it = m_tiles.find(k);
+    if (it == m_tiles.end()) {
+        m_lastTile = nullptr;              // the insert may move every value
+        Tile &t = m_tiles[k];
+        trace(t, tilePos);
+        it = m_tiles.find(k);
+    }
+    m_lastKey = k;
+    m_lastTile = &it.value();
+    return *m_lastTile;
 }
 
 void KisCelTraceCache::trace(Tile &tile, const QPoint &tilePos)

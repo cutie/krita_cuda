@@ -202,7 +202,7 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
         x1 = qMax(x1, p.x()); y1 = qMax(y1, p.y());
     };
     for (int i = 0; i < after.size(); ++i) {
-        if (after[i] == before[i]) continue;
+        if ((after[i].x() == before[i].x() && after[i].y() == before[i].y()) || after[i] == before[i]) continue;
         grow(before[i]);
         const int c = i % gs.width(), r = i / gs.width();
         for (int dr = -1; dr <= 1; ++dr) {
@@ -228,6 +228,28 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
     painter->bitBlt(rc.topLeft(), m_scratch, rc);
 }
 
+int KisCelWarpSession::rowCrossings(const QPolygonF &poly, qreal y, qreal *xs)
+{
+    // QPolygonF::containsPoint's rule (qt_polygon_isect_line), per edge:
+    // horizontal edges (fuzzy) are skipped; an edge counts for a point at
+    // (px, y) when y1 <= y < y2 and its crossing x <= px. The crossing does
+    // not depend on px, so one pass serves the whole row.
+    int n = 0;
+    auto edge = [&](const QPointF &p1, const QPointF &p2) {
+        qreal x1 = p1.x(), y1 = p1.y(), x2 = p2.x(), y2 = p2.y();
+        if (qFuzzyCompare(y1, y2)) return;
+        if (y2 < y1) {
+            std::swap(x1, x2);
+            std::swap(y1, y2);
+        }
+        if (y >= y1 && y < y2 && n < 16) xs[n++] = x1 + ((x2 - x1) / (y2 - y1)) * (y - y1);
+    };
+    if (poly.isEmpty()) return 0;
+    for (int i = 1; i < poly.size(); ++i) edge(poly[i - 1], poly[i]);
+    if (poly.last() != poly.first()) edge(poly.last(), poly.first());
+    return n;
+}
+
 QRect KisCelWarpSession::cellsMeeting(const QRect &rc, const QRect &subGrid, const QVector<QPointF> &points) const
 {
     // iterateThroughGrid visits cells (row, col) for row in [top, bottomRight.y)
@@ -243,7 +265,9 @@ QRect KisCelWarpSession::cellsMeeting(const QRect &rc, const QRect &subGrid, con
             const QPointF &d = points[(r + 1) * gw + c], &e = points[(r + 1) * gw + c + 1];
             const QRectF box(QPointF(qMin(qMin(a.x(), b.x()), qMin(d.x(), e.x())), qMin(qMin(a.y(), b.y()), qMin(d.y(), e.y()))),
                              QPointF(qMax(qMax(a.x(), b.x()), qMax(d.x(), e.x())), qMax(qMax(a.y(), b.y()), qMax(d.y(), e.y()))));
-            if (!box.toAlignedRect().intersects(rc)) continue;
+            // a little wider than Qt's toAlignedRect: a superset of cells is harmless
+            if (std::floor(box.left()) - 1 > rc.right() || std::ceil(box.right()) + 1 < rc.left()
+                || std::floor(box.top()) - 1 > rc.bottom() || std::ceil(box.bottom()) + 1 < rc.top()) continue;
             c0 = qMin(c0, c); c1 = qMax(c1, c);
             r0 = qMin(r0, r); r1 = qMax(r1, r);
         }
@@ -331,10 +355,15 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
             KisFourPointInterpolatorBackward interp(srcP, dstP);
             const bool valid = interp.isValid(0.1);
             const qreal noAA[4] = {0, 0, 0, 0};
+            qreal xs[16];
             for (int y = bb.top(); y <= bb.bottom(); ++y) {
                 if (valid) interp.setY(y);
+                const int nxs = KisCelWarpSession::rowCrossings(dstP, y, xs);
                 for (int x = bb.left(); x <= bb.right(); ++x) {
-                    if (!dstP.containsPoint(QPointF(x, y), Qt::OddEvenFill)) continue;
+                    // odd-even: inside when an odd number of crossings lie at or left of x
+                    int left = 0;
+                    for (int k = 0; k < nxs; ++k) left += xs[k] <= x;
+                    if (!(left & 1)) continue;
                     const size_t pi = size_t(y - rc.y()) * rc.width() + (x - rc.x());
                     quint8 *px = out + pi * ps;
                     warped[pi] = 1;
@@ -365,6 +394,12 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
                                 int best = 0;
                                 qreal bestCount = 0;
                                 for (int a = 0; a < n; ++a) {
+                                    bool repeat = false;      // scored already, as an earlier sample
+                                    for (int b = 0; b < a && !repeat; ++b) {
+                                        repeat = std::memcmp(subPixels.constData() + a * ps,
+                                                             subPixels.constData() + b * ps, size_t(ps)) == 0;
+                                    }
+                                    if (repeat) continue;
                                     qreal count = 0;
                                     for (int b = 0; b < n; ++b) {
                                         count += std::memcmp(subPixels.constData() + a * ps,
@@ -414,11 +449,13 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
     const QVector<QPointF> pinned = pinnedPoints();
     // bands of rc on threads (each with its own sampler and buffers)
     const int bands = trace ? 1 : qBound(1, rc.height() / 24, 16);
+    const QRect rcCells = cellsMeeting(rc, subGrid, pinned);
     auto renderBand = [&](int k) {
         const int y0 = rc.top() + rc.height() * k / bands, y1 = rc.top() + rc.height() * (k + 1) / bands;
         Op band = op;
         band.clip = QRect(rc.left(), y0, rc.width(), y1 - y0);
-        const QRect cells = cellsMeeting(band.clip, subGrid, pinned);
+        if (rcCells.isEmpty()) return;
+        const QRect cells = bands == 1 ? rcCells : cellsMeeting(band.clip, rcCells, pinned);
         if (cells.isEmpty()) return;
         RegularGridIndexesOp indexes(m_worker->gridSize());
         iterateThroughGrid<AlwaysCompletePolygonPolicy>(band, indexes, m_worker->gridSize(),
