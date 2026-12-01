@@ -73,6 +73,7 @@ struct KisToolFreehandHelper::Private
 
     QVector<KisFreehandStrokeInfo*> strokeInfos;
     KisResourcesSnapshotSP resources;
+    KisNodeList selectedNodes;
     KisStrokeId strokeId;
 
     KisPaintInformation previousPaintInformation;
@@ -167,6 +168,11 @@ KisToolFreehandHelper::KisToolFreehandHelper(KisPaintingInformationBuilder *info
 KisToolFreehandHelper::~KisToolFreehandHelper()
 {
     delete m_d;
+}
+
+void KisToolFreehandHelper::setSelectedNodes(const KisNodeList &nodes)
+{
+    m_d->selectedNodes = nodes;
 }
 
 void KisToolFreehandHelper::setSmoothness(KisSmoothingOptionsSP smoothingOptions)
@@ -316,7 +322,8 @@ void KisToolFreehandHelper::initPaintImpl(qreal startAngle,
     m_d->resources = new KisResourcesSnapshot(image,
                                               currentNode,
                                               resourceManager,
-                                              bounds);
+                                              bounds,
+                                              m_d->selectedNodes);
     if(overrideNode) {
         m_d->resources->setCurrentNode(overrideNode);
     }

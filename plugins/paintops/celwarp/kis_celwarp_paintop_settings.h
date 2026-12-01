@@ -21,6 +21,7 @@ public:
     qreal paintOpAngle() const override { return 0.0; }
     bool paintIncremental() override { return true; }
     bool isAirbrushing() const override { return false; }
+    bool paintsSelectedLayers() const override { return true; }
     KisOptimizedBrushOutline brushOutline(const KisPaintInformation &info, const OutlineMode &mode,
                                           qreal alignForZoom) override;
 };

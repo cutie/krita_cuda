@@ -171,6 +171,10 @@ public:
      */
     virtual bool needsAsynchronousUpdates() const;
 
+    /// The brush paints every selected paint layer at once, not only the
+    /// active one (one stroke, one undo step). Cel Warp does.
+    virtual bool paintsSelectedLayers() const { return false; }
+
     /**
      * This structure defines the current mode for painting an outline.
      */

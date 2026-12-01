@@ -35,6 +35,12 @@ private:
     KisCelWarpOptionData m_data;
     KisSizeOption m_sizeOption;
     QSharedPointer<KisCelWarpSession> m_session;
+    /// The other selected layers: their sessions and painters
+    struct Linked {
+        QSharedPointer<KisCelWarpSession> session;
+        QSharedPointer<KisPainter> painter;
+    };
+    QVector<Linked> m_linked;
     bool m_hasPrev {false};
     QPointF m_prev;
 };

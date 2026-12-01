@@ -14,6 +14,8 @@
 #include <kis_liquify_transform_worker.h>
 #include <kis_paint_device.h>
 #include <kis_painter.h>
+#include <kis_node.h>
+#include <kis_selection.h>
 
 #include "KisCelWarpSession.h"
 
@@ -31,12 +33,19 @@ KisCelWarpPaintOp::KisCelWarpPaintOp(const KisPaintOpSettingsSP settings, KisPai
     // scaled-down copy into the full-resolution session.
     if (dev && dev->defaultBounds()->currentLevelOfDetail() == 0) {
         m_session = KisCelWarpSession::acquire(dev);
+        for (KisPaintDeviceSP other : painter->linkedDevices()) {
+            Linked l;
+            l.session = KisCelWarpSession::acquire(other);
+            l.painter.reset(new KisPainter(other, painter->selection()));
+            m_linked << l;
+        }
     }
 }
 
 KisCelWarpPaintOp::~KisCelWarpPaintOp()
 {
     if (m_session) m_session->strokeFinished();
+    for (const Linked &l : m_linked) l.session->strokeFinished();
 }
 
 KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info)
@@ -79,6 +88,12 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
         }
     };
     m_session->applyAndRender(op, painter(), m_data.samplerParams());
+    for (const Linked &l : m_linked) {
+        l.session->applyAndRender(op, l.painter.data(), m_data.samplerParams());
+        // the active layer is redrawn by the stroke; the linked ones by us
+        const QVector<QRect> dirty = l.painter->takeDirtyRegion();
+        if (!dirty.isEmpty()) l.painter->device()->setDirty(dirty);
+    }
     m_prev = pos;
 
     return updateSpacingImpl(info);

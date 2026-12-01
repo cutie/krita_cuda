@@ -628,6 +628,11 @@ public:
     /// Return the paintop preset
     KisPaintOpPresetSP preset() const;
 
+    /// Devices of the other selected layers a multi-layer brush also paints
+    /// (see KisPaintOpSettings::paintsSelectedLayers). Set before the preset.
+    void setLinkedDevices(const QVector<KisPaintDeviceSP> &devices);
+    QVector<KisPaintDeviceSP> linkedDevices() const;
+
     /**
      * Return the active paintop (which is created based on the specified preset and
      * will be deleted as soon as the KisPainter instance dies).

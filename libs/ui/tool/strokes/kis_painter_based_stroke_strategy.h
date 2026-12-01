@@ -132,6 +132,16 @@ private:
 
     std::unique_ptr<KUndo2Command> m_autokeyCommand;
 
+    /// Other selected layers a multi-layer brush paints in the same stroke.
+    struct LinkedLayer {
+        KisNodeSP node;
+        KisPaintDeviceSP device;
+        QSharedPointer<KisTransaction> transaction;
+        KUndo2Command *autokey {nullptr};   ///< owned until it joins the undo command
+    };
+    QVector<LinkedLayer> m_linked;
+    void collectLinkedLayers();
+
     bool m_useMergeID {false};
 
     bool m_supportsMaskingBrush {false};

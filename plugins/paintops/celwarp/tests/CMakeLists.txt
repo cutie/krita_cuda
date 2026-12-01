@@ -5,3 +5,7 @@ kis_add_test(KisCelWarpTest.cpp ../KisCelWarpSession.cpp ../KisCelTrace.cpp ../K
 if (CELWARP_POTRACE)
     target_compile_definitions(plugins-paintops-celwarp-KisCelWarpTest PRIVATE HAVE_POTRACE)
 endif()
+
+kis_add_test(KisCelWarpMultiLayerTest.cpp $<TARGET_PROPERTY:kritatestsdk,SOURCE_DIR>/stroke_testing_utils.cpp
+    TEST_NAME plugins-paintops-celwarp-KisCelWarpMultiLayerTest
+    LINK_LIBRARIES kritaui kritaimage kritatestsdk)

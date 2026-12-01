@@ -2913,6 +2913,16 @@ void KisPainter::setPaintOpPreset(KisPaintOpPresetSP preset, KisNodeSP node, Kis
     }
 }
 
+void KisPainter::setLinkedDevices(const QVector<KisPaintDeviceSP> &devices)
+{
+    d->linkedDevices = devices;
+}
+
+QVector<KisPaintDeviceSP> KisPainter::linkedDevices() const
+{
+    return d->linkedDevices;
+}
+
 KisPaintOpPresetSP KisPainter::preset() const
 {
     return d->paintOpPreset;

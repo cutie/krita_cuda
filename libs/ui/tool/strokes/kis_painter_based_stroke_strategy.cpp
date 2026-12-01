@@ -23,6 +23,7 @@
 #include "KisRunnableStrokeJobData.h"
 #include "KisAnimAutoKey.h"
 
+#include "kis_layer_utils.h"
 #include "kis_paintop_registry.h"
 #include "kis_paintop_preset.h"
 #include "kis_paintop_settings.h"
@@ -199,6 +200,11 @@ void KisPainterBasedStrokeStrategy::initPainters(KisPaintDeviceSP targetDevice,
 
         painter->begin(targetDevice, !hasIndirectPainting ? selection : nullptr);
         painter->setRunnableStrokeJobsInterface(runnableJobsInterface());
+        if (!hasIndirectPainting) {
+            QVector<KisPaintDeviceSP> linked;
+            for (const LinkedLayer &l : m_linked) linked << l.device;
+            painter->setLinkedDevices(linked);
+        }
         m_resources->setupPainter(painter);
 
         if(hasIndirectPainting) {
@@ -316,6 +322,7 @@ void KisPainterBasedStrokeStrategy::initStrokeCallback()
         m_transaction.reset(new KisTransaction(KUndo2MagicString(), targetDevice, nullptr,
                                                -1,
                                                wrapper.release()));
+        if (!hasIndirectPainting) collectLinkedLayers();
 
         // WARNING: masked brush cannot work without indirect painting mode!
         KIS_SAFE_ASSERT_RECOVER_NOOP(!(supportsMaskingBrush() &&
@@ -510,6 +517,11 @@ void KisPainterBasedStrokeStrategy::finishStrokeCallback()
     else {
         KisCommandUtils::CompositeCommand *wrapper = new KisCommandUtils::CompositeCommand(parentCommand.data());
         wrapper->addCommand(m_transaction->endAndTake());
+        for (LinkedLayer &l : m_linked) {
+            if (l.autokey) wrapper->addCommand(l.autokey);   // same as the main auto-key: redone with the rest
+            wrapper->addCommand(l.transaction->endAndTake());
+        }
+        m_linked.clear();
 
         m_transaction.reset();
         deletePainters();
@@ -560,6 +572,39 @@ void KisPainterBasedStrokeStrategy::cancelStrokeCallback()
         m_transaction->revert();
         m_transaction.reset();
         deletePainters();
+    }
+    for (LinkedLayer &l : m_linked) {
+        l.transaction->revert();
+        if (l.autokey) {
+            l.autokey->undo();
+            delete l.autokey;
+        }
+    }
+    m_linked.clear();
+}
+
+void KisPainterBasedStrokeStrategy::collectLinkedLayers()
+{
+    m_linked.clear();
+    KisPaintOpPresetSP preset = m_resources->currentPaintOpPreset();
+    if (!preset || !preset->settings()->paintsSelectedLayers()) return;
+    KisNodeSP current = m_resources->currentNode();
+    // only full-resolution strokes (Cel Warp never runs at a level of detail)
+    if (!current->paintDevice() || current->paintDevice()->defaultBounds()->currentLevelOfDetail() > 0) return;
+    KisNodeList seen;
+    for (KisNodeSP root : m_resources->selectedNodes()) {
+        // a selected group stands for the paint layers inside it
+        KisLayerUtils::recursiveApplyNodes(root, [&](KisNodeSP node) {
+            if (node == current || seen.contains(node) || !qobject_cast<KisPaintLayer *>(node.data())) return;
+            if (!node->isEditable() || !node->paintDevice()) return;
+            seen << node;
+            LinkedLayer l;
+            l.node = node;
+            l.device = node->paintDevice();
+            l.autokey = KisAutoKey::tryAutoCreateDuplicatedFrame(l.device, KisAutoKey::AllowBlankMode);
+            l.transaction.reset(new KisTransaction(KUndo2MagicString(), l.device));
+            m_linked << l;
+        });
     }
 }
 

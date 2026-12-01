@@ -32,6 +32,7 @@ struct Q_DECL_HIDDEN KisPainter::Private {
 
     QVector<QRect>              dirtyRects;
     KisPaintOp*                 paintOp {nullptr};
+    QVector<KisPaintDeviceSP>   linkedDevices;
     KoColor                     paintColor;
     KoColor                     backgroundColor;
     KoColor                     customColor;

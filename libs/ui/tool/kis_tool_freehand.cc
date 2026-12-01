@@ -176,6 +176,7 @@ void KisToolFreehand::deactivate()
 
 void KisToolFreehand::initStroke(KoPointerEvent *event)
 {
+    m_helper->setSelectedNodes(selectedNodes());
     m_helper->initPaint(event,
                         convertToPixelCoord(event),
                         image(),

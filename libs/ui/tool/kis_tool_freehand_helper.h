@@ -41,6 +41,8 @@ public:
     ~KisToolFreehandHelper() override;
 
     void setSmoothness(KisSmoothingOptionsSP smoothingOptions);
+    /// The layers selected in the Layers docker, for multi-layer brushes.
+    void setSelectedNodes(const KisNodeList &nodes);
     KisSmoothingOptionsSP smoothingOptions() const;
 
     bool isRunning() const;
