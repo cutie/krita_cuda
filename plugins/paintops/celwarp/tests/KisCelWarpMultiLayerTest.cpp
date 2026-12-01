@@ -53,6 +53,9 @@ class KisCelWarpMultiLayerTest : public QObject
         QVERIFY(settings);
         QVERIFY(settings->paintsSelectedLayers());
         settings->setProperty("CelWarp/diameter", diameter);
+        if (qEnvironmentVariableIsSet("CELWARP_BENCH_SPACING")) {      // share of the diameter
+            settings->setProperty("CelWarp/spacing", qgetenv("CELWARP_BENCH_SPACING").toDouble());
+        }
         if (qEnvironmentVariableIsSet("CELWARP_BENCH_SAMPLER")) {      // Cel 0 ... Centreline 5
             settings->setProperty("CelWarp/sampler", qEnvironmentVariableIntValue("CELWARP_BENCH_SAMPLER"));
         }
@@ -90,6 +93,17 @@ private Q_SLOTS:
                     l->paintDevice()->fill(QRect(60 * k, 0, 30, 2500),
                                            KoColor(QColor::fromHsv((k * 37 + n * 50) % 360, 200, 220), cs));
                 }
+                // thin diagonal lines and a fine checkerboard: detail the modes treat differently
+                for (int d = 0; d < 12; ++d) {
+                    for (int x = 0; x < 2500; ++x) {
+                        l->paintDevice()->fill(QRect(x, (x * 7 / 10 + d * 200) % 2500, 1, 2), KoColor(Qt::black, cs));
+                    }
+                }
+                for (int y = 1000; y < 1400; y += 4) {
+                    for (int x = 600 + (y / 4) % 2 * 4; x < 1800; x += 8) {
+                        l->paintDevice()->fill(QRect(x, y, 4, 4), KoColor(Qt::white, cs));
+                    }
+                }
                 all << l;
             }
             image->waitForDone();
@@ -98,7 +112,15 @@ private Q_SLOTS:
             QElapsedTimer t;
             t.start();
             stroke(image, all.first(), all, path, 120);
-            qInfo() << layers << "layer(s):" << t.elapsed() << "ms";
+            // a checksum of the result: speedups must not change a pixel
+            KisPaintDeviceSP dev = static_cast<KisPaintLayer *>(all.first().data())->paintDevice();
+            QByteArray px(2500 * 2500 * 4, 0);
+            dev->readBytes(reinterpret_cast<quint8 *>(px.data()), QRect(0, 0, 2500, 2500));
+            if (qEnvironmentVariableIsSet("CELWARP_BENCH_DUMP")) {          // a PNG of the result, to eyeball
+                dev->convertToQImage(nullptr, QRect(0, 0, 2500, 2500)).save(qEnvironmentVariable("CELWARP_BENCH_DUMP"));
+            }
+            qInfo() << layers << "layer(s):" << t.elapsed() << "ms"
+                    << "checksum" << QByteArray::number(qHash(px), 16);
         }
     }
 

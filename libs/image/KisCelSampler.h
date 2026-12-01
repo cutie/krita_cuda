@@ -85,12 +85,21 @@ public:
     {
         m_data = data;
         m_rect = rect;
+        m_base = rect;
         const int n = rect.width() * rect.height();
         m_keys.resize(n);
         for (int i = 0; i < n; ++i) {
             m_keys[i] = key(data + size_t(i) * m_ps);
         }
         if (m_p.cleanup > 0) modeFilter();
+    }
+
+    /// See only `clip` of the current source (inside it): taps outside read
+    /// transparent, as if `clip` alone had been set. Not with cleanup (the
+    /// filtered colours depend on where the source ends).
+    void clipTo(const QRect &clip)
+    {
+        m_rect = clip & m_base;
     }
 
     /// Margin the source rect needs beyond the sampled area.
@@ -137,8 +146,8 @@ public:
         }
 
         qreal wx[4], wy[4], dwx[4], dwy[4];
-        kernel(fx, wx, dwx);
-        kernel(fy, wy, dwy);
+        kernel(fx, wx);
+        kernel(fy, wy);
 
         // regions present among the taps
         quint64 lkey[16];
@@ -182,6 +191,8 @@ public:
         }
 
         // gap = indicator(A) - indicator(B), and its gradient in source space
+        kernelDerivative(fx, dwx);
+        kernelDerivative(fy, dwy);
         qreal gap = 0, gsx = 0, gsy = 0;
         for (int t = 0; t < 16; ++t) {
             const int ind = tapLabel[t] == a ? 1 : (tapLabel[t] == b ? -1 : 0);
@@ -317,13 +328,13 @@ private:
             if (k) *k = 0;
             return m_transparent.constData();
         }
-        const int i = int(dy) * m_rect.width() + int(dx);
+        const int i = (y - m_base.y()) * m_base.width() + (x - m_base.x());
         if (k) *k = m_keys[i];
         return m_data + size_t(i) * m_ps;
     }
 
     /// Catmull-Rom / B-spline blend: weights and derivatives for taps -1..2.
-    void kernel(qreal t, qreal w[4], qreal dw[4]) const
+    void kernel(qreal t, qreal w[4]) const
     {
         const qreal s = m_p.smoothness;
         const qreal t2 = t * t, t3 = t2 * t, u = 1 - t;
@@ -331,12 +342,21 @@ private:
                              (-3 * t3 + 4 * t2 + t) / 2, (t3 - t2) / 2};
         const qreal bs[4] = {u * u * u / 6, (3 * t3 - 6 * t2 + 4) / 6,
                              (-3 * t3 + 3 * t2 + 3 * t + 1) / 6, t3 / 6};
+        for (int i = 0; i < 4; ++i) {
+            w[i] = (1 - s) * cr[i] + s * bs[i];
+        }
+    }
+
+    /// The weights' derivatives in t (only the antialias step needs them).
+    void kernelDerivative(qreal t, qreal dw[4]) const
+    {
+        const qreal s = m_p.smoothness;
+        const qreal t2 = t * t, u = 1 - t;
         const qreal dcr[4] = {(-3 * t2 + 4 * t - 1) / 2, (9 * t2 - 10 * t) / 2,
                               (-9 * t2 + 8 * t + 1) / 2, (3 * t2 - 2 * t) / 2};
         const qreal dbs[4] = {-u * u / 2, (9 * t2 - 12 * t) / 6,
                               (-9 * t2 + 6 * t + 3) / 6, t2 / 2};
         for (int i = 0; i < 4; ++i) {
-            w[i] = (1 - s) * cr[i] + s * bs[i];
             dw[i] = (1 - s) * dcr[i] + s * dbs[i];
         }
     }
@@ -347,7 +367,8 @@ private:
     Params m_p;
     QVector<quint8> m_transparent;
     const quint8 *m_data {nullptr};
-    QRect m_rect;
+    QRect m_rect;                ///< what taps may read (clipTo narrows it)
+    QRect m_base;                ///< what m_data / m_keys hold
     QVector<quint64> m_keys;
     QVector<quint8> m_filtered;
 };

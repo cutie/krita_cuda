@@ -27,6 +27,18 @@ constexpr int MARGIN = 8;       // context traced around a tile, so curves meet 
 constexpr int SUB = 8;          // label map resolution per pixel
 constexpr int SPAN = TILE + 2 * MARGIN;
 
+/// Unique across every cache, so a thread's tile memory never matches a
+/// different (or since invalidated) cache.
+QAtomicInteger<quint64> s_generations {0};
+
+/// Per thread: the last tile looked up (most lookups hit it again).
+struct LastTile {
+    quint64 generation {0};
+    quint64 key {0};
+    void *tile {nullptr};
+};
+thread_local LastTile t_last;
+
 inline quint64 key(const QPoint &p)
 {
     return (quint64(quint32(p.x())) << 32) | quint32(p.y());
@@ -50,19 +62,20 @@ bool KisCelTraceCache::isAvailable()
 KisCelTraceCache::KisCelTraceCache(KisPaintDeviceSP snapshot)
     : m_snapshot(snapshot)
     , m_pixelSize(int(snapshot->pixelSize()))
+    , m_generation(++s_generations)       // never matches another cache's tile memory
 {
 }
 
 void KisCelTraceCache::clear()
 {
-    m_lastTile = nullptr;
+    m_generation = ++s_generations;
     m_tiles.clear();
 }
 
 void KisCelTraceCache::invalidate(const QRect &rc)
 {
     if (rc.isEmpty() || m_tiles.isEmpty()) return;
-    m_lastTile = nullptr;
+    m_generation = ++s_generations;
     // a tile depends on its margin too
     const QRect grown = rc.adjusted(-MARGIN, -MARGIN, MARGIN, MARGIN);
     const int c0 = floorDiv(grown.left(), TILE), c1 = floorDiv(grown.right(), TILE);
@@ -77,17 +90,25 @@ void KisCelTraceCache::invalidate(const QRect &rc)
 KisCelTraceCache::Tile &KisCelTraceCache::tileFor(const QPoint &tilePos)
 {
     const quint64 k = key(tilePos);
-    if (m_lastTile && m_lastKey == k) return *m_lastTile;
-    auto it = m_tiles.find(k);
-    if (it == m_tiles.end()) {
-        m_lastTile = nullptr;              // the insert may move every value
-        Tile &t = m_tiles[k];
-        trace(t, tilePos);
-        it = m_tiles.find(k);
+    if (t_last.tile && t_last.generation == m_generation && t_last.key == k) {
+        return *static_cast<Tile *>(t_last.tile);
     }
-    m_lastKey = k;
-    m_lastTile = &it.value();
-    return *m_lastTile;
+    Tile *found = nullptr;
+    {
+        QReadLocker r(&m_lock);
+        auto it = m_tiles.constFind(k);
+        if (it != m_tiles.constEnd()) found = it.value().data();
+    }
+    if (!found) {
+        QSharedPointer<Tile> fresh(new Tile);
+        trace(*fresh, tilePos);            // outside the lock: tracing is the slow part
+        QWriteLocker w(&m_lock);
+        auto it = m_tiles.find(k);
+        if (it == m_tiles.end()) it = m_tiles.insert(k, fresh);
+        found = it.value().data();
+    }
+    t_last = {m_generation, k, found};
+    return *found;
 }
 
 void KisCelTraceCache::trace(Tile &tile, const QPoint &tilePos)

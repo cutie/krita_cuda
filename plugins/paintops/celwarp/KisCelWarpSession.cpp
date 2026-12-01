@@ -89,6 +89,7 @@ KisLiquifyTransformWorker *KisCelWarpSession::worker() const
 void KisCelWarpSession::reset()
 {
     m_worker.reset(new KisLiquifyTransformWorker(m_srcBounds, nullptr, m_precision));
+    m_syncedWorker = nullptr;
     m_touched = QRegion();
     m_history.clear();
     m_snapshot->clear();
@@ -104,6 +105,7 @@ bool KisCelWarpSession::restoreMatching()
         if (hashTouched(e.touched) != e.hash) continue;
 
         m_worker.reset(new KisLiquifyTransformWorker(*e.worker));
+        m_syncedWorker = nullptr;
         m_touched = e.touched;     // outside it the snapshot is refilled lazily
         m_history.resize(i + 1);
         return true;
@@ -189,7 +191,11 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
 {
     QMutexLocker l(&m_mutex);
 
-    const QVector<QPointF> before = m_worker->transformedPoints();
+    if (m_syncedWorker != m_worker.data() || m_synced.size() != m_worker->transformedPoints().size()) {
+        m_synced = m_worker->transformedPoints();
+        m_pinned = pinnedPoints();
+        m_syncedWorker = m_worker.data();
+    }
     op(m_worker.data());
     const QVector<QPointF> &after = m_worker->transformedPoints();
 
@@ -201,10 +207,17 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
         x0 = qMin(x0, p.x()); y0 = qMin(y0, p.y());
         x1 = qMax(x1, p.x()); y1 = qMax(y1, p.y());
     };
+    QPointF *synced = m_synced.data();
+    QPointF *pinnedOut = m_pinned.data();
     for (int i = 0; i < after.size(); ++i) {
-        if ((after[i].x() == before[i].x() && after[i].y() == before[i].y()) || after[i] == before[i]) continue;
-        grow(before[i]);
+        if (after[i].x() == synced[i].x() && after[i].y() == synced[i].y()) continue;
+        const QPointF before = synced[i];
+        synced[i] = after[i];
         const int c = i % gs.width(), r = i / gs.width();
+        // border points render at rest (see pinnedPoints)
+        if (r != 0 && c != 0 && r != gs.height() - 1 && c != gs.width() - 1) pinnedOut[i] = after[i];
+        if (after[i] == before) continue;          // fuzzy-equal: not a visible move
+        grow(before);
         for (int dr = -1; dr <= 1; ++dr) {
             for (int dc = -1; dc <= 1; ++dc) {
                 const int cc = c + dc, rr = r + dr;
@@ -221,7 +234,7 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
 
     const int margin = m_precision + 3 + qMax(0, params.cleanup);
     ensureSnapshot(rc.adjusted(-margin, -margin, margin, margin) & m_srcBounds);
-    render(rc, m_scratch, params);
+    renderWith(rc, m_scratch, params, m_pinned);
 
     painter->setCompositeOpId(COMPOSITE_COPY);
     painter->setOpacityU8(OPACITY_OPAQUE_U8);
@@ -278,6 +291,12 @@ QRect KisCelWarpSession::cellsMeeting(const QRect &rc, const QRect &subGrid, con
 
 void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params)
 {
+    renderWith(rc, dst, params, pinnedPoints());
+}
+
+void KisCelWarpSession::renderWith(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params,
+                                   const QVector<QPointF> &pinned)
+{
     using namespace GridIterationTools;
 
     const KoColorSpace *cs = m_snapshot->colorSpace();
@@ -303,11 +322,14 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
         bool coverage;         // TracedCoverage: always 4x4, thin features weighted up
         quint8 *warped;        // per pixel of rc: resampled (not copied)
         QRect clip;            // the band of rc this Op writes (out / warped still index rc)
+        QRect sourceArea;      // read + indexed once per render (empty: per cell)
+        KisCelSampler local;   // per-cell source, when the shared one can't serve
+        const KisCelSampler *active;
 
         void point(const QPointF &p, const qreal *jj, quint8 *dst)
         {
             if (trace) std::memcpy(dst, trace->colorAt(p), size_t(ps));
-            else sampler.sample(p, jj, dst);
+            else active->sample(p, jj, dst);
         }
 
         void operator()(const QPolygonF &srcP, const QPolygonF &dstP)
@@ -342,9 +364,17 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
 
             const int m = sampler.margin();
             const QRect sb = srcP.boundingRect().toAlignedRect().adjusted(-m, -m, m, m);
-            cell.resize(sb.width() * sb.height() * ps);
-            s->m_snapshot->readBytes(cell.data(), sb);
-            sampler.setSource(cell.constData(), sb);
+            if (trace) {
+                // traced modes read the trace, never the sampler
+            } else if (sourceArea.contains(sb)) {
+                sampler.clipTo(sb);              // the same pixels this cell used to read alone
+                active = &sampler;
+            } else {
+                cell.resize(sb.width() * sb.height() * ps);
+                s->m_snapshot->readBytes(cell.data(), sb);
+                local.setSource(cell.constData(), sb);
+                active = &local;
+            }
 
             // how many source pixels one destination pixel spans, per axis
             const int nx = coverage ? 4 : qBound(1, int(std::ceil(std::hypot(j[0], j[2]) - 0.25)), 4);
@@ -442,14 +472,33 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
     QVector<quint8> warped(size_t(w) * rc.height(), 0);
     Op op{this, rc, ps, out.data(), snap.constData(), KisCelSampler(cs, params), {}, cs->mixColorsOp(), {},
            KisCelSampler::isPaletteExact(params), trace, params.kind == KisCelSampler::TracedCoverage,
-           warped.data(), rc};
+           warped.data(), rc, QRect(), KisCelSampler(cs, params), nullptr};
     const QRect subGrid = calculateCorrectSubGrid(m_srcBounds, m_precision,
                                                   m_worker->accumulatedStrokesBounds() | QRectF(rc),
                                                   m_worker->gridSize());
-    const QVector<QPointF> pinned = pinnedPoints();
     // bands of rc on threads (each with its own sampler and buffers)
-    const int bands = trace ? 1 : qBound(1, rc.height() / 24, 16);
+    const int bands = qBound(1, rc.height() / 24, 16);
     const QRect rcCells = cellsMeeting(rc, subGrid, pinned);
+
+    // the source of every cell under the dab, read and indexed once
+    QVector<quint8> sourceBytes;
+    if (!trace && params.cleanup <= 0 && !rcCells.isEmpty()) {
+        const QVector<QPointF> &orig = m_worker->originalPoints();
+        const int gw = m_worker->gridSize().width(), m = op.sampler.margin();
+        QRect area;
+        const QPoint end = rcCells.bottomRight();
+        for (int r = rcCells.top(); r < end.y(); ++r) {
+            for (int c = rcCells.left(); c < end.x(); ++c) {
+                const QPolygonF srcCell({orig[r * gw + c], orig[r * gw + c + 1],
+                                         orig[(r + 1) * gw + c + 1], orig[(r + 1) * gw + c]});
+                area |= srcCell.boundingRect().toAlignedRect().adjusted(-m, -m, m, m);
+            }
+        }
+        sourceBytes.resize(size_t(area.width()) * area.height() * ps);
+        m_snapshot->readBytes(sourceBytes.data(), area);
+        op.sampler.setSource(sourceBytes.constData(), area);
+        op.sourceArea = area;
+    }
     auto renderBand = [&](int k) {
         const int y0 = rc.top() + rc.height() * k / bands, y1 = rc.top() + rc.height() * (k + 1) / bands;
         Op band = op;

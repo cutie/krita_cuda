@@ -64,6 +64,9 @@ public:
 
     /// Render `rc` of the warped result into `dst` (exposed for tests).
     void render(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params);
+    /// render() through a given pinned grid (applyAndRender keeps one up to date)
+    void renderWith(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params,
+                    const QVector<QPointF> &pinned);
     KisLiquifyTransformWorker *worker() const;
     void ensureSnapshot(const QRect &rc);
 
@@ -98,6 +101,10 @@ private:
     QRegion m_touched;
     QVector<Entry> m_history;
     QMutex m_mutex;
+    // the grid as of the last dab, and its pinned form; rebuilt for a new worker
+    QVector<QPointF> m_synced;
+    QVector<QPointF> m_pinned;
+    const KisLiquifyTransformWorker *m_syncedWorker {nullptr};
 
     friend class KisCelWarpTest;
 };

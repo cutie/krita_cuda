@@ -8,6 +8,8 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QSharedPointer>
+#include <QReadWriteLock>
 #include <QImage>
 #include <QPoint>
 #include <QPointF>
@@ -53,9 +55,9 @@ private:
 
     KisPaintDeviceSP m_snapshot;
     int m_pixelSize;
-    QHash<quint64, Tile> m_tiles;
-    quint64 m_lastKey {0};
-    Tile *m_lastTile {nullptr};          ///< the last tile looked up; reset on any change to m_tiles
+    QHash<quint64, QSharedPointer<Tile>> m_tiles;   ///< pointers: an insert never moves a tile
+    mutable QReadWriteLock m_lock;       ///< lookups may come from several render threads
+    quint64 m_generation {0};            ///< bumped by invalidate / clear: per-thread tile memory expires
 };
 
 #endif
