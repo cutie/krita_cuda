@@ -4,6 +4,8 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <simpletest.h>
+#include <QElapsedTimer>
+#include <cmath>
 #include <kistest.h>
 
 #include <KoColor.h>
@@ -43,13 +45,14 @@ class KisCelWarpMultiLayerTest : public QObject
         return s;
     }
 
-    void stroke(KisImageSP image, KisNodeSP current, KisNodeList selected)
+    void stroke(KisImageSP image, KisNodeSP current, KisNodeList selected,
+                const QVector<QPointF> &path = {QPointF(40, 64), QPointF(80, 64)}, qreal diameter = 60)
     {
         KisPaintOpSettingsSP settings = KisPaintOpRegistry::instance()->createSettings(
             KoID("celwarpbrush"), KisGlobalResourcesInterface::instance());
         QVERIFY(settings);
         QVERIFY(settings->paintsSelectedLayers());
-        settings->setProperty("CelWarp/diameter", 60.0);
+        settings->setProperty("CelWarp/diameter", diameter);
         KisPaintOpPresetSP preset(new KisPaintOpPreset());
         preset->setSettings(settings);
 
@@ -58,13 +61,43 @@ class KisCelWarpMultiLayerTest : public QObject
             new KisResourcesSnapshot(image, current, manager.data(), nullptr, selected, preset);
         auto *strategy = new FreehandStrokeStrategy(resources, new KisFreehandStrokeInfo(), kundo2_noi18n("warp"));
         KisStrokeId id = image->startStroke(strategy);
-        KisPaintInformation a(QPointF(40, 64), 1.0), b(QPointF(80, 64), 1.0);
-        image->addJob(id, new FreehandStrokeStrategy::Data(0, a, b));
+        for (int i = 1; i < path.size(); ++i) {
+            image->addJob(id, new FreehandStrokeStrategy::Data(0, KisPaintInformation(path[i - 1], 1.0),
+                                                               KisPaintInformation(path[i], 1.0)));
+        }
         image->endStroke(id);
         image->waitForDone();
     }
 
 private Q_SLOTS:
+    /// CELWARP_BENCH=1: one long stroke on a big canvas, 1 layer vs 6.
+    void benchLayers()
+    {
+        if (qEnvironmentVariableIsEmpty("CELWARP_BENCH")) QSKIP("set CELWARP_BENCH=1");
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        for (int layers : {1, 6}) {
+            KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 2500, 2500, cs, "bench");
+            KisNodeList all;
+            for (int n = 0; n < layers; ++n) {
+                KisPaintLayerSP l = new KisPaintLayer(image, QString("l%1").arg(n), OPACITY_OPAQUE_U8);
+                image->addNode(l);
+                for (int k = 0; k < 40; ++k) {      // stripes of flat colour, like cel art
+                    l->paintDevice()->fill(QRect(60 * k, 0, 30, 2500),
+                                           KoColor(QColor::fromHsv((k * 37 + n * 50) % 360, 200, 220), cs));
+                }
+                all << l;
+            }
+            image->waitForDone();
+            QVector<QPointF> path;
+            for (int i = 0; i <= 60; ++i) path << QPointF(300 + 30 * i, 1200 + 300 * std::sin(i / 6.0));
+            QElapsedTimer t;
+            t.start();
+            stroke(image, all.first(), all, path, 120);
+            qInfo() << layers << "layer(s):" << t.elapsed() << "ms";
+        }
+    }
+
+
     void testOneStrokeWarpsEverySelectedLayer()
     {
         const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();

@@ -5,6 +5,9 @@
  */
 #include "KisCelWarpSession.h"
 
+#include <climits>
+#include <thread>
+#include <vector>
 #include <algorithm>
 #include <cmath>
 
@@ -225,6 +228,30 @@ void KisCelWarpSession::applyAndRender(const std::function<void(KisLiquifyTransf
     painter->bitBlt(rc.topLeft(), m_scratch, rc);
 }
 
+QRect KisCelWarpSession::cellsMeeting(const QRect &rc, const QRect &subGrid, const QVector<QPointF> &points) const
+{
+    // iterateThroughGrid visits cells (row, col) for row in [top, bottomRight.y)
+    // and col in [left, bottomRight.x); a cell whose warped corners' aligned
+    // bounds miss rc draws nothing (Op returns on an empty bb), so skipping
+    // it here changes no pixel, only saves building its polygons
+    const int gw = m_worker->gridSize().width();
+    const QPoint end = subGrid.bottomRight();
+    int c0 = INT_MAX, r0 = INT_MAX, c1 = -1, r1 = -1;
+    for (int r = subGrid.top(); r < end.y(); ++r) {
+        for (int c = subGrid.left(); c < end.x(); ++c) {
+            const QPointF &a = points[r * gw + c], &b = points[r * gw + c + 1];
+            const QPointF &d = points[(r + 1) * gw + c], &e = points[(r + 1) * gw + c + 1];
+            const QRectF box(QPointF(qMin(qMin(a.x(), b.x()), qMin(d.x(), e.x())), qMin(qMin(a.y(), b.y()), qMin(d.y(), e.y()))),
+                             QPointF(qMax(qMax(a.x(), b.x()), qMax(d.x(), e.x())), qMax(qMax(a.y(), b.y()), qMax(d.y(), e.y()))));
+            if (!box.toAlignedRect().intersects(rc)) continue;
+            c0 = qMin(c0, c); c1 = qMax(c1, c);
+            r0 = qMin(r0, r); r1 = qMax(r1, r);
+        }
+    }
+    if (c1 < 0) return QRect();
+    return QRect(QPoint(c0, r0), QSize(c1 - c0 + 2, r1 - r0 + 2));
+}
+
 void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params)
 {
     using namespace GridIterationTools;
@@ -251,6 +278,7 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
         KisCelTraceCache *trace;   // traced modes, else null
         bool coverage;         // TracedCoverage: always 4x4, thin features weighted up
         quint8 *warped;        // per pixel of rc: resampled (not copied)
+        QRect clip;            // the band of rc this Op writes (out / warped still index rc)
 
         void point(const QPointF &p, const qreal *jj, quint8 *dst)
         {
@@ -260,7 +288,7 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
 
         void operator()(const QPolygonF &srcP, const QPolygonF &dstP)
         {
-            const QRect bb = dstP.boundingRect().toAlignedRect() & rc;
+            const QRect bb = dstP.boundingRect().toAlignedRect() & clip;
             if (bb.isEmpty()) return;
 
             const qreal eps = 1e-3;
@@ -379,14 +407,27 @@ void KisCelWarpSession::render(const QRect &rc, KisPaintDeviceSP dst, const KisC
     QVector<quint8> warped(size_t(w) * rc.height(), 0);
     Op op{this, rc, ps, out.data(), snap.constData(), KisCelSampler(cs, params), {}, cs->mixColorsOp(), {},
            KisCelSampler::isPaletteExact(params), trace, params.kind == KisCelSampler::TracedCoverage,
-           warped.data()};
-    RegularGridIndexesOp indexesOp(m_worker->gridSize());
+           warped.data(), rc};
     const QRect subGrid = calculateCorrectSubGrid(m_srcBounds, m_precision,
                                                   m_worker->accumulatedStrokesBounds() | QRectF(rc),
                                                   m_worker->gridSize());
     const QVector<QPointF> pinned = pinnedPoints();
-    iterateThroughGrid<AlwaysCompletePolygonPolicy>(op, indexesOp, m_worker->gridSize(),
-                                                    m_worker->originalPoints(), pinned, subGrid);
+    // bands of rc on threads (each with its own sampler and buffers)
+    const int bands = trace ? 1 : qBound(1, rc.height() / 24, 16);
+    auto renderBand = [&](int k) {
+        const int y0 = rc.top() + rc.height() * k / bands, y1 = rc.top() + rc.height() * (k + 1) / bands;
+        Op band = op;
+        band.clip = QRect(rc.left(), y0, rc.width(), y1 - y0);
+        const QRect cells = cellsMeeting(band.clip, subGrid, pinned);
+        if (cells.isEmpty()) return;
+        RegularGridIndexesOp indexes(m_worker->gridSize());
+        iterateThroughGrid<AlwaysCompletePolygonPolicy>(band, indexes, m_worker->gridSize(),
+                                                        m_worker->originalPoints(), pinned, cells);
+    };
+    std::vector<std::thread> threads;
+    for (int k = 1; k < bands; ++k) threads.emplace_back(renderBand, k);
+    renderBand(0);
+    for (std::thread &t : threads) t.join();
 
     if (params.kind == KisCelSampler::Centreline && m_lines) {
         // forward map: bilinear inside the (axis-aligned) source grid cell

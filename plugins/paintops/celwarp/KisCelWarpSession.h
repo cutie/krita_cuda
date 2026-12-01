@@ -70,6 +70,8 @@ private:
     explicit KisCelWarpSession(KisPaintDeviceSP dev);
     void reset();
     QVector<QPointF> pinnedPoints() const;
+    /// The part of `subGrid` whose cells, warped by `points`, meet `rc`.
+    QRect cellsMeeting(const QRect &rc, const QRect &subGrid, const QVector<QPointF> &points) const;
     bool restoreMatching();
     quint64 hashTouched(const QRegion &region) const;
 
