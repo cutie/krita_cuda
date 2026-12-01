@@ -6,7 +6,7 @@
 #include "KisCelWarpSession.h"
 
 #include <climits>
-#include <thread>
+#include "KisCelParallel.h"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -510,10 +510,7 @@ void KisCelWarpSession::renderWith(const QRect &rc, KisPaintDeviceSP dst, const 
         iterateThroughGrid<AlwaysCompletePolygonPolicy>(band, indexes, m_worker->gridSize(),
                                                         m_worker->originalPoints(), pinned, cells);
     };
-    std::vector<std::thread> threads;
-    for (int k = 1; k < bands; ++k) threads.emplace_back(renderBand, k);
-    renderBand(0);
-    for (std::thread &t : threads) t.join();
+    celParallelFor(bands, renderBand);
 
     if (params.kind == KisCelSampler::Centreline && m_lines) {
         // forward map: bilinear inside the (axis-aligned) source grid cell

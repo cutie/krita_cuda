@@ -6,7 +6,7 @@
 #include "kis_celwarp_paintop.h"
 
 #include <cmath>
-#include <thread>
+#include "KisCelParallel.h"
 #include <vector>
 
 #include <brushengine/kis_paint_information.h>
@@ -90,12 +90,10 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
         }
     };
     // the linked layers warp alongside the active one, each on its own thread
-    std::vector<std::thread> threads;
-    for (const Linked &l : m_linked) {
-        threads.emplace_back([&op, &l, this]() { l.session->applyAndRender(op, l.painter.data(), m_data.samplerParams()); });
-    }
-    m_session->applyAndRender(op, painter(), m_data.samplerParams());
-    for (std::thread &t : threads) t.join();
+    celParallelFor(m_linked.size() + 1, [&](int i) {
+        if (i == 0) m_session->applyAndRender(op, painter(), m_data.samplerParams());
+        else m_linked[i - 1].session->applyAndRender(op, m_linked[i - 1].painter.data(), m_data.samplerParams());
+    });
     for (const Linked &l : m_linked) {
         // the active layer is redrawn by the stroke; the linked ones by us
         const QVector<QRect> dirty = l.painter->takeDirtyRegion();
