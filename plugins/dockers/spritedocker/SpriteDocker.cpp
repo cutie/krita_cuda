@@ -185,6 +185,23 @@ SpriteDock::SpriteDock()
     scaleRow->addWidget(m_flipH);
     scaleRow->addWidget(m_flipV);
     pose->addRow(i18n("Scale:"), scaleRow);
+    // the pivot is the sprite's, not per frame: moving it changes every pose key
+    m_pivotX = spin(-100000, 100000, 0, i18n(" px"));
+    m_pivotY = spin(-100000, 100000, 0, i18n(" px"));
+    m_pivotX->setPrefix(QStringLiteral("X "));
+    m_pivotY->setPrefix(QStringLiteral("Y "));
+    for (QDoubleSpinBox *p : {m_pivotX, m_pivotY}) {
+        p->setToolTip(i18n("What this sprite turns, flips and scales around, in drawing pixels. "
+                           "Shared by every frame: moving it changes every pose."));
+    }
+    m_pivotCentre = new QToolButton(m_poseBox);
+    m_pivotCentre->setText(i18n("Centre"));
+    m_pivotCentre->setToolTip(i18n("Put the pivot at the centre of the drawing shown now"));
+    QHBoxLayout *pivotRow = new QHBoxLayout();
+    pivotRow->addWidget(m_pivotX);
+    pivotRow->addWidget(m_pivotY);
+    pivotRow->addWidget(m_pivotCentre);
+    pose->addRow(i18n("Pivot:"), pivotRow);
     m_interp = new QComboBox(m_poseBox);
     m_interp->addItems({i18n("Hold"), i18n("Linear"), i18n("Smooth")});
     m_interp->setToolTip(i18n("How the pose keys on this frame lead to the next key. Curves: Animation Curves docker."));
@@ -295,6 +312,13 @@ SpriteDock::SpriteDock()
     });
     connect(m_flipH, &QToolButton::clicked, this, [this]() { flip(true); });
     connect(m_flipV, &QToolButton::clicked, this, [this]() { flip(false); });
+    connect(m_pivotX, &QDoubleSpinBox::valueChanged, this,
+            [this](double v) { setPivot(QPointF(v, m_pivotY->value())); });
+    connect(m_pivotY, &QDoubleSpinBox::valueChanged, this,
+            [this](double v) { setPivot(QPointF(m_pivotX->value(), v)); });
+    connect(m_pivotCentre, &QToolButton::clicked, this, [this]() {
+        if (KisSpriteLayerSP s = sprite()) setPivot(KisSpriteLayer::boundsPivot(s->paintDevice()->exactBounds()));
+    });
     connect(m_interp, qOverload<int>(&QComboBox::activated), this, &SpriteDock::setInterpolation);
     connect(m_key, &QPushButton::clicked, this, [this]() {
         KisSpriteLayerSP s = sprite();
@@ -476,7 +500,11 @@ void SpriteDock::refreshPose()
     const KisSpriteLayer::Pose p = s->poseAt(t);
     const bool keyed = s->hasPoseKeyAt(t);
     m_poseBox->setTitle(keyed ? i18n("Pose at frame %1 ◆ keyed", t) : i18n("Pose at frame %1", t));
-    const QSignalBlocker b1(m_x), b2(m_y), b3(m_rotation), b4(m_scale), b5(m_flipH), b6(m_flipV);
+    const QSignalBlocker b1(m_x), b2(m_y), b3(m_rotation), b4(m_scale), b5(m_flipH), b6(m_flipV), b7(m_pivotX),
+        b8(m_pivotY);
+    const QPointF pivot = s->pivot();
+    m_pivotX->setValue(pivot.x());
+    m_pivotY->setValue(pivot.y());
     m_x->setValue(p.x);
     m_y->setValue(p.y);
     m_rotation->setValue(p.rotation);
@@ -585,6 +613,13 @@ void SpriteDock::flip(bool horizontal)
     const QString id = horizontal ? KisKeyframeChannel::ScaleX.id() : KisKeyframeChannel::ScaleY.id();
     const qreal v = -(horizontal ? p.scaleX : p.scaleY);
     undoable(kundo2_i18n("Flip Sprite"), [s, id, t, v](KUndo2Command *parent) mutable { s->setPoseValue(id, t, v, parent); });
+}
+
+void SpriteDock::setPivot(const QPointF &pivot)
+{
+    KisSpriteLayerSP s = sprite();
+    if (!s || m_updating || s->pivot() == pivot) return;
+    undoable(kundo2_i18n("Sprite Pivot"), [s, pivot](KUndo2Command *parent) mutable { s->setPivot(pivot, parent); });
 }
 
 void SpriteDock::setInterpolation(int mode)

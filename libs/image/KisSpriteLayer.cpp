@@ -426,6 +426,28 @@ QPointF KisSpriteLayer::pivot() const
     return pivotFor(paintDevice()->exactBounds());
 }
 
+void KisSpriteLayer::setPivot(const QPointF &pivot, KUndo2Command *parent)
+{
+    struct SetPivot : KUndo2Command {
+        KisSpriteLayer *layer;
+        QPointF to, from;
+        bool hadPivot;
+        SetPivot(KisSpriteLayer *l, const QPointF &p, KUndo2Command *parent)
+            : KUndo2Command(parent), layer(l), to(p), from(l->m_pivot), hadPivot(l->m_hasPivot) {}
+        void redo() override { set(to, true); }
+        void undo() override { set(from, hadPivot); }
+        void set(const QPointF &p, bool has) {
+            layer->m_pivot = p;
+            layer->m_hasPivot = has;
+            layer->poseChanged();
+        }
+    };
+    // applied now, like keyframe edits; `parent` replays it on undo / redo
+    auto *cmd = new SetPivot(this, pivot, parent);
+    cmd->redo();
+    if (!parent) delete cmd;
+}
+
 QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QRect &b)
 {
     return poseTransform(pose, boundsPivot(b));

@@ -89,6 +89,9 @@ public:
     /// first posed (so growing the drawing never moves it), else the shown
     /// drawing's bounds centre.
     QPointF pivot() const;
+    /// Move the pivot (undoable through `parent`). Every pose key now turns,
+    /// flips and scales around the new point.
+    void setPivot(const QPointF &pivot, KUndo2Command *parent);
 
     Mode mode() const { return m_mode; }
     void setMode(Mode mode);

@@ -68,6 +68,7 @@ private:
     void poseEdited(const QString &channelId, qreal value);
     void flip(bool horizontal);
     void setInterpolation(int mode);
+    void setPivot(const QPointF &pivot);
 
     QPointer<KisCanvas2> m_canvas;
     KisSpriteLayerSP m_sprite;
@@ -86,8 +87,8 @@ private:
     QGroupBox *m_poseBox;
     QLabel *m_banner, *m_stripTitle, *m_editInfo;
     QStackedWidget *m_pages;
-    QDoubleSpinBox *m_x, *m_y, *m_rotation, *m_scale;
-    QToolButton *m_flipH, *m_flipV;
+    QDoubleSpinBox *m_x, *m_y, *m_rotation, *m_scale, *m_pivotX, *m_pivotY;
+    QToolButton *m_flipH, *m_flipV, *m_pivotCentre;
     QComboBox *m_interp;
     QPushButton *m_key, *m_reset;
     QWidget *m_body;

@@ -384,6 +384,19 @@ private Q_SLOTS:
         loaded->loadSpriteAttributes(el);
         QCOMPARE(loaded->pivot(), QPointF(15, 15));
 
+        // moving the pivot re-mirrors the flip around it; undo puts it back
+        KUndo2Command move;
+        sprite->setPivot(QPointF(20, 15), &move);
+        image->waitForDone();
+        QCOMPARE(sprite->pivot(), QPointF(20, 15));
+        sprite->original()->pixel(28, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // drawing pixel 11 mirrored around x = 20
+        move.undo();
+        image->waitForDone();
+        QCOMPARE(sprite->pivot(), QPointF(15, 15));
+        sprite->original()->pixel(18, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));
+
         sprite->setMode(KisSpriteLayer::EditDrawing);
         QVERIFY(sprite->supportsNonIndirectPainting());   // Edit Drawing: paints the drawing directly
     }
