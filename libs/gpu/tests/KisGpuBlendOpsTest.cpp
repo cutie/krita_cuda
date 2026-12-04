@@ -21,6 +21,19 @@
 #include "KisGpuBlendKernels.h"
 #include "KisGpuStrokeSession.h"
 
+#include <QImage>
+#include <QPainter>
+#include <kis_auto_brush.h>
+#include <kis_gbr_brush.h>
+#include <kis_image.h>
+#include <kis_paint_device.h>
+#include <kis_paint_information.h>
+#include <kis_paint_layer.h>
+#include <kis_rect_mask_generator.h>
+#include <kis_undo_stores.h>
+#include <kis_transaction.h>
+#include <KoColor.h>
+
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -178,6 +191,91 @@ private Q_SLOTS:
         std::fflush(stdout);
         std::printf("  %d modes checked, %d configurations off\n", int(ids.size()), int(failed.size()));
         QVERIFY2(failed.isEmpty(), qPrintable(failed.join(", ")));
+    }
+
+    void testMirroredRotatedDabs()
+    {
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        const int W = 128, H = 128;
+        const QPointF center(64.0, 64.0);
+        const qreal angleRad = M_PI / 6.0; // 30 degrees
+
+        auto stampAndRead = [&](KisBrushSP brush, bool flipH, bool flipV) -> QImage {
+            KisImageSP img = new KisImage(new KisSurrogateUndoStore(), W, H, cs, "mirror");
+            KisPaintLayerSP layer = new KisPaintLayer(img, "l", OPACITY_OPAQUE_U8);
+            img->addNode(layer);
+            img->waitForDone();
+
+            auto session = KisGpuStrokeSession::tryBeginStroke(
+                img, layer, layer->paintDevice(), nullptr, false,
+                COMPOSITE_OVER, COMPOSITE_OVER,
+                1.0, QBitArray(), QStringLiteral("paintbrush"), nullptr, QString());
+            if (!session) return QImage();
+
+            KisDabShape shape(1.0, 1.0, angleRad);
+            KisPaintInformation info(center, 1.0);
+            QRect dirty;
+            bool ok = session->stampBrushDab(brush, KoColor(Qt::black, cs), center, shape, info,
+                                             1.0, 1.0, 1.0, 1.0, -1.0,
+                                             false, false, QPointF(), &dirty,
+                                             false, flipH, flipV, nullptr);
+            if (!ok) {
+                session->cancelStroke();
+                return QImage();
+            }
+            KisTransaction tx(layer->paintDevice());
+            session->commitStrokeToCpu(&tx, nullptr);
+            tx.end();
+            return layer->paintDevice()->convertToQImage(nullptr, 0, 0, W, H);
+        };
+
+        // 1. Analytic rectangular auto-brush (like Blender Knife Edge): angle=0, randomness=0, density=1
+        KisBrushSP autoBrush(new KisAutoBrush(new KisRectangleMaskGenerator(80.0, 0.15, 0.9, 0.9, 2, true), 0.0, 0.0, 1.0));
+        const QImage autoNormal = stampAndRead(autoBrush, false, false);
+        const QImage autoFlipH  = stampAndRead(autoBrush, true, false);
+        QVERIFY(!autoNormal.isNull() && !autoFlipH.isNull());
+        QVERIFY2(autoNormal != autoFlipH, "Mirrored rotated auto-brush must differ from unmirrored");
+
+        // Compare autoFlipH against horizontal mirror of autoNormal (centerX = 63.5 -> mx = W - 1 - x)
+        int autoDiff = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int mx = W - 1 - x;
+                const int a1 = qAlpha(autoNormal.pixel(x, y));
+                const int a2 = qAlpha(autoFlipH.pixel(mx, y));
+                if (std::abs(a1 - a2) > 25) ++autoDiff;
+            }
+        }
+        QVERIFY2(autoDiff < 40, qPrintable(QString("AutoBrush flipH mismatch pixels: %1").arg(autoDiff)));
+
+        // 2. Asymmetric predefined texture tip (tests R(a)*M vs M*R(a) matrix order!)
+        QImage tipImg(64, 64, QImage::Format_ARGB32);
+        tipImg.fill(Qt::transparent);
+        {
+            QPainter p(&tipImg);
+            p.setBrush(Qt::black);
+            p.setPen(Qt::NoPen);
+            // Asymmetric L-shape so rotation + mirror is unambiguous
+            p.drawRect(8, 24, 48, 12);
+            p.drawRect(8, 10, 12, 26);
+        }
+        KisBrushSP texBrush(new KisGbrBrush(tipImg, QStringLiteral("test_tip")));
+        texBrush->setBrushApplication(ALPHAMASK);
+        const QImage texNormal = stampAndRead(texBrush, false, false);
+        const QImage texFlipH  = stampAndRead(texBrush, true, false);
+        QVERIFY(!texNormal.isNull() && !texFlipH.isNull());
+        QVERIFY2(texNormal != texFlipH, "Mirrored rotated texture tip must differ from unmirrored");
+
+        int texDiff = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int mx = W - 1 - x;
+                const int a1 = qAlpha(texNormal.pixel(x, y));
+                const int a2 = qAlpha(texFlipH.pixel(mx, y));
+                if (std::abs(a1 - a2) > 35) ++texDiff;
+            }
+        }
+        QVERIFY2(texDiff < 60, qPrintable(QString("TextureTip flipH mismatch pixels: %1").arg(texDiff)));
     }
 };
 

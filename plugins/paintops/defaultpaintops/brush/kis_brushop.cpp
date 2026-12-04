@@ -191,13 +191,12 @@ KisSpacingInformation KisBrushOp::paintAt(const KisPaintInformation& info)
                 sharpnessThreshold = 1.0 - m_sharpnessOption.computeSizeLikeValue(info);
             }
 
-            bool dabFlipH = false;
-            bool dabFlipV = false;
-            if (m_mirrorOption.isChecked()) {
-                const MirrorProperties mp = m_mirrorOption.apply(info);
-                dabFlipH = mp.horizontalMirror;
-                dabFlipV = mp.verticalMirror;
-            }
+            const MirrorProperties mp = m_mirrorOption.apply(info);
+            const bool dabFlipH = mp.horizontalMirror;
+            const bool dabFlipV = mp.verticalMirror;
+            const KisDabShape gpuShape = mp.coordinateSystemFlipped
+                ? KisDabShape(shape.scale(), shape.ratio(), 2.0 * M_PI - shape.rotation())
+                : shape;
 
             QPointF mirrorCenter(0.0, 0.0);
             if (painter()->hasMirroring()) {
@@ -217,7 +216,7 @@ KisSpacingInformation KisBrushOp::paintAt(const KisPaintInformation& info)
             if (gpu->stampBrushDab(m_gpuResources->brush,
                                    uniformCs->uniformColor(),
                                    gpuPos,
-                                   shape,
+                                   gpuShape,
                                    info,
                                    softnessFactor,
                                    lightnessStrength,

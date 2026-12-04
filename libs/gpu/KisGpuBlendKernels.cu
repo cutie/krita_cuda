@@ -290,6 +290,9 @@ __device__ __forceinline__ void composeRgbChannels(int mode, float sr, float sg,
         case BlendHueHSV: op = 1; hsx = HSX_V; break;
         case BlendSaturationHSV: op = 2; hsx = HSX_V; break;
         case BlendValueHSV: op = 3; hsx = HSX_V; break;
+        case BlendLumToSaturation: op = 4; hsx = HSX_Y; break;
+        case BlendLumToSaturationHSL: op = 4; hsx = HSX_L; break;
+        case BlendLumToSaturationHSV: op = 4; hsx = HSX_V; break;
         default: break;
         }
         switch (op) {
@@ -317,6 +320,13 @@ __device__ __forceinline__ void composeRgbChannels(int mode, float sr, float sg,
         case 3:
             hsxSetLightness(hsx, r, g, b, hsxLightness(hsx, sR, sG, sB));
             break;
+        case 4: {
+            const float sat = hsxLightness(hsx, sR, sG, sB);
+            const float lum = hsxLightness(hsx, r, g, b);
+            setSaturationHSY(r, g, b, sat);
+            hsxSetLightness(hsx, r, g, b, lum);
+            break;
+        }
         default:
         switch (mode) {
         case BlendTint: {

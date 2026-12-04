@@ -33,6 +33,7 @@
 #ifdef HAVE_KRITA_CUDA_CANVAS
 #include <KisGpuProfiler.h>
 #include <KisGpuStrokeSession.h>
+#include <KisMirrorProperties.h>
 #endif
 
 struct ColorSmudgeInterstrokeDataFactory : public KisInterstrokeDataFactory
@@ -224,6 +225,11 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                 m_hsvTransform->transform(paintColor.data(), paintColor.data(), 1);
             }
 
+            const MirrorProperties mp = m_mirrorOption.apply(info);
+            const KisDabShape gpuShape = mp.coordinateSystemFlipped
+                ? KisDabShape(shape.scale(), shape.ratio(), 2.0 * M_PI - shape.rotation())
+                : shape;
+
             const bool isDulling = (m_smudgeRateOption.mode() == KisSmudgeLengthOptionData::DULLING_MODE);
             const QVector<QPointF> prevPts = painter()->hasMirroring()
                 ? painter()->calculateAllMirroredPoints(prevPos)
@@ -233,14 +239,31 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                 : QVector<QPointF>{newCenterPos};
             const int nPts = std::min(prevPts.size(), newPts.size());
 
+            // Match KisPainter::Private::calculateMirroredObjects flip order:
+            // H&V: (0,0), (H,0), (H,V), (0,V); H only: (0,0), (H,0); V only: (0,0), (0,V)
+            const bool symH = painter()->hasHorizontalMirroring();
+            const bool symV = painter()->hasVerticalMirroring();
+
             bool allOk = (nPts > 0);
             QRect totalDirty;
             for (int pi = 0; pi < nPts; ++pi) {
+                bool instSymH = false;
+                bool instSymV = false;
+                if (symH && symV) {
+                    instSymH = (pi == 1 || pi == 2);
+                    instSymV = (pi == 2 || pi == 3);
+                } else if (symH) {
+                    instSymH = (pi == 1);
+                } else if (symV) {
+                    instSymV = (pi == 1);
+                }
+                const bool flipH = mp.horizontalMirror ^ instSymH;
+                const bool flipV = mp.verticalMirror ^ instSymV;
                 QRect gpuDirty;
                 if (gpu->stampColorSmudgeDab(brush,
                                              prevPts[pi],
                                              newPts[pi],
-                                             shape,
+                                             gpuShape,
                                              info,
                                              paintColor,
                                              fpOpacity,
@@ -249,7 +272,9 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                                              isDulling,
                                              m_smudgeRateOption.smearAlpha(),
                                              m_overlayModeData.isChecked,
-                                             &gpuDirty)) {
+                                             &gpuDirty,
+                                             flipH,
+                                             flipV)) {
                     totalDirty |= gpuDirty;
                 } else {
                     allOk = false;

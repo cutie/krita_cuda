@@ -1496,8 +1496,8 @@ struct KisGpuStrokeSession::Private {
         dp.tipInvCenterX = float(cursorPos.x());
         dp.tipInvCenterY = float(cursorPos.y());
         dp.tipDuDx = float(flipSignX * ca / sx);
-        dp.tipDuDy = float(flipSignX * sa / sx);
-        dp.tipDvDx = float(-flipSignY * sa / sy);
+        dp.tipDuDy = float(flipSignY * sa / sx);
+        dp.tipDvDx = float(-flipSignX * sa / sy);
         dp.tipDvDy = float(flipSignY * ca / sy);
         dp.softness = float(softnessFactor);
         dp.lightnessStrength = float(lightnessStrength);
@@ -1627,6 +1627,9 @@ KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
     if (id == COMPOSITE_HUE_HSV) return KisCuda::BlendHueHSV;
     if (id == COMPOSITE_SATURATION_HSV) return KisCuda::BlendSaturationHSV;
     if (id == COMPOSITE_VALUE) return KisCuda::BlendValueHSV;
+    if (id == COMPOSITE_LUM_TO_SATURATION) return KisCuda::BlendLumToSaturation;
+    if (id == COMPOSITE_LUM_TO_SATURATION_HSL) return KisCuda::BlendLumToSaturationHSL;
+    if (id == COMPOSITE_LUM_TO_SATURATION_HSV) return KisCuda::BlendLumToSaturationHSV;
     if (id == COMPOSITE_TINT) return KisCuda::BlendTint;
     if (id == COMPOSITE_DARKER_COLOR) return KisCuda::BlendDarkerColor;
     if (id == COMPOSITE_LIGHTER_COLOR) return KisCuda::BlendLighterColor;
@@ -2302,7 +2305,9 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
                                               bool isDullingMode,
                                               bool smearAlpha,
                                               bool useOverlayMode,
-                                              QRect *outDirtyRect)
+                                              QRect *outDirtyRect,
+                                              bool dabFlipH,
+                                              bool dabFlipV)
 {
     if (!m_d->active || !brush) return false;
     QMutexLocker lock(&m_d->strokeMutex);
@@ -2319,7 +2324,7 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
                                  dstW, dstH);
     }
     if (!m_d->setupBrushShapeInParams(brush, newCenterPos, shape, info, 1.0, 1.0, -1.0,
-                                      false, false, maskDp, &dabRect)) {
+                                      dabFlipH, dabFlipV, maskDp, &dabRect)) {
         return false;
     }
     dabRect = unclippedDabRect & m_d->imageBounds;

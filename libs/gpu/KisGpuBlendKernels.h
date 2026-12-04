@@ -79,13 +79,17 @@ enum GpuBlendMode : int {
     BlendValueHSV = 52,         // COMPOSITE_VALUE
     BlendHardMixSofter = 53,    // COMPOSITE_HARD_MIX_SOFTER_PHOTOSHOP
     BlendLuminositySAI = 54,    // COMPOSITE_LUMINOSITY_SAI (SC-alpha additive)
-    BlendColorDodgeHDR = 55     // COMPOSITE_DODGE_HDR (unclamped, float only)
+    BlendColorDodgeHDR = 55,    // COMPOSITE_DODGE_HDR (unclamped, float only)
+    BlendLumToSaturation = 56,     // COMPOSITE_LUM_TO_SATURATION (HSY)
+    BlendLumToSaturationHSL = 57,  // COMPOSITE_LUM_TO_SATURATION_HSL
+    BlendLumToSaturationHSV = 58   // COMPOSITE_LUM_TO_SATURATION_HSV
 };
 
 __host__ __device__ inline bool isNonSeparableBlend(int mode)
 {
     return (mode >= BlendColor && mode <= BlendTangentNormalmap)
-        || (mode >= BlendColorHSL && mode <= BlendValueHSV);
+        || (mode >= BlendColorHSL && mode <= BlendValueHSV)
+        || (mode >= BlendLumToSaturation && mode <= BlendLumToSaturationHSV);
 }
 
 // Channel mask bits: bit0=R, bit1=G, bit2=B, bit3=A (0xF = all channels enabled; 0x7 = alpha locked / inheritAlpha)

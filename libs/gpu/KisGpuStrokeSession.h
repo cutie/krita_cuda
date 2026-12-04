@@ -132,7 +132,9 @@ public:
                              bool isDullingMode,
                              bool smearAlpha,
                              bool useOverlayMode,
-                             QRect *outDirtyRect);
+                             QRect *outDirtyRect,
+                             bool dabFlipH = false,
+                             bool dabFlipV = false);
 
     /**
      * Universal GPU dab upload + composite for any Krita PaintOp writing via KisPainter::bltFixed / bitBlt.

@@ -242,6 +242,18 @@ struct CFSaturation : KoClampedSourceAndDestinationCompositeOpGenericFunctorBase
 };
 
 template<class HSXType, typename channels_type>
+struct CFLuminosityToSaturation : KoClampedSourceAndDestinationCompositeOpGenericFunctorBase<channels_type>
+{
+    static void composeChannels(float srcR, float srcG, float srcB, float& dstR, float& dstG, float& dstB) {
+        float sat   = getLightness<HSXType>(srcR, srcG, srcB);
+        float light = getLightness<HSXType>(dstR, dstG, dstB);
+        setSaturation<HSXType>(dstR, dstG, dstB, sat);
+        setLightness<HSXType>(dstR, dstG, dstB, light);
+        possiblyFixNegativeValuesNearZeroPoint<channels_type>(dstR, dstG, dstB);
+    }
+};
+
+template<class HSXType, typename channels_type>
 struct CFIncreaseSaturation : KoClampedSourceAndDestinationCompositeOpGenericFunctorBase<channels_type>
 {
     static void composeChannels(float srcR, float srcG, float srcB, float& dstR, float& dstG, float& dstB) {
