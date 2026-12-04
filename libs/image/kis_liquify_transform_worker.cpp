@@ -391,6 +391,57 @@ void KisLiquifyTransformWorker::translatePoints(const QPointF &base,
     m_d->processTransformedPixels(op, base, sigma, useWashMode, flow);
 }
 
+void KisLiquifyTransformWorker::translatePointsBlade(const QPointF &base,
+                                                     const QPointF &offset,
+                                                     qreal halfLength,
+                                                     qreal halfThickness,
+                                                     qreal angleRadians)
+{
+    if (halfLength <= 0.0 || offset.isNull()) return;
+
+    // Ensure the cross-blade gaussian is wide enough to catch grid vertices
+    // smoothly even when the blade ratio is razor-thin.
+    const qreal sigmaV = qMax(halfThickness / 3.0, qreal(m_d->pixelPrecision) * 0.75);
+    const qreal maxV = 3.0 * sigmaV;
+    const qreal maxDist = std::hypot(halfLength, maxV);
+
+    const QRectF clipRect(base.x() - maxDist, base.y() - maxDist,
+                          2.0 * maxDist, 2.0 * maxDist);
+    m_d->accumulatedBrushStrokes |= kisGrowRect(clipRect, m_d->pixelPrecision);
+
+    const qreal cosA = std::cos(angleRadians);
+    const qreal sinA = std::sin(angleRadians);
+    const qreal taper = qMin(halfLength * 0.25, qMax(halfLength * 0.15, sigmaV));
+    const qreal flatHalf = qMax<qreal>(0.0, halfLength - taper);
+
+    QVector<int> indexes;
+    m_d->transformedPointsContainer.findAllInRange(indexes, base, maxDist);
+
+    for (int i = 0; i < indexes.count(); ++i) {
+        const int idx = indexes[i];
+        const QPointF oldPosition = m_d->transformedPoints[idx];
+        const QPointF diff = oldPosition - base;
+
+        const qreal u = std::abs(diff.x() * cosA + diff.y() * sinA);
+        if (u >= halfLength) continue;
+
+        const qreal v = std::abs(-diff.x() * sinA + diff.y() * cosA);
+        if (v >= maxV) continue;
+
+        qreal wu = 1.0;
+        if (u > flatHalf && taper > 1e-6) {
+            const qreal t = (halfLength - u) / taper;
+            wu = t * t * (3.0 - 2.0 * t);
+        }
+        const qreal wv = std::exp(-0.5 * pow2(v / sigmaV));
+        const qreal lambda = wu * wv;
+
+        const QPointF newPosition = oldPosition + lambda * offset;
+        m_d->transformedPoints[idx] = newPosition;
+        m_d->transformedPointsContainer.movePoint(idx, oldPosition, newPosition);
+    }
+}
+
 void KisLiquifyTransformWorker::scalePoints(const QPointF &base,
                                             qreal scale,
                                             qreal sigma,

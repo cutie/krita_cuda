@@ -44,6 +44,12 @@ public:
                          bool useWashMode,
                          qreal flow);
 
+    void translatePointsBlade(const QPointF &base,
+                              const QPointF &offset,
+                              qreal halfLength,
+                              qreal halfThickness,
+                              qreal angleRadians);
+
     void scalePoints(const QPointF &base,
                      qreal scale,
                      qreal sigma,

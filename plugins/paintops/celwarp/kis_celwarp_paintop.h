@@ -11,6 +11,7 @@
 #include <brushengine/kis_paintop.h>
 #include <kis_types.h>
 #include <KisStandardOptions.h>
+#include <KisRotationOption.h>
 
 #include "KisCelWarpOptionData.h"
 
@@ -34,6 +35,7 @@ protected:
 private:
     KisCelWarpOptionData m_data;
     KisSizeOption m_sizeOption;
+    KisRotationOption m_rotationOption;
     QSharedPointer<KisCelWarpSession> m_session;
     /// The other selected layers: their sessions and painters
     struct Linked {

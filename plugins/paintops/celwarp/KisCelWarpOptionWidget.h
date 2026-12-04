@@ -27,6 +27,7 @@ private:
     QComboBox *m_sampler;
     KisDoubleSliderSpinBox *m_amount;
     KisDoubleSliderSpinBox *m_diameter;
+    KisDoubleSliderSpinBox *m_ratio;
     KisDoubleSliderSpinBox *m_spacing;
     KisDoubleSliderSpinBox *m_smoothness;
     KisDoubleSliderSpinBox *m_lineBias;

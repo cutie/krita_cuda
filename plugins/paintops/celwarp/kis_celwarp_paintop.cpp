@@ -25,6 +25,7 @@ KisCelWarpPaintOp::KisCelWarpPaintOp(const KisPaintOpSettingsSP settings, KisPai
                                      KisNodeSP node, KisImageSP image)
     : KisPaintOp(painter)
     , m_sizeOption(settings.data())
+    , m_rotationOption(settings.data())
 {
     Q_UNUSED(node);
     Q_UNUSED(image);
@@ -55,10 +56,12 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
     if (!m_session || !painter()) return updateSpacingImpl(info);
 
     const QPointF pos = info.pos();
-    if (!m_hasPrev) {           // Move needs a previous position
+    if (!m_hasPrev) {           // Move and Knife need a previous position
         m_prev = pos;
         m_hasPrev = true;
-        if (m_data.mode == KisCelWarpOptionData::Move) return updateSpacingImpl(info);
+        if (m_data.mode == KisCelWarpOptionData::Move || m_data.mode == KisCelWarpOptionData::Knife) {
+            return updateSpacingImpl(info);
+        }
     }
 
     const qreal radius = 0.5 * m_data.diameter * m_sizeOption.apply(info);
@@ -66,6 +69,10 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
     const qreal sigma = radius / 3.0;      // the grid's gaussian reaches 3 sigma
     const qreal a = m_data.amount;
     const QPointF prev = m_prev;
+    const qreal rawAngle = m_rotationOption.apply(info);
+    // Match KisCurrentOutlineFetcher: rotate(-rawAngle) then scale(xFlip, yFlip)
+    const qreal bladeAngle = (info.canvasMirroredH() != info.canvasMirroredV()) ? rawAngle : -rawAngle;
+    const qreal halfThickness = qMax<qreal>(1.0, radius * m_data.ratio);
 
     auto op = [&](KisLiquifyTransformWorker *w) {
         switch (m_data.mode) {
@@ -87,6 +94,9 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
         case KisCelWarpOptionData::Restore:
             w->undoPoints(pos, 0.3 * a, sigma);
             break;
+        case KisCelWarpOptionData::Knife:
+            w->translatePointsBlade(prev, (pos - prev) * a, radius, halfThickness, bladeAngle);
+            break;
         }
     };
     // the linked layers warp alongside the active one, each on its own thread
@@ -106,7 +116,11 @@ KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info
 
 KisSpacingInformation KisCelWarpPaintOp::updateSpacingImpl(const KisPaintInformation &info) const
 {
-    const qreal spacing = qMax<qreal>(1.0, m_data.diameter * m_data.spacing);
+    qreal base = m_data.diameter;
+    if (m_data.mode == KisCelWarpOptionData::Knife) {
+        base = qMax<qreal>(8.0, m_data.diameter * m_data.ratio);
+    }
+    const qreal spacing = qMax<qreal>(1.0, base * m_data.spacing);
     Q_UNUSED(info);
     return KisSpacingInformation(spacing);
 }

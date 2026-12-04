@@ -30,8 +30,10 @@ KisCelWarpOptionWidget::KisCelWarpOptionWidget()
 
     m_mode = new QComboBox(page);
     m_mode->addItems({i18n("Move"), i18n("Grow"), i18n("Shrink"),
-                      i18n("Swirl CW"), i18n("Swirl CCW"), i18n("Restore")});
-    m_mode->setToolTip(i18n("Restore brushes the warp back toward the original."));
+                      i18n("Swirl CW"), i18n("Swirl CCW"), i18n("Restore"),
+                      i18n("Knife Edge")});
+    m_mode->setToolTip(i18n("Restore brushes the warp back toward the original. "
+                            "Knife Edge pushes along a straight blade oriented by Rotation."));
     form->addRow(i18n("Mode:"), m_mode);
 
     auto slider = [&](qreal lo, qreal hi, int dec, const QString &label, const QString &tip) {
@@ -44,6 +46,8 @@ KisCelWarpOptionWidget::KisCelWarpOptionWidget()
         return s;
     };
     m_diameter = slider(2, 1000, 0, i18n("Diameter:"), QString());
+    m_ratio = slider(0.01, 1.0, 2, i18n("Blade ratio:"),
+                     i18n("Knife Edge: blade thickness as a share of the diameter."));
     m_amount = slider(0.01, 1.0, 2, i18n("Amount:"),
                       i18n("Move: how much of the cursor motion the centre follows. "
                            "Other modes: strength per dab."));
@@ -94,6 +98,7 @@ void KisCelWarpOptionWidget::writeOptionSetting(KisPropertiesConfigurationSP set
     d.mode = KisCelWarpOptionData::Mode(m_mode->currentIndex());
     d.amount = m_amount->value();
     d.diameter = m_diameter->value();
+    d.ratio = m_ratio->value();
     d.spacing = m_spacing->value();
     d.sampler = KisCelSampler::Kind(m_sampler->currentIndex());
     d.smoothness = m_smoothness->value();
@@ -110,6 +115,7 @@ void KisCelWarpOptionWidget::readOptionSetting(const KisPropertiesConfigurationS
     m_mode->setCurrentIndex(int(d.mode));
     m_amount->setValue(d.amount);
     m_diameter->setValue(d.diameter);
+    m_ratio->setValue(d.ratio);
     m_spacing->setValue(d.spacing);
     m_sampler->setCurrentIndex(int(d.sampler));
     m_smoothness->setValue(d.smoothness);

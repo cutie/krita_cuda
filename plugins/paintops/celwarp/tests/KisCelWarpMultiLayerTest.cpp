@@ -198,6 +198,75 @@ private Q_SLOTS:
                      qPrintable(QString("%1: red %2 -> %3").arg(f).arg(red(before)).arg(red(after))));
         }
     }
+
+    void testKnifeEdge()
+    {
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        auto runKnife = [&](bool canvasMirroredH, qreal stylusRotationDeg) -> QByteArray {
+            KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 128, 128, cs, "knife");
+            KisPaintLayerSP a = new KisPaintLayer(image, "a", OPACITY_OPAQUE_U8);
+            KisPaintLayerSP b = new KisPaintLayer(image, "b", OPACITY_OPAQUE_U8);
+            for (KisPaintLayerSP l : {a, b}) {
+                image->addNode(l);
+                l->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+                l->paintDevice()->fill(QRect(56, 20, 16, 88), KoColor(Qt::red, cs));
+            }
+            image->waitForDone();
+            const QByteArray before = bytes(a->paintDevice());
+
+            KisPaintOpSettingsSP settings = KisPaintOpRegistry::instance()->createSettings(
+                KoID("celwarpbrush"), KisGlobalResourcesInterface::instance());
+            if (!settings) return QByteArray();
+            settings->setProperty("CelWarp/mode", 6);      // Knife Edge
+            settings->setProperty("CelWarp/diameter", 80.0);
+            settings->setProperty("CelWarp/ratio", 0.05);
+            settings->setProperty("CelWarp/amount", 0.9);
+            settings->setProperty("CelWarp/spacing", 0.15);
+            settings->setProperty("PressureRotation", true);
+            settings->setProperty("RotationUseCurve", true);
+            settings->setProperty("RotationUseSameCurve", true);
+            settings->setProperty("RotationValue", 1.0);
+            settings->setProperty("RotationSensor", QStringLiteral("<!DOCTYPE params><params id=\"rotation\"/>"));
+
+            KisPaintOpPresetSP preset(new KisPaintOpPreset());
+            preset->setSettings(settings);
+            QScopedPointer<KoCanvasResourceProvider> manager(utils::createResourceManager(image, a, QString()));
+            KisResourcesSnapshotSP res =
+                new KisResourcesSnapshot(image, a, manager.data(), nullptr, {a, b}, preset);
+
+            auto *strategy = new FreehandStrokeStrategy(res, new KisFreehandStrokeInfo(), kundo2_noi18n("knife"));
+            KisStrokeId id = image->startStroke(strategy);
+            KisPaintInformation p0(QPointF(64, 64), 1.0, 0.0, 0.0, stylusRotationDeg);
+            KisPaintInformation p1(QPointF(84, 64), 1.0, 0.0, 0.0, stylusRotationDeg);
+            p0.setCanvasMirroredH(canvasMirroredH);
+            p1.setCanvasMirroredH(canvasMirroredH);
+            image->addJob(id, new FreehandStrokeStrategy::Data(0, p0, p1));
+            image->endStroke(id);
+            image->waitForDone();
+
+            const QByteArray after = bytes(a->paintDevice());
+            if (after == before || bytes(b->paintDevice()) != after) return QByteArray();
+            return after;
+        };
+
+        // 45-degree stylus rotation: normal vs horizontally mirrored view
+        const QByteArray normal = runKnife(false, 45.0);
+        const QByteArray mirrored = runKnife(true, 45.0);
+        QVERIFY(!normal.isEmpty());
+        QVERIFY(!mirrored.isEmpty());
+        QVERIFY2(normal != mirrored, "Knife Edge blade rotation must respect view horizontal mirroring");
+
+        // Verify the Blender Knife Edge preset loads if CELWARP_PRESETS is set
+        const QString dir = qEnvironmentVariable("CELWARP_PRESETS");
+        if (!dir.isEmpty()) {
+            const QString kpp = dir + "/v)_Cel_Warp_Blender_Knife_Edge.kpp";
+            if (QFile::exists(kpp)) {
+                KisPaintOpPresetSP preset(new KisPaintOpPreset(kpp));
+                QVERIFY2(preset->load(KisGlobalResourcesInterface::instance()), qPrintable(kpp));
+                QCOMPARE(preset->settings()->getInt("CelWarp/mode"), 6);
+            }
+        }
+    }
 };
 
 KISTEST_MAIN(KisCelWarpMultiLayerTest)
