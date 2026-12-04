@@ -211,6 +211,10 @@ public Q_SLOTS:
     void activateNextSiblingNode();
     void activatePreviousNode(bool siblingsOnly = false);
     void activatePreviousSiblingNode();
+    void activateNextNodeAndSelect();
+    void activatePreviousNodeAndSelect();
+    void activateNextNodeKeepSelection();
+    void activatePreviousNodeKeepSelection();
     void switchToPreviouslyActiveNode();
 
     /**
@@ -286,6 +290,16 @@ private:
                               KisNodeSP *newGroup,
                               KisNodeSP *newLastChild);
     void selectLayersImpl(const KoProperties &props, const KoProperties &invertedProps);
+
+    enum class NodeSelectionMode {
+        ReplaceSelection,
+        ExtendSelection,
+        KeepSelection
+    };
+
+    KisNodeSP findNextNode(KisNodeSP activeNode, bool siblingsOnly) const;
+    KisNodeSP findPreviousNode(KisNodeSP activeNode, bool siblingsOnly) const;
+    void navigateToNode(KisNodeSP targetNode, NodeSelectionMode mode);
 
     struct Private;
     Private * const m_d;

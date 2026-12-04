@@ -22,6 +22,7 @@ private Q_SLOTS:
     void testConvertCloneToSelectionMask();
 
     void testConvertBlurToSelectionMask();
+    void testNavigateLayerSelectionModes();
 };
 
 #endif /* __KIS_NODE_MANAGER_TEST_H */

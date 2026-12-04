@@ -2573,6 +2573,54 @@
       <isCheckable>false</isCheckable>
       <statusTip/>
     </Action>
+    <Action name="activateNextLayerAndSelect">
+      <icon>activate-next-layer</icon>
+      <text>Activate next layer and add to selection</text>
+      <whatsThis/>
+      <toolTip>Activate next layer and add to selection</toolTip>
+      <iconText>Activate next layer and add to selection</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="activatePreviousLayerAndSelect">
+      <icon>activate-previous-layer</icon>
+      <text>Activate previous layer and add to selection</text>
+      <whatsThis/>
+      <toolTip>Activate previous layer and add to selection</toolTip>
+      <iconText>Activate previous layer and add to selection</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="activateNextLayerKeepSelection">
+      <icon>activate-next-layer</icon>
+      <text>Activate next layer without changing selection</text>
+      <whatsThis/>
+      <toolTip>Activate next layer without changing selection</toolTip>
+      <iconText>Activate next layer without changing selection</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="activatePreviousLayerKeepSelection">
+      <icon>activate-previous-layer</icon>
+      <text>Activate previous layer without changing selection</text>
+      <whatsThis/>
+      <toolTip>Activate previous layer without changing selection</toolTip>
+      <iconText>Activate previous layer without changing selection</iconText>
+      <activationFlags>1000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut/>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
     <Action name="switchToPreviouslyActiveNode">
       <icon/>
       <text>Activate previously selected layer</text>

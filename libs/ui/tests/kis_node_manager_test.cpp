@@ -177,4 +177,68 @@ void KisNodeManagerTest::testConvertBlurToSelectionMask()
     testConvertToSelectionMask(false);
 }
 
+void KisNodeManagerTest::testNavigateLayerSelectionModes()
+{
+    NodeManagerTester t;
+
+    KisNodeSP root = t.image->root();
+    KisNodeSP layer1 = new KisPaintLayer(t.image, "nav1", OPACITY_OPAQUE_U8);
+    KisNodeSP layer2 = new KisPaintLayer(t.image, "nav2", OPACITY_OPAQUE_U8);
+    KisNodeSP layer3 = new KisPaintLayer(t.image, "nav3", OPACITY_OPAQUE_U8);
+    KisNodeSP layer4 = new KisPaintLayer(t.image, "nav4", OPACITY_OPAQUE_U8);
+    t.image->addNode(layer1, root, root->lastChild());
+    t.image->addNode(layer2, root, layer1);
+    t.image->addNode(layer3, root, layer2);
+    t.image->addNode(layer4, root, layer3);
+
+    t.nodeManager->slotNonUiActivatedNode(layer1);
+    t.nodeManager->slotSetSelectedNodes({layer1});
+    QCOMPARE(t.nodeManager->activeNode(), layer1);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 1);
+
+    // Shift + up: selects current (layer1) and layer above (layer2)
+    t.nodeManager->activateNextNodeAndSelect();
+    QCOMPARE(t.nodeManager->activeNode(), layer2);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 2);
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer1));
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer2));
+
+    // Shift + up again: adds layer3
+    t.nodeManager->activateNextNodeAndSelect();
+    QCOMPARE(t.nodeManager->activeNode(), layer3);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 3);
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer3));
+
+    // Shift + down: additive, keeps layer1, layer2, layer3 selected
+    t.nodeManager->activatePreviousNodeAndSelect();
+    QCOMPARE(t.nodeManager->activeNode(), layer2);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 3);
+
+    // Ctrl + up twice: moves active to layer4 without changing selection
+    t.nodeManager->activateNextNodeKeepSelection();
+    t.nodeManager->activateNextNodeKeepSelection();
+    QCOMPARE(t.nodeManager->activeNode(), layer4);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 3);
+    QVERIFY(!t.nodeManager->selectedNodes().contains(layer4));
+
+    // Normal down: deselects others and selects only layer3
+    t.nodeManager->activatePreviousNode();
+    QCOMPARE(t.nodeManager->activeNode(), layer3);
+    QCOMPARE(t.nodeManager->selectedNodes(), KisNodeList({layer3}));
+
+    // Ctrl + down twice: active moves to layer1, selection stays {layer3}
+    t.nodeManager->activatePreviousNodeKeepSelection();
+    t.nodeManager->activatePreviousNodeKeepSelection();
+    QCOMPARE(t.nodeManager->activeNode(), layer1);
+    QCOMPARE(t.nodeManager->selectedNodes(), KisNodeList({layer3}));
+
+    // Shift + up from unselected active (layer1): selects layer1 and layer2 while keeping layer3
+    t.nodeManager->activateNextNodeAndSelect();
+    QCOMPARE(t.nodeManager->activeNode(), layer2);
+    QCOMPARE(t.nodeManager->selectedNodes().size(), 3);
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer1));
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer2));
+    QVERIFY(t.nodeManager->selectedNodes().contains(layer3));
+}
+
 KISTEST_MAIN(KisNodeManagerTest)

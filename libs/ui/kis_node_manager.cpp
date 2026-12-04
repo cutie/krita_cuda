@@ -310,6 +310,18 @@ void KisNodeManager::setup(KisKActionCollection * actionCollection, KisActionMan
     action = actionManager->createAction("activatePreviousSiblingLayer");
     connect(action, SIGNAL(triggered()), this, SLOT(activatePreviousSiblingNode()));
 
+    action = actionManager->createAction("activateNextLayerAndSelect");
+    connect(action, SIGNAL(triggered()), this, SLOT(activateNextNodeAndSelect()));
+
+    action = actionManager->createAction("activatePreviousLayerAndSelect");
+    connect(action, SIGNAL(triggered()), this, SLOT(activatePreviousNodeAndSelect()));
+
+    action = actionManager->createAction("activateNextLayerKeepSelection");
+    connect(action, SIGNAL(triggered()), this, SLOT(activateNextNodeKeepSelection()));
+
+    action = actionManager->createAction("activatePreviousLayerKeepSelection");
+    connect(action, SIGNAL(triggered()), this, SLOT(activatePreviousNodeKeepSelection()));
+
     action = actionManager->createAction("switchToPreviouslyActiveNode");
     connect(action, SIGNAL(triggered()), this, SLOT(switchToPreviouslyActiveNode()));
 
@@ -1232,10 +1244,9 @@ void KisNodeManager::mirrorAllNodesY()
                Qt::Vertical, m_d->view->selection());
 }
 
-void KisNodeManager::activateNextNode(bool siblingsOnly)
+KisNodeSP KisNodeManager::findNextNode(KisNodeSP activeNode, bool siblingsOnly) const
 {
-    KisNodeSP activeNode = this->activeNode();
-    if (!activeNode) return;
+    if (!activeNode) return nullptr;
 
     KisNodeSP nextNode = activeNode->nextSibling();
 
@@ -1256,21 +1267,12 @@ void KisNodeManager::activateNextNode(bool siblingsOnly)
         nextNode = nextNode->nextSibling();
     }
 
-    // Select node, unless root..
-    if (nextNode && nextNode->parent()) {
-        slotNonUiActivatedNode(nextNode);
-    }
+    return nextNode;
 }
 
-void KisNodeManager::activateNextSiblingNode()
+KisNodeSP KisNodeManager::findPreviousNode(KisNodeSP activeNode, bool siblingsOnly) const
 {
-    activateNextNode(true);
-}
-
-void KisNodeManager::activatePreviousNode(bool siblingsOnly)
-{
-    KisNodeSP activeNode = this->activeNode();
-    if (!activeNode) return;
+    if (!activeNode) return nullptr;
 
     KisNodeSP nextNode = activeNode->prevSibling();
 
@@ -1291,15 +1293,107 @@ void KisNodeManager::activatePreviousNode(bool siblingsOnly)
         nextNode = nextNode->prevSibling();
     }
 
-    // Select node, unless root..
-    if (nextNode && nextNode->parent()) {
-        slotNonUiActivatedNode(nextNode);
+    return nextNode;
+}
+
+void KisNodeManager::navigateToNode(KisNodeSP targetNode, NodeSelectionMode mode)
+{
+    KisNodeSP prevActive = this->activeNode();
+    if (!prevActive) return;
+
+    const bool hasTarget = targetNode && targetNode->parent();
+
+    switch (mode) {
+    case NodeSelectionMode::ReplaceSelection:
+        if (hasTarget) {
+            slotNonUiActivatedNode(targetNode);
+            slotSetSelectedNodes({targetNode});
+        }
+        break;
+
+    case NodeSelectionMode::ExtendSelection: {
+        KisNodeList newSelection = this->selectedNodes();
+        if (!newSelection.contains(prevActive)) {
+            newSelection.append(prevActive);
+        }
+        if (hasTarget) {
+            if (!newSelection.contains(targetNode)) {
+                newSelection.append(targetNode);
+            }
+            slotNonUiActivatedNode(targetNode);
+        }
+        slotSetSelectedNodes(newSelection);
+        break;
     }
+
+    case NodeSelectionMode::KeepSelection:
+        if (hasTarget) {
+            KisNodeList prevSelection = this->selectedNodes();
+            slotNonUiActivatedNode(targetNode);
+            if (!prevSelection.isEmpty()) {
+                slotSetSelectedNodes(prevSelection);
+            }
+        }
+        break;
+    }
+}
+
+void KisNodeManager::activateNextNode(bool siblingsOnly)
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findNextNode(activeNode, siblingsOnly), NodeSelectionMode::ReplaceSelection);
+}
+
+void KisNodeManager::activateNextSiblingNode()
+{
+    activateNextNode(true);
+}
+
+void KisNodeManager::activatePreviousNode(bool siblingsOnly)
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findPreviousNode(activeNode, siblingsOnly), NodeSelectionMode::ReplaceSelection);
 }
 
 void KisNodeManager::activatePreviousSiblingNode()
 {
     activatePreviousNode(true);
+}
+
+void KisNodeManager::activateNextNodeAndSelect()
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findNextNode(activeNode, false), NodeSelectionMode::ExtendSelection);
+}
+
+void KisNodeManager::activatePreviousNodeAndSelect()
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findPreviousNode(activeNode, false), NodeSelectionMode::ExtendSelection);
+}
+
+void KisNodeManager::activateNextNodeKeepSelection()
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findNextNode(activeNode, false), NodeSelectionMode::KeepSelection);
+}
+
+void KisNodeManager::activatePreviousNodeKeepSelection()
+{
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    navigateToNode(findPreviousNode(activeNode, false), NodeSelectionMode::KeepSelection);
 }
 
 void KisNodeManager::switchToPreviouslyActiveNode()
