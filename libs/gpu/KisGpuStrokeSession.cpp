@@ -1586,7 +1586,7 @@ const KisGpuLayerMirror *KisGpuStrokeSession::validProjectionMirror(KisImageSP i
 
 KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
 {
-    if (id == COMPOSITE_OVER) return KisCuda::BlendOver;
+    if (id.isEmpty() || id == COMPOSITE_OVER) return KisCuda::BlendOver;
     if (id == COMPOSITE_ALPHA_DARKEN) return KisCuda::BlendAlphaDarken;
     if (id == COMPOSITE_ERASE) return KisCuda::BlendErase;
     if (id == COMPOSITE_GREATER) return KisCuda::BlendGreater;
