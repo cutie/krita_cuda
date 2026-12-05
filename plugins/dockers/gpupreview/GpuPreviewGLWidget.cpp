@@ -6,6 +6,7 @@
 #include <QMouseEvent>
 #include <QMatrix4x4>
 #include <QOpenGLContext>
+#include <QDebug>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
@@ -176,10 +177,10 @@ vec3 evalSplitPane(int pane, bool alt, vec2 uv) {
     return hueColorRgb(hsv.x, hsv.y);
 }
 
-// G'MIC `kuwahara 4` port: 4-quadrant min-variance edge-preserving filter
+// G'MIC `kuwahara 4` port: 4-quadrant min-variance edge-preserving filter (size=4 -> 3x3 quadrants, R=2)
 vec3 evalKuwahara4(vec2 uv) {
     vec2 px = 1.0 / max(uViewportSize, vec2(1.0));
-    const int R = 4;
+    const int R = 2;
     const float N = float((R + 1) * (R + 1));
     vec3 bestMean = texture(uBase, uv).rgb;
     float bestVar = 1e9;
@@ -210,46 +211,40 @@ vec3 evalKuwahara4(vec2 uv) {
     return overChecker(vec4(bestMean, texture(uBase, uv).a));
 }
 
-// G'MIC `fx_posterize` port: clean 6-level graphic posterization on smoothed RGB
+// G'MIC `fx_posterize 67.2,15.9,1,2,0,0,1,0,50,50` port:
+// strong pre-smoothing (67.2) + 2-level posterization ($4 = 2)
 vec3 evalPosterize(vec2 uv) {
-    vec4 s = texture(uWav0, uv);
-    const float levels = 6.0;
+    vec4 s = texture(uWav2, uv);
+    // 2 levels -> quantize to 2 bins (0.0, 0.5, 1.0 -> 2 intervals)
+    const float levels = 2.0;
     vec3 q = floor(s.rgb * levels + 0.5) / levels;
     return overChecker(vec4(clamp(q, 0.0, 1.0), s.a));
 }
 
-// G'MIC `fx_LCE 80,0.5` port: multi-scale local contrast enhancement
+// G'MIC `fx_LCE 80,0.5,1,1,0,0` port:
+// luminance-only local contrast enhancement (radius ~80, amount 0.5, channels=luminance)
 vec3 evalLocalContrastLce(vec2 uv) {
     vec4 base = texture(uBase, uv);
     vec3 low = texture(uWav3, uv).rgb;
-    vec3 mid = texture(uWav1, uv).rgb;
-    vec3 detail = (base.rgb - low) * 0.65 + (mid - low) * 0.35;
-    vec3 outRgb = clamp(base.rgb + detail * 0.85, 0.0, 1.0);
+    float yBase = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float yLow  = dot(low,      vec3(0.2126, 0.7152, 0.0722));
+    float yNew  = clamp(yBase + (yBase - yLow) * 0.5, 0.0, 1.0);
+    vec3 outRgb = (yBase > 1e-4) ? clamp(base.rgb * (yNew / yBase), 0.0, 1.0) : vec3(yNew);
     return overChecker(vec4(outRgb, base.a));
 }
 
-// G'MIC `cartoon (mid)` port: simplified wavelet color + crisp Sobel ink contours
+// G'MIC `cartoon 3,200,20,0,0,7,0,50,50` port:
+// smoothness=3, sharpening=200, threshold=20, thickness=0 (no ink outlines),
+// color=0 (no chroma boost), quantization=7
 vec3 evalCartoonMid(vec2 uv) {
-    vec2 px = 1.0 / max(uViewportSize, vec2(1.0));
     vec4 sm = texture(uWav1, uv);
+    vec3 coarse = texture(uWav2, uv).rgb;
+    // Unsharp mask on smoothed image (sharpening=200 -> moderate local edge crispness)
+    vec3 sharp = clamp(sm.rgb + (sm.rgb - coarse) * 1.0, 0.0, 1.0);
+    // 7-level quantization (matching quantization=7, thickness=0, color=0)
     const float levels = 7.0;
-    vec3 quant = floor(sm.rgb * levels + 0.5) / levels;
-
-    // 3x3 Sobel edge magnitude on smoothed luminance
-    float lTL = dot(texture(uWav0, uv + vec2(-px.x, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lTC = dot(texture(uWav0, uv + vec2(  0.0, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lTR = dot(texture(uWav0, uv + vec2( px.x, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lML = dot(texture(uWav0, uv + vec2(-px.x,   0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lMR = dot(texture(uWav0, uv + vec2( px.x,   0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lBL = dot(texture(uWav0, uv + vec2(-px.x,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lBC = dot(texture(uWav0, uv + vec2(  0.0,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-    float lBR = dot(texture(uWav0, uv + vec2( px.x,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
-
-    float gx = -lTL - 2.0 * lML - lBL + lTR + 2.0 * lMR + lBR;
-    float gy = -lTL - 2.0 * lTC - lTR + lBL + 2.0 * lBC + lBR;
-    float edge = smoothstep(0.14, 0.30, length(vec2(gx, gy)));
-    vec3 outRgb = mix(quant, vec3(0.05), edge);
-    return overChecker(vec4(outRgb, sm.a));
+    vec3 quant = floor(sharp * levels + 0.5) / levels;
+    return overChecker(vec4(clamp(quant, 0.0, 1.0), sm.a));
 }
 
 void main() {
@@ -735,17 +730,23 @@ void GpuPreviewGLWidget::buildShaders()
     m_tileProgram = std::make_unique<QOpenGLShaderProgram>();
     m_tileProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kTileVertSrc);
     m_tileProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kTileFragSrc);
-    m_tileProgram->link();
+    if (!m_tileProgram->link()) {
+        qWarning() << "[GpuPreview] tile shader link failed:" << m_tileProgram->log();
+    }
 
     m_waveletProgram = std::make_unique<QOpenGLShaderProgram>();
     m_waveletProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kWaveletVertSrc);
     m_waveletProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kWaveletFragSrc);
-    m_waveletProgram->link();
+    if (!m_waveletProgram->link()) {
+        qWarning() << "[GpuPreview] wavelet shader link failed:" << m_waveletProgram->log();
+    }
 
     m_filterProgram = std::make_unique<QOpenGLShaderProgram>();
     m_filterProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kFilterVertSrc);
     m_filterProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kFilterFragSrc);
-    m_filterProgram->link();
+    if (!m_filterProgram->link()) {
+        qWarning() << "[GpuPreview] filter shader link failed:" << m_filterProgram->log();
+    }
 }
 
 void GpuPreviewGLWidget::ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h,
@@ -787,6 +788,9 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     m_baseFbo->bind();
     glViewport(0, 0, fboW, fboH);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -862,13 +866,16 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
 
 void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
 {
-    // Run the 4-scale B3-spline à-trous decomposition at FULL preview resolution
-    // in half-float (GL_RGBA16F) with GL_NEAREST edge-clamped taps, matching
-    // G'MIC `split_details 5` and custompreview.py's `_atrous` (no 256px
-    // pre-downsample and no 8-bit quantization drift across 8 separable passes).
+    // Run 7 continuous B3-spline à-trous octaves (d = 1, 2, 4, 8, 16, 32, 64)
+    // at full preview resolution in GL_RGBA16F and capture every 2nd octave
+    // (0, 2, 4, 6 -> cumulative sigma ~1, 4.6, 18.5, 74 px) into m_wavFbo[0..3].
+    // This spans 64x in scale with zero à-trous ringing so all 4 ladder rungs
+    // are clearly distinct from fine detail to full base squint.
     const int wavW = fboW;
     const int wavH = fboH;
+    constexpr int kTotalScales = 7;
 
+    ensureFbo(m_wavSrcFbo, wavW, wavH, GL_RGBA16F);
     ensureFbo(m_wavTmpFbo, wavW, wavH, GL_RGBA16F);
     for (auto &fbo : m_wavFbo) {
         ensureFbo(fbo, wavW, wavH, GL_RGBA16F);
@@ -878,11 +885,19 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
     m_waveletProgram->setUniformValue("uTex", 0);
     m_vao.bind();
     glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, 0);
     glViewport(0, 0, wavW, wavH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
 
     GLuint srcTex = m_baseFbo->texture();
-    for (int scale = 0; scale < 4; ++scale) {
+    for (int scale = 0; scale < kTotalScales; ++scale) {
         const float d = float(1 << scale);
+        QOpenGLFramebufferObject *dstFbo =
+            ((scale % 2) == 0) ? m_wavFbo[scale / 2].get() : m_wavSrcFbo.get();
 
         // X pass -> m_wavTmpFbo
         m_wavTmpFbo->bind();
@@ -895,8 +910,8 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
         drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         m_wavTmpFbo->release();
 
-        // Y pass -> m_wavFbo[scale]
-        m_wavFbo[scale]->bind();
+        // Y pass -> dstFbo
+        dstFbo->bind();
         glBindTexture(GL_TEXTURE_2D, m_wavTmpFbo->texture());
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -904,9 +919,9 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         m_waveletProgram->setUniformValue("uStep", QVector2D(0.0f, d / float(wavH)));
         drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
-        m_wavFbo[scale]->release();
+        dstFbo->release();
 
-        srcTex = m_wavFbo[scale]->texture();
+        srcTex = dstFbo->texture();
     }
 
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -1035,9 +1050,21 @@ void GpuPreviewGLWidget::paintGL()
 
     // Pass 2: filter + composite to QOpenGLWidget default FBO
     glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
-    glViewport(drawX, drawY, drawW, drawH);
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
+
+    auto blitFboToDefault = [&](QOpenGLFramebufferObject *src, int dstX, int dstY, int dstW, int dstH) {
+        if (!src || !src->isValid()) return;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src->handle());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, defaultFramebufferObject());
+        glBlitFramebuffer(0, 0, src->width(), src->height(),
+                          dstX, dstY, dstX + dstW, dstY + dstH,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    };
 
     m_filterProgram->bind();
     m_filterProgram->setUniformValue("uBase", 0);
@@ -1045,26 +1072,141 @@ void GpuPreviewGLWidget::paintGL()
     m_filterProgram->setUniformValue("uWav1", 2);
     m_filterProgram->setUniformValue("uWav2", 3);
     m_filterProgram->setUniformValue("uWav3", 4);
-    m_filterProgram->setUniformValue("uMode", int(m_filter));
     m_filterProgram->setUniformValue("uGreyscale", m_greyscale ? 1 : 0);
     m_filterProgram->setUniformValue("uViewportSize", QVector2D(float(drawW), float(drawH)));
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_baseFbo->texture());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    auto bindTex2D = [&](GLenum unit, GLuint texId) {
+        glActiveTexture(unit);
+        glBindSampler(unit - GL_TEXTURE0, 0);
+        glBindTexture(GL_TEXTURE_2D, texId);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    };
 
-    if (filterNeedsWavelet()) {
-        for (int i = 0; i < 4; ++i) {
-            glActiveTexture(GL_TEXTURE1 + i);
-            glBindTexture(GL_TEXTURE_2D, m_wavFbo[i]->texture());
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        }
+    // Always bind valid textures to all 5 sampler units so the driver never sees
+    // an unbound sampler on m_filterProgram.
+    bindTex2D(GL_TEXTURE0, m_baseFbo->texture());
+    for (int i = 0; i < 4; ++i) {
+        const GLuint tex = (filterNeedsWavelet() && m_wavFbo[i] && m_wavFbo[i]->isValid())
+                               ? m_wavFbo[i]->texture()
+                               : m_baseFbo->texture();
+        bindTex2D(GL_TEXTURE1 + i, tex);
     }
 
     m_vao.bind();
-    drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    if (m_filter == GpuPreviewFilter::WaveletSheet) {
+        // Draw each of the 4 wavelet rungs into its own quadrant
+        // (TL=base/wav3, TR=coarse/wav2, BL=mid/wav1, BR=fine/wav0)
+        const int halfW = qMax(1, drawW / 2);
+        const int halfH = qMax(1, drawH / 2);
+        const int rightW = qMax(1, drawW - halfW);
+        const int topH = qMax(1, drawH - halfH);
+
+        if (!m_greyscale) {
+            m_vao.release();
+            m_filterProgram->release();
+            blitFboToDefault(m_wavFbo[3].get(), drawX,         drawY + halfH, halfW,  topH);
+            blitFboToDefault(m_wavFbo[2].get(), drawX + halfW, drawY + halfH, rightW, topH);
+            blitFboToDefault(m_wavFbo[1].get(), drawX,         drawY,         halfW,  halfH);
+            blitFboToDefault(m_wavFbo[0].get(), drawX + halfW, drawY,         rightW, halfH);
+            m_filterProgram->bind();
+            m_vao.bind();
+        } else {
+            m_filterProgram->setUniformValue("uMode", 0);
+            glViewport(drawX, drawY + halfH, halfW, topH);
+            bindTex2D(GL_TEXTURE0, m_wavFbo[3]->texture());
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+
+            glViewport(drawX + halfW, drawY + halfH, rightW, topH);
+            bindTex2D(GL_TEXTURE0, m_wavFbo[2]->texture());
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+
+            glViewport(drawX, drawY, halfW, halfH);
+            bindTex2D(GL_TEXTURE0, m_wavFbo[1]->texture());
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+
+            glViewport(drawX + halfW, drawY, rightW, halfH);
+            bindTex2D(GL_TEXTURE0, m_wavFbo[0]->texture());
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        }
+    } else if (m_filter == GpuPreviewFilter::FourSplitAltLadder) {
+        // 3x3 contact sheet:
+        // Row 0 (top):    Lab(L) [1], 1-Sat [2], Normal [0]   (from sharp m_baseFbo)
+        // Row 1 (mid):    HSV(H) [7], wav3  [0], wav2   [0]
+        // Row 2 (bottom): wav1   [0], wav0  [0], dark grey
+        const int colW[3] = {
+            qMax(1, drawW / 3),
+            qMax(1, drawW / 3),
+            qMax(1, drawW - 2 * (drawW / 3))
+        };
+        const int colX[3] = { drawX, drawX + colW[0], drawX + colW[0] + colW[1] };
+        const int rowH[3] = {
+            qMax(1, drawH - 2 * (drawH / 3)), // top row
+            qMax(1, drawH / 3),               // mid row
+            qMax(1, drawH / 3)                // bottom row
+        };
+        const int rowY[3] = {
+            drawY + rowH[2] + rowH[1], // top row (GL y=0 is bottom)
+            drawY + rowH[2],           // mid row
+            drawY                      // bottom row
+        };
+        const int splitModes[4] = {
+            int(GpuPreviewFilter::LabL),
+            int(GpuPreviewFilter::HsvS),
+            int(GpuPreviewFilter::Normal),
+            int(GpuPreviewFilter::HsvHColor),
+        };
+        bindTex2D(GL_TEXTURE0, m_baseFbo->texture());
+        for (int idx = 0; idx < 4; ++idx) {
+            const int r = idx / 3;
+            const int c = idx % 3;
+            glViewport(colX[c], rowY[r], colW[c], rowH[r]);
+            m_filterProgram->setUniformValue("uMode", splitModes[idx]);
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        }
+        if (!m_greyscale) {
+            m_vao.release();
+            m_filterProgram->release();
+            for (int k = 0; k < 4; ++k) {
+                const int idx = 4 + k;
+                const int r = idx / 3;
+                const int c = idx % 3;
+                blitFboToDefault(m_wavFbo[3 - k].get(), colX[c], rowY[r], colW[c], rowH[r]);
+            }
+            m_filterProgram->bind();
+            m_vao.bind();
+        } else {
+            m_filterProgram->setUniformValue("uMode", 0);
+            for (int k = 0; k < 4; ++k) {
+                const int idx = 4 + k;
+                const int r = idx / 3;
+                const int c = idx % 3;
+                glViewport(colX[c], rowY[r], colW[c], rowH[r]);
+                bindTex2D(GL_TEXTURE0, m_wavFbo[3 - k]->texture());
+                drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+        }
+    } else if (m_filter >= GpuPreviewFilter::WaveletBase && m_filter <= GpuPreviewFilter::WaveletFine) {
+        const int wavIdx = std::clamp(3 - (int(m_filter) - int(GpuPreviewFilter::WaveletBase)), 0, 3);
+        if (!m_greyscale) {
+            m_vao.release();
+            m_filterProgram->release();
+            blitFboToDefault(m_wavFbo[wavIdx].get(), drawX, drawY, drawW, drawH);
+            m_filterProgram->bind();
+            m_vao.bind();
+        } else {
+            glViewport(drawX, drawY, drawW, drawH);
+            m_filterProgram->setUniformValue("uMode", 0);
+            bindTex2D(GL_TEXTURE0, m_wavFbo[wavIdx]->texture());
+            drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        }
+    } else {
+        glViewport(drawX, drawY, drawW, drawH);
+        m_filterProgram->setUniformValue("uMode", int(m_filter));
+        drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    }
     m_vao.release();
 
     for (int i = 4; i >= 0; --i) {

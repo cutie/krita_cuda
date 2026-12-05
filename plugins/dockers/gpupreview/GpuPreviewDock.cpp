@@ -85,7 +85,7 @@ void GpuPreviewHistogramBar::paintEvent(QPaintEvent * /*event*/)
 // ---------------------------------------------------------------------------
 
 GpuPreviewDock::GpuPreviewDock(int slot)
-    : QDockWidget(slot == 1 ? i18n("GPU Preview") : i18n("GPU Preview %1", slot))
+    : QDockWidget(slot == 1 ? i18n("Preview") : i18n("Preview %1", slot))
     , m_slot(slot)
 {
     setObjectName(slot == 1

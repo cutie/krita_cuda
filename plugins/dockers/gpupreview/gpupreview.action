@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ActionCollection version="2" name="Krita">
     <Actions category="Preview">
-        <text>GPU Preview</text>
+        <text>Preview</text>
         <Action name="preview_refresh">
             <text>Refresh preview</text>
             <shortcut></shortcut>
