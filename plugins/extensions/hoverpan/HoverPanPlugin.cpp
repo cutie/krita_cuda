@@ -28,6 +28,7 @@ HoverPanPlugin::HoverPanPlugin(QObject *parent, const QVariantList &)
     m_action = createAction(QStringLiteral("hover_pan"));
     if (m_action) {
         m_action->setAutoRepeat(false);
+        connect(m_action, &KisAction::triggered, this, &HoverPanPlugin::startPanning);
     }
 
     m_panTimer.setInterval(8); // ~125 Hz smooth hover tracking
@@ -118,7 +119,7 @@ void HoverPanPlugin::slotPanTick()
 bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
 {
     const QEvent::Type t = event->type();
-    if (t != QEvent::KeyPress && t != QEvent::KeyRelease
+    if (t != QEvent::KeyPress && t != QEvent::KeyRelease && t != QEvent::ShortcutOverride
         && t != QEvent::WindowDeactivate && t != QEvent::FocusOut) {
         return false;
     }
@@ -132,17 +133,23 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
 
     // Block Ctrl while panning so Krita's built-in zoom doesn't trigger
     if (m_panning && ke->key() == Qt::Key_Control) {
+        if (t == QEvent::ShortcutOverride) event->accept();
         return true;
     }
 
-    if (t == QEvent::KeyPress) {
+    if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress) {
         if (m_releaseDebounce.isActive() && matchesShortcutKey(ke->key())) {
             m_releaseDebounce.stop();
+            if (t == QEvent::ShortcutOverride) event->accept();
             return true;
         }
-        if (!ke->isAutoRepeat() && !m_panning && matchesShortcutKey(ke->key())) {
+        if (t == QEvent::KeyPress && !ke->isAutoRepeat() && !m_panning && matchesShortcutKey(ke->key())) {
             startPanning();
             return m_panning;
+        }
+        if (m_panning && matchesShortcutKey(ke->key())) {
+            if (t == QEvent::ShortcutOverride) event->accept();
+            return true;
         }
     } else if (t == QEvent::KeyRelease) {
         if (m_panning && matchesShortcutKey(ke->key())) {
