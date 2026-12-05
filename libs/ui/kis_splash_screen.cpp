@@ -27,11 +27,6 @@
 #include <kconfig.h>
 #include <ksharedconfig.h>
 #include <kconfiggroup.h>
-#ifdef HAVE_KRITA_CUDA_CANVAS
-#include <KisCudaContext.h>
-#include <QLinearGradient>
-#include <QPainterPath>
-#endif
 
 #ifdef Q_OS_MACOS
 #include "libs/macosutils/KisMacosEntitlements.h"
@@ -49,13 +44,7 @@ static void addDropShadow(QWidget *widget)
 KisSplashScreen::KisSplashScreen(bool themed, QWidget *parent, Qt::WindowFlags f)
     : QWidget(parent, Qt::SplashScreen | Qt::FramelessWindowHint | f)
       , m_themed(themed)
-      , m_versionHtml(
-#ifdef HAVE_KRITA_CUDA_CANVAS
-            qApp->applicationVersion().toHtmlEscaped() + QStringLiteral(" · <span style=\"color:#76B900;font-weight:bold;\">CUDA GPU</span>")
-#else
-            qApp->applicationVersion().toHtmlEscaped()
-#endif
-        )
+      , m_versionHtml(qApp->applicationVersion().toHtmlEscaped())
 {
 
     setupUi(this);
@@ -136,81 +125,6 @@ void KisSplashScreen::updateSplashImage()
     const int pixelHeight = height * devicePixelRatioF();
     img = img.scaled(pixelWidth, pixelHeight, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
     img.setDevicePixelRatio(devicePixelRatioF());
-
-#ifdef HAVE_KRITA_CUDA_CANVAS
-    {
-        QPainter p(&img);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setRenderHint(QPainter::TextAntialiasing, true);
-
-        // Distinctive dark-emerald/cyan CUDA atmosphere tint so it stands out immediately from vanilla Krita Beta
-        // soft shade at the top (logo, loading text) and bottom (badge); the art stays untinted
-        QLinearGradient tint(0, 0, 0, height);
-        tint.setColorAt(0.0, QColor(4, 16, 22, 150));
-        tint.setColorAt(0.28, QColor(4, 16, 22, 0));
-        tint.setColorAt(0.75, QColor(4, 16, 22, 0));
-        tint.setColorAt(1.0, QColor(4, 16, 22, 140));
-        p.fillRect(0, 0, width, height, tint);
-
-        // Glowing NVIDIA-green -> Electric-cyan top & bottom accent bars
-        QLinearGradient barGrad(0, 0, width, 0);
-        barGrad.setColorAt(0.0, QColor(0x76, 0xB9, 0x00));
-        barGrad.setColorAt(0.5, QColor(0x00, 0xE5, 0xFF));
-        barGrad.setColorAt(1.0, QColor(0x76, 0xB9, 0x00));
-        p.fillRect(0, 0, width, 6, barGrad);
-        p.fillRect(0, height - 5, width, 5, barGrad);
-
-        // Build live GPU hardware label
-        QString gpuLine = QStringLiteral("CUDA GPU ACCELERATED");
-        KisCudaContext *ctx = KisCudaContext::instance();
-        if (ctx && ctx->isAvailable() && !ctx->devices().isEmpty()) {
-            const int n = ctx->deviceCount();
-            const QString devName = ctx->devices().first().name;
-            const double vramGiB = double(ctx->totalPooledVramBytes()) / (1024.0 * 1024.0 * 1024.0);
-            gpuLine = (n > 1)
-                ? QStringLiteral("%1x %2 · %3 GiB VRAM").arg(n).arg(devName).arg(vramGiB, 0, 'f', 0)
-                : QStringLiteral("%1 · %2 GiB VRAM").arg(devName).arg(vramGiB, 0, 'f', 0);
-        }
-
-        // Bottom-left unmistakable CUDA GPU badge pill
-        const int padX = 18;
-        const int padY = 18;
-        QFont titleFont = p.font();
-        titleFont.setBold(true);
-        titleFont.setPixelSize(qMax(15, int(height * 0.044)));
-        QFont subFont = p.font();
-        subFont.setBold(false);
-        subFont.setPixelSize(qMax(11, int(height * 0.026)));
-
-        QFontMetrics fmTitle(titleFont);
-        QFontMetrics fmSub(subFont);
-        const QString titleText = QStringLiteral("KRITA CUDA");
-        const int badgeW = qMax(fmTitle.horizontalAdvance(titleText), fmSub.horizontalAdvance(gpuLine)) + 34;
-        const int badgeH = fmTitle.height() + fmSub.height() + 20;
-        const QRectF badgeRect(padX, height - padY - badgeH, badgeW, badgeH);
-
-        QPainterPath pill;
-        pill.addRoundedRect(badgeRect, 10, 10);
-        p.fillPath(pill, QColor(6, 18, 20, 225));
-        p.setPen(QPen(QColor(0x76, 0xB9, 0x00, 240), 2.0));
-        p.drawPath(pill);
-
-        // Glowing green status dot + title + GPU info
-        p.setBrush(QColor(0x76, 0xB9, 0x00));
-        p.setPen(Qt::NoPen);
-        p.drawEllipse(QPointF(badgeRect.left() + 14, badgeRect.top() + 8 + fmTitle.ascent() * 0.65), 4.5, 4.5);
-
-        p.setFont(titleFont);
-        p.setPen(QColor(0x76, 0xB9, 0x00));
-        p.drawText(QRectF(badgeRect.left() + 25, badgeRect.top() + 8, badgeW - 30, fmTitle.height()),
-                   Qt::AlignLeft | Qt::AlignVCenter, titleText);
-
-        p.setFont(subFont);
-        p.setPen(QColor(0xC8, 0xF7, 0xFF));
-        p.drawText(QRectF(badgeRect.left() + 14, badgeRect.top() + 10 + fmTitle.height(), badgeW - 22, fmSub.height()),
-                   Qt::AlignLeft | Qt::AlignVCenter, gpuLine);
-    }
-#endif
 
     lblSplash->setPixmap(img);
 
