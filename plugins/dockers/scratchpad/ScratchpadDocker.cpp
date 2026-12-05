@@ -146,7 +146,7 @@ void ScratchpadDocker::setViewManager(KisViewManager *viewManager)
 {
     m_viewManager = viewManager;
     if (m_viewManager && !m_setupDone) {
-        m_pad->setupScratchPad(m_viewManager->canvasResourceProvider(), QColor(255, 255, 255));
+        m_pad->setupScratchPad(m_viewManager->canvasResourceProvider(), QColor(48, 48, 48));
         m_pad->setModeManually(true);
         m_pad->setModeType(m_baseMode);
         m_setupDone = true;

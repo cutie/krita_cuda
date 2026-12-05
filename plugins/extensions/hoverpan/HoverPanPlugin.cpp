@@ -82,6 +82,7 @@ bool HoverPanPlugin::cursorOverIgnoredWidget() const
 void HoverPanPlugin::startPanning()
 {
     if (m_panning) return;
+    if (qApp && qApp->property("gumdrops_anim_scrubbing").toBool()) return;
     if (!viewManager() || !viewManager()->canvasBase()) return;
     if (cursorOverIgnoredWidget()) return;
 
@@ -94,7 +95,9 @@ void HoverPanPlugin::startPanning()
 
     m_panning = true;
     m_zooming = false;
-    m_ctrlHeld = (QApplication::keyboardModifiers() & Qt::ControlModifier);
+    const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
+    m_ctrlHeld = bool(mods & Qt::ControlModifier);
+    m_shiftHeld = bool(mods & Qt::ShiftModifier);
     m_lastPos = QCursor::pos();
     m_panTimer.start();
 }
@@ -106,6 +109,7 @@ void HoverPanPlugin::slotStopPanning()
     m_panning = false;
     m_zooming = false;
     m_ctrlHeld = false;
+    m_shiftHeld = false;
     m_panTimer.stop();
 }
 
@@ -142,6 +146,38 @@ void HoverPanPlugin::slotPanTick()
         m_zooming = false;
     }
 
+    if (m_shiftHeld) {
+        if (auto *kcc = dynamic_cast<KisCanvasController *>(canvas->canvasController())) {
+            const QPoint delta = cur - m_lastPos;
+            if (!delta.isNull()) {
+                QWidget *cw = canvas->canvasWidget();
+                qreal deltaDeg = 0.0;
+                if (cw) {
+                    const QPoint center = cw->mapToGlobal(cw->rect().center());
+                    const QPointF v0(m_lastPos - center);
+                    const QPointF v1(cur - center);
+                    if (std::hypot(v0.x(), v0.y()) > 12.0 && std::hypot(v1.x(), v1.y()) > 12.0) {
+                        const double a0 = std::atan2(v0.y(), v0.x());
+                        const double a1 = std::atan2(v1.y(), v1.x());
+                        double d = (a1 - a0) * (180.0 / 3.14159265358979323846);
+                        while (d > 180.0) d -= 360.0;
+                        while (d < -180.0) d += 360.0;
+                        deltaDeg = d;
+                    } else {
+                        deltaDeg = delta.x() * 0.4;
+                    }
+                } else {
+                    deltaDeg = delta.x() * 0.4;
+                }
+                if (std::abs(deltaDeg) > 0.01) {
+                    kcc->rotateCanvas(deltaDeg);
+                }
+            }
+        }
+        m_lastPos = cur;
+        return;
+    }
+
     const QPoint delta = m_lastPos - cur;
     m_lastPos = cur;
     if (delta.isNull()) return;
@@ -159,6 +195,9 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
         && t != QEvent::WindowDeactivate && t != QEvent::FocusOut) {
         return false;
     }
+    if (qApp && qApp->property("gumdrops_anim_scrubbing").toBool()) {
+        return false;
+    }
 
     if (t == QEvent::WindowDeactivate || t == QEvent::FocusOut) {
         if (m_panning) slotStopPanning();
@@ -167,15 +206,16 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
 
     auto *ke = static_cast<QKeyEvent *>(event);
 
-    // Track Ctrl while panning for hover-zoom and block Krita's built-in Ctrl zoom
-    if (m_panning && ke->key() == Qt::Key_Control) {
-        if (t == QEvent::KeyPress || t == QEvent::ShortcutOverride) {
-            m_ctrlHeld = true;
-        } else if (t == QEvent::KeyRelease) {
-            m_ctrlHeld = false;
+    // Track Ctrl (hover-zoom) and Shift (hover-rotate) while panning.
+    // Always return false so KisInputManager never misses modifier KeyRelease events.
+    if (m_panning && (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)) {
+        const bool pressed = (t == QEvent::KeyPress || t == QEvent::ShortcutOverride);
+        if (ke->key() == Qt::Key_Control) {
+            m_ctrlHeld = pressed;
+        } else {
+            m_shiftHeld = pressed;
         }
-        if (t == QEvent::ShortcutOverride) event->accept();
-        return true;
+        return false;
     }
 
     if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress) {
@@ -195,7 +235,10 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
     } else if (t == QEvent::KeyRelease) {
         if (m_panning && matchesShortcutKey(ke->key())) {
             m_releaseDebounce.start();
-            return true;
+            // Do NOT consume KeyRelease: KisInputManager saw the initial ShortcutOverride
+            // for this key and must receive KeyRelease so KisShortcutMatcher::m_d->keys
+            // does not stay stuck with Key_D (which blocks subsequent wheel shortcuts).
+            return false;
         }
     }
 

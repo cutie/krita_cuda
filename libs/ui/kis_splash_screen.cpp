@@ -125,7 +125,6 @@ void KisSplashScreen::updateSplashImage()
     const int pixelHeight = height * devicePixelRatioF();
     img = img.scaled(pixelWidth, pixelHeight, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
     img.setDevicePixelRatio(devicePixelRatioF());
-
     lblSplash->setPixmap(img);
 
     // Align banner to top-left with margin.
@@ -281,10 +280,6 @@ KisSplashScreen::Source KisSplashScreen::getImageSource()
     QString resourcePath = QStringLiteral(":/splash/hd.jpg");
 #else
     QString resourcePath = QStringLiteral(":/splash/0.png");
-#ifdef HAVE_KRITA_CUDA_CANVAS
-    resourcePath = QStringLiteral(":/splash/cuda.jpg");
-    artistCredit.clear();
-#endif
     // TODO: Re-add the holiday splash...
 #if 0
     QDate currentDate = QDate::currentDate();

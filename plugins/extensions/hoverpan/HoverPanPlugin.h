@@ -33,6 +33,7 @@ private:
     QPointer<KisAction> m_action;
     bool m_panning = false;
     bool m_ctrlHeld = false;
+    bool m_shiftHeld = false;
     bool m_zooming = false;
     int m_zoomStartY = 0;
     qreal m_zoomStartLevel = 1.0;

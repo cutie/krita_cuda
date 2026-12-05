@@ -1,0 +1,9 @@
+{
+    "Id": "OkColorPicker",
+    "Type": "Service",
+    "X-KDE-Library": "kritaokcolorpicker",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Scripts">
+  <Actions category="OkColorPicker">
+    <text>OkColorPicker</text>
+
+    <Action name="ok_color_picker">
+      <icon></icon>
+      <text>OkColorPicker Popup</text>
+      <whatsThis>Show the OkColorPicker popup at the cursor</whatsThis>
+      <toolTip>Show OkColorPicker popup</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="ok_color_picker_toggle_ring">
+      <icon></icon>
+      <text>OkColorPicker Toggle Ring Mode</text>
+      <whatsThis>Toggle the picker ring between Hue and Lightness modes</whatsThis>
+      <toolTip>Toggle picker ring mode</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="ok_color_shop_stroke">
+      <icon></icon>
+      <text>Shop Last Stroke Colour</text>
+      <whatsThis>Open the picker on the stroke you just drew: it recolours live as you choose</whatsThis>
+      <toolTip>Re-pick the colour of the last stroke</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut>Shift+S</shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="toggle_overlay">
+      <icon></icon>
+      <text>Toggle Color Preview Overlay</text>
+      <whatsThis>Toggle the on-canvas color preview overlay</whatsThis>
+      <toolTip>Toggle color preview overlay</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut>Ctrl+Shift+O</shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+  </Actions>
+</ActionCollection>

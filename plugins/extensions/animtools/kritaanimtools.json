@@ -1,0 +1,9 @@
+{
+    "Id": "AnimTools",
+    "Type": "Service",
+    "X-KDE-Library": "kritaanimtools",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}

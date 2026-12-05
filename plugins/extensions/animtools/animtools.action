@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Scripts">
+  <Actions category="AnimTools">
+    <text>Anim Tools</text>
+
+    <Action name="anim_timeline_scrub"><text>Timeline Scrub</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_flip"><text>Flip Drawings (hold)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_play_pingpong"><text>Play Ping-Pong</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_play_reverse"><text>Play Reverse</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_onion_skins"><text>Cycle Onion Mode</text><shortcut>W, C</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_cycle_onion_prev"><text>Cycle Onion Mode (Previous)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_cycle_scrub_mode_next"><text>Cycle Scrub Mode (Next)</text><shortcut>W, S</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_cycle_scrub_mode_prev"><text>Cycle Scrub Mode (Previous)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_reset_start_end_frames"><text>Reset Start/End Frames</text><shortcut>W, B</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_set_clip_start"><text>Set Clip Range Start</text><shortcut>W, G</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_set_clip_end"><text>Set Clip Range End</text><shortcut>W, V</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_first_frame_toggle_locks"><text>First Frame + Toggle Clip Locks</text><shortcut>W, W</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_clip_range_lock"><text>Toggle Clip Range Lock</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_add_frame"><text>Add Blank Frame (auto-animate layer)</text><shortcut>W, A</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_duplicate_frame"><text>Create Duplicate Frame (animated layers only)</text><shortcut>W, D</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_frame_lock"><text>Lock/Unlock Layer Frames</text><shortcut>W, T</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_timeline_ruler"><text>Toggle Timeline Ruler</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_scrub_step_back"><text>Scrub: Step Frame Back</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_scrub_step_forward"><text>Scrub: Step Frame Forward</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_1"><text>Go to Keyframe 1</text><shortcut>W, 1</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_2"><text>Go to Keyframe 2</text><shortcut>W, 2</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_3"><text>Go to Keyframe 3</text><shortcut>W, 3</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_4"><text>Go to Keyframe 4</text><shortcut>W, 4</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_5"><text>Go to Keyframe 5</text><shortcut>W, 5</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_6"><text>Go to Keyframe 6</text><shortcut>W, 6</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_7"><text>Go to Keyframe 7</text><shortcut>W, 7</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_8"><text>Go to Keyframe 8</text><shortcut>W, 8</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_go_to_keyframe_9"><text>Go to Keyframe 9</text><shortcut>W, 9</shortcut><isCheckable>false</isCheckable></Action>
+  </Actions>
+</ActionCollection>

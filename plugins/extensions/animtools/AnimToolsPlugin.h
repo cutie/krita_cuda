@@ -1,0 +1,58 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef ANIM_TOOLS_PLUGIN_H
+#define ANIM_TOOLS_PLUGIN_H
+
+#include <QSet>
+#include <QUuid>
+#include <QVariantList>
+#include <KisActionPlugin.h>
+#include <kis_node.h>
+#include <kis_types.h>
+
+class AnimScrubber;
+class AnimTimelineRuler;
+
+class AnimToolsPlugin : public KisActionPlugin
+{
+    Q_OBJECT
+public:
+    AnimToolsPlugin(QObject *parent, const QVariantList &);
+    ~AnimToolsPlugin() override;
+
+private Q_SLOTS:
+    void slotViewChanged();
+    void slotActiveNodeChanged(KisNodeSP node);
+
+    void slotCycleScrubNext();
+    void slotCycleScrubPrev();
+    void slotToggleOnion();
+    void slotToggleReversePlay();
+    void slotTogglePingPongPlay();
+    void slotResetStartEnd();
+    void slotSetClipStart();
+    void slotSetClipEnd();
+    void slotFirstFrameToggleLocks();
+    void slotToggleClipLock();
+    void slotAddFrame();
+    void slotDuplicateFrame();
+    void slotToggleFrameLock();
+    void slotToggleRuler();
+    void slotStepBack();
+    void slotStepForward();
+
+private:
+    void jumpToKeyframeIndex(int oneBasedIndex);
+    void applyFrameLockState(KisNodeSP node);
+
+    AnimScrubber *m_scrubber = nullptr;
+    AnimTimelineRuler *m_ruler = nullptr;
+
+    QSet<QUuid> m_lockedLayers;
+    bool m_hasSavedClipRange = false;
+    int m_savedClipStart = 0;
+    int m_savedClipEnd = 0;
+};
+
+#endif // ANIM_TOOLS_PLUGIN_H

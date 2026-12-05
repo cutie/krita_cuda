@@ -19,6 +19,8 @@ add_subdirectory( samplescreencolor )
 add_subdirectory( dbexplorer )
 add_subdirectory( peek )
 add_subdirectory( hoverpan )
+add_subdirectory( okcolorpicker )
+add_subdirectory( animtools )
 
 if (ANDROID)
     add_subdirectory( spensettings )
