@@ -41,6 +41,10 @@ enum class GpuPreviewFilter {
     Distance2,
     Distance3,
     Distance4,
+    Kuwahara4,
+    Posterize,
+    LocalContrastLce,
+    CartoonMid,
     Count
 };
 
@@ -116,7 +120,8 @@ private:
     float distanceScaleForFilter() const;
     bool filterNeedsWavelet() const;
 
-    void ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h);
+    void ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h,
+                   GLenum internalFormat = GL_RGBA8);
     void buildShaders();
     void renderTilesToBaseFbo(const QRectF &viewRect, bool mirrored, int fboW, int fboH);
     void runWaveletPasses(int fboW, int fboH);
@@ -145,6 +150,7 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> m_waveletProgram;
 
     std::unique_ptr<QOpenGLFramebufferObject> m_baseFbo;
+    std::unique_ptr<QOpenGLFramebufferObject> m_wavSrcFbo;
     std::unique_ptr<QOpenGLFramebufferObject> m_wavTmpFbo;
     std::unique_ptr<QOpenGLFramebufferObject> m_wavFbo[4]; // cur_1..cur_4
     std::unique_ptr<QOpenGLFramebufferObject> m_histFbo;   // 64x64 downsampled

@@ -69,7 +69,8 @@ void main() {
     vec4 c2 = texture(uTex, vTex);
     vec4 c3 = texture(uTex, clamp(vTex + 1.0 * uStep, vec2(0.0), vec2(1.0)));
     vec4 c4 = texture(uTex, clamp(vTex + 2.0 * uStep, vec2(0.0), vec2(1.0)));
-    fragColor = (c0 + 4.0 * c1 + 6.0 * c2 + 4.0 * c3 + c4) * (1.0 / 16.0);
+    vec3 rgb = (c0.rgb + 4.0 * c1.rgb + 6.0 * c2.rgb + 4.0 * c3.rgb + c4.rgb) * (1.0 / 16.0);
+    fragColor = vec4(rgb, c2.a);
 }
 )GLSL";
 
@@ -175,6 +176,82 @@ vec3 evalSplitPane(int pane, bool alt, vec2 uv) {
     return hueColorRgb(hsv.x, hsv.y);
 }
 
+// G'MIC `kuwahara 4` port: 4-quadrant min-variance edge-preserving filter
+vec3 evalKuwahara4(vec2 uv) {
+    vec2 px = 1.0 / max(uViewportSize, vec2(1.0));
+    const int R = 4;
+    const float N = float((R + 1) * (R + 1));
+    vec3 bestMean = texture(uBase, uv).rgb;
+    float bestVar = 1e9;
+
+    for (int q = 0; q < 4; ++q) {
+        int x0 = (q == 0 || q == 2) ? -R : 0;
+        int x1 = (q == 0 || q == 2) ? 0  : R;
+        int y0 = (q == 0 || q == 1) ? -R : 0;
+        int y1 = (q == 0 || q == 1) ? 0  : R;
+
+        vec3 sum = vec3(0.0);
+        vec3 sum2 = vec3(0.0);
+        for (int dy = y0; dy <= y1; ++dy) {
+            for (int dx = x0; dx <= x1; ++dx) {
+                vec3 c = texture(uBase, clamp(uv + vec2(float(dx), float(dy)) * px, vec2(0.0), vec2(1.0))).rgb;
+                sum += c;
+                sum2 += c * c;
+            }
+        }
+        vec3 mean = sum / N;
+        vec3 var3 = max(sum2 / N - mean * mean, vec3(0.0));
+        float v = var3.r + var3.g + var3.b;
+        if (v < bestVar) {
+            bestVar = v;
+            bestMean = mean;
+        }
+    }
+    return overChecker(vec4(bestMean, texture(uBase, uv).a));
+}
+
+// G'MIC `fx_posterize` port: clean 6-level graphic posterization on smoothed RGB
+vec3 evalPosterize(vec2 uv) {
+    vec4 s = texture(uWav0, uv);
+    const float levels = 6.0;
+    vec3 q = floor(s.rgb * levels + 0.5) / levels;
+    return overChecker(vec4(clamp(q, 0.0, 1.0), s.a));
+}
+
+// G'MIC `fx_LCE 80,0.5` port: multi-scale local contrast enhancement
+vec3 evalLocalContrastLce(vec2 uv) {
+    vec4 base = texture(uBase, uv);
+    vec3 low = texture(uWav3, uv).rgb;
+    vec3 mid = texture(uWav1, uv).rgb;
+    vec3 detail = (base.rgb - low) * 0.65 + (mid - low) * 0.35;
+    vec3 outRgb = clamp(base.rgb + detail * 0.85, 0.0, 1.0);
+    return overChecker(vec4(outRgb, base.a));
+}
+
+// G'MIC `cartoon (mid)` port: simplified wavelet color + crisp Sobel ink contours
+vec3 evalCartoonMid(vec2 uv) {
+    vec2 px = 1.0 / max(uViewportSize, vec2(1.0));
+    vec4 sm = texture(uWav1, uv);
+    const float levels = 7.0;
+    vec3 quant = floor(sm.rgb * levels + 0.5) / levels;
+
+    // 3x3 Sobel edge magnitude on smoothed luminance
+    float lTL = dot(texture(uWav0, uv + vec2(-px.x, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lTC = dot(texture(uWav0, uv + vec2(  0.0, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lTR = dot(texture(uWav0, uv + vec2( px.x, -px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lML = dot(texture(uWav0, uv + vec2(-px.x,   0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lMR = dot(texture(uWav0, uv + vec2( px.x,   0.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lBL = dot(texture(uWav0, uv + vec2(-px.x,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lBC = dot(texture(uWav0, uv + vec2(  0.0,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float lBR = dot(texture(uWav0, uv + vec2( px.x,  px.y)).rgb, vec3(0.2126, 0.7152, 0.0722));
+
+    float gx = -lTL - 2.0 * lML - lBL + lTR + 2.0 * lMR + lBR;
+    float gy = -lTL - 2.0 * lTC - lTR + lBL + 2.0 * lBC + lBR;
+    float edge = smoothstep(0.14, 0.30, length(vec2(gx, gy)));
+    vec3 outRgb = mix(quant, vec3(0.05), edge);
+    return overChecker(vec4(outRgb, sm.a));
+}
+
 void main() {
     vec3 rgb = vec3(0.0);
 
@@ -260,6 +337,14 @@ void main() {
         rgb = overChecker(texture(uWav1, vTex));
     } else if (uMode == 16) {
         rgb = overChecker(texture(uWav0, vTex));
+    } else if (uMode == 21) {
+        rgb = evalKuwahara4(vTex);
+    } else if (uMode == 22) {
+        rgb = evalPosterize(vTex);
+    } else if (uMode == 23) {
+        rgb = evalLocalContrastLce(vTex);
+    } else if (uMode == 24) {
+        rgb = evalCartoonMid(vTex);
     }
 
     if (uGreyscale != 0) {
@@ -298,6 +383,10 @@ constexpr FilterEntry kFilters[] = {
     { GpuPreviewFilter::Distance2,          "Distance 2 - across the room" },
     { GpuPreviewFilter::Distance3,          "Distance 3 - phone" },
     { GpuPreviewFilter::Distance4,          "Distance 4 - thumbnail" },
+    { GpuPreviewFilter::Kuwahara4,          "Kuwahara 4" },
+    { GpuPreviewFilter::Posterize,          "Posterize" },
+    { GpuPreviewFilter::LocalContrastLce,   "Local contrast [LCE]" },
+    { GpuPreviewFilter::CartoonMid,         "Cartoon (mid)" },
 };
 
 } // namespace
@@ -341,6 +430,7 @@ GpuPreviewGLWidget::~GpuPreviewGLWidget()
     if (m_glInitialized && context()) {
         makeCurrent();
         m_baseFbo.reset();
+        m_wavSrcFbo.reset();
         m_wavTmpFbo.reset();
         for (auto &fbo : m_wavFbo) {
             fbo.reset();
@@ -593,6 +683,9 @@ bool GpuPreviewGLWidget::filterNeedsWavelet() const
     case GpuPreviewFilter::WaveletCoarse:
     case GpuPreviewFilter::WaveletMid:
     case GpuPreviewFilter::WaveletFine:
+    case GpuPreviewFilter::Posterize:
+    case GpuPreviewFilter::LocalContrastLce:
+    case GpuPreviewFilter::CartoonMid:
         return true;
     default:
         return false;
@@ -641,15 +734,17 @@ void GpuPreviewGLWidget::buildShaders()
     m_filterProgram->link();
 }
 
-void GpuPreviewGLWidget::ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h)
+void GpuPreviewGLWidget::ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h,
+                                   GLenum internalFormat)
 {
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    if (fbo && fbo->width() == w && fbo->height() == h) {
+    if (fbo && fbo->width() == w && fbo->height() == h
+        && fbo->format().internalTextureFormat() == internalFormat) {
         return;
     }
     QOpenGLFramebufferObjectFormat fmt;
-    fmt.setInternalTextureFormat(GL_RGBA8);
+    fmt.setInternalTextureFormat(internalFormat);
     fmt.setTextureTarget(GL_TEXTURE_2D);
     fbo = std::make_unique<QOpenGLFramebufferObject>(QSize(w, h), fmt);
 }
@@ -751,16 +846,23 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
 
 void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
 {
-    ensureFbo(m_wavTmpFbo, fboW, fboH);
+    // Run the 4-scale B3-spline à-trous decomposition at FULL preview resolution
+    // in half-float (GL_RGBA16F) with GL_NEAREST edge-clamped taps, matching
+    // G'MIC `split_details 5` and custompreview.py's `_atrous` (no 256px
+    // pre-downsample and no 8-bit quantization drift across 8 separable passes).
+    const int wavW = fboW;
+    const int wavH = fboH;
+
+    ensureFbo(m_wavTmpFbo, wavW, wavH, GL_RGBA16F);
     for (auto &fbo : m_wavFbo) {
-        ensureFbo(fbo, fboW, fboH);
+        ensureFbo(fbo, wavW, wavH, GL_RGBA16F);
     }
 
     m_waveletProgram->bind();
     m_waveletProgram->setUniformValue("uTex", 0);
     m_vao.bind();
     glActiveTexture(GL_TEXTURE0);
-    glViewport(0, 0, fboW, fboH);
+    glViewport(0, 0, wavW, wavH);
 
     GLuint srcTex = m_baseFbo->texture();
     for (int scale = 0; scale < 4; ++scale) {
@@ -769,18 +871,22 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
         // X pass -> m_wavTmpFbo
         m_wavTmpFbo->bind();
         glBindTexture(GL_TEXTURE_2D, srcTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        m_waveletProgram->setUniformValue("uStep", QVector2D(d / float(fboW), 0.0f));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        m_waveletProgram->setUniformValue("uStep", QVector2D(d / float(wavW), 0.0f));
         drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         m_wavTmpFbo->release();
 
         // Y pass -> m_wavFbo[scale]
         m_wavFbo[scale]->bind();
         glBindTexture(GL_TEXTURE_2D, m_wavTmpFbo->texture());
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        m_waveletProgram->setUniformValue("uStep", QVector2D(0.0f, d / float(fboH)));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        m_waveletProgram->setUniformValue("uStep", QVector2D(0.0f, d / float(wavH)));
         drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         m_wavFbo[scale]->release();
 
