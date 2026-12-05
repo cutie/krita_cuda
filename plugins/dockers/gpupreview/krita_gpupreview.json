@@ -1,0 +1,9 @@
+{
+    "Id": "GPU Preview Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritagpupreview",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}

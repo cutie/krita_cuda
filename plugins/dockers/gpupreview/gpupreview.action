@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Krita">
+    <Actions category="Preview">
+        <text>GPU Preview</text>
+        <Action name="preview_refresh">
+            <text>Refresh preview</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="preview_flip">
+            <text>Flip preview</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="preview_next_filter">
+            <text>Next filter preview</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="preview_prev_filter">
+            <text>Prev filter preview</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="preview_lock">
+            <text>Lock preview</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+    </Actions>
+</ActionCollection>

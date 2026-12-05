@@ -1,0 +1,953 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "GpuPreviewGLWidget.h"
+
+#include <QMouseEvent>
+#include <QMatrix4x4>
+#include <QOpenGLContext>
+#include <QtMath>
+#include <algorithm>
+#include <cmath>
+
+#include <KoCanvasController.h>
+#include <KisDocument.h>
+#include <KisView.h>
+#include <kis_coordinates_converter.h>
+#include <kis_display_color_converter.h>
+#include <kis_image.h>
+#include <opengl/kis_opengl_canvas2.h>
+#include <opengl/kis_opengl_image_textures.h>
+#include <opengl/kis_texture_tile.h>
+
+namespace {
+
+// Pass 1: blit KisTextureTile directly into our compact preview FBO
+const char *kTileVertSrc = R"GLSL(
+#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aTex;
+uniform mat4 uMvp;
+out vec2 vTex;
+void main() {
+    gl_Position = uMvp * vec4(aPos, 0.0, 1.0);
+    vTex = aTex;
+}
+)GLSL";
+
+const char *kTileFragSrc = R"GLSL(
+#version 330 core
+in vec2 vTex;
+uniform sampler2D uTex;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(uTex, vTex);
+}
+)GLSL";
+
+// Separable 5-tap B3-spline à-trous wavelet pass: (1, 4, 6, 4, 1) / 16
+const char *kWaveletVertSrc = R"GLSL(
+#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aTex;
+out vec2 vTex;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vTex = aTex;
+}
+)GLSL";
+
+const char *kWaveletFragSrc = R"GLSL(
+#version 330 core
+in vec2 vTex;
+uniform sampler2D uTex;
+uniform vec2 uStep; // (d / width, 0) for X pass, (0, d / height) for Y pass
+out vec4 fragColor;
+void main() {
+    vec4 c0 = texture(uTex, clamp(vTex - 2.0 * uStep, vec2(0.0), vec2(1.0)));
+    vec4 c1 = texture(uTex, clamp(vTex - 1.0 * uStep, vec2(0.0), vec2(1.0)));
+    vec4 c2 = texture(uTex, vTex);
+    vec4 c3 = texture(uTex, clamp(vTex + 1.0 * uStep, vec2(0.0), vec2(1.0)));
+    vec4 c4 = texture(uTex, clamp(vTex + 2.0 * uStep, vec2(0.0), vec2(1.0)));
+    fragColor = (c0 + 4.0 * c1 + 6.0 * c2 + 4.0 * c3 + c4) * (1.0 / 16.0);
+}
+)GLSL";
+
+// Pass 2: all built-in channel isolations, contact sheets, and checkerboard backdrop
+const char *kFilterVertSrc = R"GLSL(
+#version 330 core
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aTex;
+out vec2 vTex;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vTex = aTex;
+}
+)GLSL";
+
+const char *kFilterFragSrc = R"GLSL(
+#version 330 core
+in vec2 vTex;
+uniform sampler2D uBase;
+uniform sampler2D uWav0; // cur_1 (fine)
+uniform sampler2D uWav1; // cur_2 (mid)
+uniform sampler2D uWav2; // cur_3 (coarse)
+uniform sampler2D uWav3; // cur_4 (base)
+uniform int uMode;       // GpuPreviewFilter int value
+uniform int uGreyscale;
+uniform vec2 uViewportSize;
+out vec4 fragColor;
+
+vec3 rgbToHsv(vec3 c) {
+    float maxv = max(max(c.r, c.g), c.b);
+    float minv = min(min(c.r, c.g), c.b);
+    float delta = maxv - minv;
+    float h = 0.0;
+    if (delta > 1e-6) {
+        if (maxv == c.r) {
+            h = mod((c.g - c.b) / delta, 6.0);
+        } else if (maxv == c.g) {
+            h = (c.b - c.r) / delta + 2.0;
+        } else {
+            h = (c.r - c.g) / delta + 4.0;
+        }
+        h *= 60.0;
+        if (h < 0.0) h += 360.0;
+    }
+    float s = (maxv > 1e-6) ? (delta / maxv) : 0.0;
+    return vec3(h, s, maxv);
+}
+
+vec3 hueColorRgb(float hDeg, float s) {
+    if (s < 0.02) {
+        return vec3(128.0 / 255.0);
+    }
+    float hp = hDeg / 60.0;
+    float i = floor(hp);
+    float f = hp - i;
+    int sector = int(mod(i, 6.0));
+    float q = 1.0 - f;
+    float t = f;
+    if (sector == 0) return vec3(1.0, t, 0.0);
+    if (sector == 1) return vec3(q, 1.0, 0.0);
+    if (sector == 2) return vec3(0.0, 1.0, t);
+    if (sector == 3) return vec3(0.0, q, 1.0);
+    if (sector == 4) return vec3(t, 0.0, 1.0);
+    return vec3(1.0, 0.0, q);
+}
+
+float srgbToLin(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float labL(vec4 rgba) {
+    // Alpha composited over white, matching custompreview.py _lab_l
+    vec3 rgb = rgba.rgb * rgba.a + vec3(1.0 - rgba.a);
+    vec3 lin = vec3(srgbToLin(rgb.r), srgbToLin(rgb.g), srgbToLin(rgb.b));
+    float y = lin.r * 0.2126 + lin.g * 0.7152 + lin.b * 0.0722;
+    const float eps = 216.0 / 24389.0; // (6/29)^3
+    const float k = 24389.0 / 27.0;
+    float fy = (y > eps) ? pow(y, 1.0 / 3.0) : (y * (k / 116.0) + 4.0 / 29.0);
+    float lstar = 116.0 * fy - 16.0;
+    return clamp(lstar / 100.0, 0.0, 1.0);
+}
+
+vec3 overChecker(vec4 c) {
+    vec2 cell = floor(gl_FragCoord.xy / 8.0);
+    float chk = mod(cell.x + cell.y, 2.0);
+    vec3 bg = mix(vec3(0.24), vec3(0.32), chk);
+    return mix(bg, c.rgb, c.a);
+}
+
+vec3 evalSplitPane(int pane, bool alt, vec2 uv) {
+    vec4 rgba = texture(uBase, uv);
+    if (pane == 0) {
+        return vec3(labL(rgba));
+    }
+    vec3 hsv = rgbToHsv(rgba.rgb);
+    if (pane == 1) {
+        float sat = alt ? (1.0 - hsv.y) : hsv.y;
+        return vec3(clamp(sat, 0.0, 1.0));
+    }
+    if (pane == 2) {
+        return alt ? overChecker(rgba) : vec3(clamp(hsv.x / 360.0, 0.0, 1.0));
+    }
+    return hueColorRgb(hsv.x, hsv.y);
+}
+
+void main() {
+    vec3 rgb = vec3(0.0);
+
+    // Filter mode enum values must match GpuPreviewFilter
+    if (uMode == 0 || (uMode >= 17 && uMode <= 20)) {
+        // Normal or Distance 1..4 (already scaled in uBase)
+        rgb = overChecker(texture(uBase, vTex));
+    } else if (uMode == 1) {
+        // Lab(L)
+        rgb = vec3(labL(texture(uBase, vTex)));
+    } else if (uMode == 2) {
+        // HSV(S) (inverted 1 - S, matching custompreview.py)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(clamp(1.0 - hsv.y, 0.0, 1.0));
+    } else if (uMode == 3) {
+        // HSV(V)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(hsv.z);
+    } else if (uMode == 4) {
+        // HSV(H)(1)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(fract((hsv.x * 1.9225) / 255.0));
+    } else if (uMode == 5) {
+        // HSV(H)(2)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(fract((hsv.x * 2.845) / 255.0));
+    } else if (uMode == 6) {
+        // HSV(H)(3)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(fract((hsv.x * 0.71125) / 255.0));
+    } else if (uMode == 7) {
+        // HSV(H) color
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = hueColorRgb(hsv.x, hsv.y);
+    } else if (uMode == 8 || uMode == 9) {
+        // 4-split (8) or 4-split alt (9): 2x2 contact sheet (top-to-bottom)
+        bool alt = (uMode == 9);
+        float topDownY = 1.0 - vTex.y;
+        int col = (vTex.x >= 0.5) ? 1 : 0;
+        int row = (topDownY >= 0.5) ? 1 : 0;
+        vec2 cellUv = vec2(fract(vTex.x * 2.0), 1.0 - fract(topDownY * 2.0));
+        rgb = evalSplitPane(row * 2 + col, alt, cellUv);
+    } else if (uMode == 10) {
+        // 4-split (alt) + ladder: 3x3 contact sheet
+        float topDownY = 1.0 - vTex.y;
+        int col = clamp(int(floor(vTex.x * 3.0)), 0, 2);
+        int row = clamp(int(floor(topDownY * 3.0)), 0, 2);
+        int idx = row * 3 + col;
+        vec2 cellUv = vec2(fract(vTex.x * 3.0), 1.0 - fract(topDownY * 3.0));
+        if (idx < 4) {
+            rgb = evalSplitPane(idx, true, cellUv);
+        } else if (idx == 4) {
+            rgb = overChecker(texture(uWav3, cellUv));
+        } else if (idx == 5) {
+            rgb = overChecker(texture(uWav2, cellUv));
+        } else if (idx == 6) {
+            rgb = overChecker(texture(uWav1, cellUv));
+        } else if (idx == 7) {
+            rgb = overChecker(texture(uWav0, cellUv));
+        } else {
+            rgb = vec3(32.0 / 255.0);
+        }
+    } else if (uMode == 11) {
+        // NTSC
+        vec3 c = texture(uBase, vTex).rgb;
+        rgb = vec3(dot(c, vec3(0.2126, 0.7152, 0.0722)));
+    } else if (uMode == 12) {
+        // Wavelet ladder - all four (2x2: base, coarse, mid, fine)
+        float topDownY = 1.0 - vTex.y;
+        int col = (vTex.x >= 0.5) ? 1 : 0;
+        int row = (topDownY >= 0.5) ? 1 : 0;
+        int idx = row * 2 + col;
+        vec2 cellUv = vec2(fract(vTex.x * 2.0), 1.0 - fract(topDownY * 2.0));
+        if (idx == 0) rgb = overChecker(texture(uWav3, cellUv));
+        else if (idx == 1) rgb = overChecker(texture(uWav2, cellUv));
+        else if (idx == 2) rgb = overChecker(texture(uWav1, cellUv));
+        else rgb = overChecker(texture(uWav0, cellUv));
+    } else if (uMode == 13) {
+        rgb = overChecker(texture(uWav3, vTex));
+    } else if (uMode == 14) {
+        rgb = overChecker(texture(uWav2, vTex));
+    } else if (uMode == 15) {
+        rgb = overChecker(texture(uWav1, vTex));
+    } else if (uMode == 16) {
+        rgb = overChecker(texture(uWav0, vTex));
+    }
+
+    if (uGreyscale != 0) {
+        float l = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = vec3(l);
+    }
+
+    fragColor = vec4(rgb, 1.0);
+}
+)GLSL";
+
+struct FilterEntry {
+    GpuPreviewFilter id;
+    const char *name;
+};
+
+constexpr FilterEntry kFilters[] = {
+    { GpuPreviewFilter::Normal,             "Normal" },
+    { GpuPreviewFilter::LabL,               "Lab(L)" },
+    { GpuPreviewFilter::HsvS,               "HSV(S)" },
+    { GpuPreviewFilter::HsvV,               "HSV(V)" },
+    { GpuPreviewFilter::HsvH1,              "HSV(H)(1)" },
+    { GpuPreviewFilter::HsvH2,              "HSV(H)(2)" },
+    { GpuPreviewFilter::HsvH3,              "HSV(H)(3)" },
+    { GpuPreviewFilter::HsvHColor,          "HSV(H)" },
+    { GpuPreviewFilter::FourSplit,          "4-split" },
+    { GpuPreviewFilter::FourSplitAlt,       "4-split (alt)" },
+    { GpuPreviewFilter::FourSplitAltLadder, "4-split (alt) + ladder" },
+    { GpuPreviewFilter::Ntsc,               "NTSC" },
+    { GpuPreviewFilter::WaveletSheet,       "Wavelet ladder - all four" },
+    { GpuPreviewFilter::WaveletBase,        "Wavelet 1 - base only" },
+    { GpuPreviewFilter::WaveletCoarse,      "Wavelet 2 - plus coarse" },
+    { GpuPreviewFilter::WaveletMid,         "Wavelet 3 - plus mid" },
+    { GpuPreviewFilter::WaveletFine,        "Wavelet 4 - plus fine" },
+    { GpuPreviewFilter::Distance1,          "Distance 1 - a step back" },
+    { GpuPreviewFilter::Distance2,          "Distance 2 - across the room" },
+    { GpuPreviewFilter::Distance3,          "Distance 3 - phone" },
+    { GpuPreviewFilter::Distance4,          "Distance 4 - thumbnail" },
+};
+
+} // namespace
+
+QString GpuPreviewGLWidget::filterName(GpuPreviewFilter f)
+{
+    for (const auto &e : kFilters) {
+        if (e.id == f) {
+            return QString::fromLatin1(e.name);
+        }
+    }
+    return QStringLiteral("Normal");
+}
+
+GpuPreviewFilter GpuPreviewGLWidget::filterFromName(const QString &name)
+{
+    for (const auto &e : kFilters) {
+        if (name == QLatin1String(e.name)) {
+            return e.id;
+        }
+    }
+    return GpuPreviewFilter::Normal;
+}
+
+GpuPreviewGLWidget::GpuPreviewGLWidget(QWidget *parent)
+    : QOpenGLWidget(parent)
+    , m_updateCompressor(33, KisSignalCompressor::FIRST_ACTIVE)
+    , m_viewChangeCompressor(120, KisSignalCompressor::POSTPONE)
+{
+    setMinimumSize(80, 80);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setContextMenuPolicy(Qt::PreventContextMenu);
+    connect(&m_updateCompressor, &KisSignalCompressor::timeout,
+            this, &GpuPreviewGLWidget::slotTriggerUpdate);
+    connect(&m_viewChangeCompressor, &KisSignalCompressor::timeout,
+            this, &GpuPreviewGLWidget::slotTriggerUpdate);
+}
+
+GpuPreviewGLWidget::~GpuPreviewGLWidget()
+{
+    if (m_glInitialized && context()) {
+        makeCurrent();
+        m_baseFbo.reset();
+        m_wavTmpFbo.reset();
+        for (auto &fbo : m_wavFbo) {
+            fbo.reset();
+        }
+        m_histFbo.reset();
+        m_tileProgram.reset();
+        m_filterProgram.reset();
+        m_waveletProgram.reset();
+        m_vbo.destroy();
+        m_vao.destroy();
+        doneCurrent();
+    }
+}
+
+void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
+{
+    if (m_canvas == canvas) {
+        return;
+    }
+    if (m_canvas) {
+        if (m_canvas->image()) {
+            m_canvas->image()->disconnect(this);
+        }
+        if (m_canvas->canvasController() && m_canvas->canvasController()->proxyObject) {
+            m_canvas->canvasController()->proxyObject->disconnect(this);
+        }
+        if (m_canvas->displayColorConverter()) {
+            m_canvas->displayColorConverter()->disconnect(this);
+        }
+    }
+
+    m_canvas = canvas;
+
+    if (m_canvas) {
+        if (m_canvas->image()) {
+            connect(m_canvas->image().data(), SIGNAL(sigImageUpdated(QRect)),
+                    this, SLOT(slotImageUpdated(QRect)), Qt::UniqueConnection);
+        }
+        if (m_canvas->canvasController() && m_canvas->canvasController()->proxyObject) {
+            connect(m_canvas->canvasController()->proxyObject, SIGNAL(canvasStateChanged()),
+                    this, SLOT(slotCanvasStateChanged()), Qt::UniqueConnection);
+        }
+        if (m_canvas->displayColorConverter()) {
+            connect(m_canvas->displayColorConverter(), SIGNAL(displayConfigurationChanged()),
+                    this, SLOT(slotCanvasStateChanged()), Qt::UniqueConnection);
+        }
+
+        // Restore per-document lock state if any
+        const QString key = currentDocumentKey();
+        const bool hasLock = !key.isEmpty() && m_lockedViews.contains(key);
+        if (m_locked != hasLock) {
+            m_locked = hasLock;
+            Q_EMIT lockChanged(m_locked);
+        }
+    }
+
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::setFilter(GpuPreviewFilter filter)
+{
+    if (m_filter == filter) return;
+    m_filter = filter;
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::setGreyscale(bool grey)
+{
+    if (m_greyscale == grey) return;
+    m_greyscale = grey;
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::setFlipOverride(bool flip)
+{
+    if (m_flipOverride == flip) return;
+    m_flipOverride = flip;
+    Q_EMIT flipChanged(m_flipOverride);
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::toggleFlipOverride()
+{
+    setFlipOverride(!m_flipOverride);
+}
+
+void GpuPreviewGLWidget::setRotationSteps(int steps)
+{
+    steps = ((steps % 4) + 4) % 4;
+    if (m_rotationSteps == steps) return;
+    m_rotationSteps = steps;
+    Q_EMIT rotationChanged(m_rotationSteps);
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::rotateClockwise()
+{
+    setRotationSteps(m_rotationSteps + 1);
+}
+
+void GpuPreviewGLWidget::setLocked(bool locked)
+{
+    if (m_locked == locked) return;
+    const QString key = currentDocumentKey();
+    if (locked && m_canvas && !key.isEmpty()) {
+        bool mirrored = false;
+        QRectF rect = computeViewImageRect(mirrored);
+        if (!rect.isEmpty()) {
+            m_lockedViews.insert(key, GpuPreviewLockState{rect, mirrored});
+        }
+    } else if (!locked && !key.isEmpty()) {
+        m_lockedViews.remove(key);
+    }
+    m_locked = locked;
+    Q_EMIT lockChanged(m_locked);
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::toggleLock()
+{
+    setLocked(!m_locked);
+}
+
+void GpuPreviewGLWidget::setHistogramEnabled(bool enabled)
+{
+    if (m_histogramEnabled == enabled) return;
+    m_histogramEnabled = enabled;
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::requestRefresh()
+{
+    if (isVisible()) {
+        update();
+    }
+}
+
+void GpuPreviewGLWidget::slotImageUpdated(const QRect &/*rc*/)
+{
+    if (isVisible()) {
+        m_updateCompressor.start();
+    }
+}
+
+void GpuPreviewGLWidget::slotCanvasStateChanged()
+{
+    if (isVisible() && !m_locked) {
+        m_viewChangeCompressor.start();
+    }
+}
+
+void GpuPreviewGLWidget::slotTriggerUpdate()
+{
+    if (isVisible()) {
+        update();
+    }
+}
+
+void GpuPreviewGLWidget::showEvent(QShowEvent *event)
+{
+    QOpenGLWidget::showEvent(event);
+    requestRefresh();
+}
+
+void GpuPreviewGLWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::RightButton) {
+        toggleLock();
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::MiddleButton) {
+        rotateClockwise();
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton) {
+        requestRefresh();
+        event->accept();
+        return;
+    }
+    QOpenGLWidget::mousePressEvent(event);
+}
+
+QString GpuPreviewGLWidget::currentDocumentKey() const
+{
+    if (!m_canvas || !m_canvas->imageView() || !m_canvas->imageView()->document()) {
+        return {};
+    }
+    const QString path = m_canvas->imageView()->document()->path();
+    if (!path.isEmpty()) {
+        return path;
+    }
+    return QString::number(reinterpret_cast<quintptr>(m_canvas->imageView()->document()));
+}
+
+QRectF GpuPreviewGLWidget::computeViewImageRect(bool &outMirrored) const
+{
+    outMirrored = false;
+    if (!m_canvas || !m_canvas->image()) {
+        return {};
+    }
+
+    const QRectF imgBounds(m_canvas->image()->bounds());
+    if (imgBounds.isEmpty()) {
+        return {};
+    }
+
+    if (m_locked) {
+        const QString key = currentDocumentKey();
+        auto it = m_lockedViews.constFind(key);
+        if (it != m_lockedViews.constEnd() && !it->imageRect.isEmpty()) {
+            outMirrored = it->mirrored;
+            return it->imageRect.intersected(imgBounds);
+        }
+    }
+
+    outMirrored = m_canvas->xAxisMirrored();
+    QWidget *cw = m_canvas->canvasWidget();
+    if (!cw || !m_canvas->coordinatesConverter()) {
+        return imgBounds;
+    }
+
+    const QRectF widgetRect(cw->rect());
+    const QRectF visibleInImg = m_canvas->coordinatesConverter()->widgetToImage(widgetRect);
+    QRectF clipped = visibleInImg.intersected(imgBounds);
+    if (clipped.width() < 2.0 || clipped.height() < 2.0) {
+        return imgBounds;
+    }
+    return clipped;
+}
+
+float GpuPreviewGLWidget::distanceScaleForFilter() const
+{
+    switch (m_filter) {
+    case GpuPreviewFilter::Distance1: return 0.60f;
+    case GpuPreviewFilter::Distance2: return 0.36f;
+    case GpuPreviewFilter::Distance3: return 0.22f;
+    case GpuPreviewFilter::Distance4: return 0.13f;
+    default: return 1.0f;
+    }
+}
+
+bool GpuPreviewGLWidget::filterNeedsWavelet() const
+{
+    switch (m_filter) {
+    case GpuPreviewFilter::FourSplitAltLadder:
+    case GpuPreviewFilter::WaveletSheet:
+    case GpuPreviewFilter::WaveletBase:
+    case GpuPreviewFilter::WaveletCoarse:
+    case GpuPreviewFilter::WaveletMid:
+    case GpuPreviewFilter::WaveletFine:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void GpuPreviewGLWidget::initializeGL()
+{
+    initializeOpenGLFunctions();
+    m_glInitialized = true;
+
+    m_vao.create();
+    m_vao.bind();
+    m_vbo.create();
+    m_vbo.bind();
+    m_vbo.setUsagePattern(QOpenGLBuffer::StreamDraw);
+    m_vbo.allocate(6 * 4 * sizeof(float));
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                          reinterpret_cast<void *>(2 * sizeof(float)));
+
+    m_vbo.release();
+    m_vao.release();
+
+    buildShaders();
+}
+
+void GpuPreviewGLWidget::buildShaders()
+{
+    m_tileProgram = std::make_unique<QOpenGLShaderProgram>();
+    m_tileProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kTileVertSrc);
+    m_tileProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kTileFragSrc);
+    m_tileProgram->link();
+
+    m_waveletProgram = std::make_unique<QOpenGLShaderProgram>();
+    m_waveletProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kWaveletVertSrc);
+    m_waveletProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kWaveletFragSrc);
+    m_waveletProgram->link();
+
+    m_filterProgram = std::make_unique<QOpenGLShaderProgram>();
+    m_filterProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, kFilterVertSrc);
+    m_filterProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, kFilterFragSrc);
+    m_filterProgram->link();
+}
+
+void GpuPreviewGLWidget::ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h)
+{
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    if (fbo && fbo->width() == w && fbo->height() == h) {
+        return;
+    }
+    QOpenGLFramebufferObjectFormat fmt;
+    fmt.setInternalTextureFormat(GL_RGBA8);
+    fmt.setTextureTarget(GL_TEXTURE_2D);
+    fbo = std::make_unique<QOpenGLFramebufferObject>(QSize(w, h), fmt);
+}
+
+void GpuPreviewGLWidget::drawQuad(float x0, float y0, float x1, float y1,
+                                  float u0, float v0, float u1, float v1)
+{
+    const float verts[24] = {
+        x0, y0, u0, v0,
+        x1, y0, u1, v0,
+        x1, y1, u1, v1,
+        x0, y0, u0, v0,
+        x1, y1, u1, v1,
+        x0, y1, u0, v1,
+    };
+    m_vbo.bind();
+    m_vbo.write(0, verts, sizeof(verts));
+    m_vbo.release();
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirrored,
+                                              int fboW, int fboH)
+{
+    ensureFbo(m_baseFbo, fboW, fboH);
+    m_baseFbo->bind();
+    glViewport(0, 0, fboW, fboH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    auto *glCanvas = dynamic_cast<KisOpenGLCanvas2 *>(m_canvas->canvasWidget());
+    if (!glCanvas) {
+        m_baseFbo->release();
+        return;
+    }
+    KisOpenGLImageTexturesSP textures = glCanvas->openGLImageTextures();
+    if (!textures) {
+        m_baseFbo->release();
+        return;
+    }
+
+    const QRect imgBounds = textures->storedImageBounds();
+    const QRect aligned = viewRect.toAlignedRect().intersected(imgBounds);
+    if (aligned.isEmpty()) {
+        m_baseFbo->release();
+        return;
+    }
+
+    // Build MVP: image coords -> [-1,1] NDC, then mirror, then 90-degree rotation
+    QMatrix4x4 ortho;
+    ortho.ortho(float(viewRect.left()), float(viewRect.right()),
+                float(viewRect.bottom()), float(viewRect.top()),
+                -1.0f, 1.0f);
+
+    QMatrix4x4 post;
+    if (m_rotationSteps != 0) {
+        post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
+    }
+    if (mirrored) {
+        post.scale(-1.0f, 1.0f, 1.0f);
+    }
+    const QMatrix4x4 mvp = post * ortho;
+
+    m_tileProgram->bind();
+    m_tileProgram->setUniformValue("uMvp", mvp);
+    m_tileProgram->setUniformValue("uTex", 0);
+
+    const int firstCol = qMax(0, textures->xToCol(aligned.left()));
+    const int lastCol  = textures->xToCol(aligned.right());
+    const int firstRow = qMax(0, textures->yToRow(aligned.top()));
+    const int lastRow  = textures->yToRow(aligned.bottom());
+
+    glActiveTexture(GL_TEXTURE0);
+    m_vao.bind();
+
+    for (int col = firstCol; col <= lastCol; ++col) {
+        for (int row = firstRow; row <= lastRow; ++row) {
+            KisTextureTile *tile = textures->getTextureTileCR(col, row);
+            if (!tile || tile->textureId() == 0) continue;
+
+            const QRectF ir(tile->tileRectInImagePixels());
+            const QRectF tr = tile->tileRectInTexturePixels();
+
+            glBindTexture(GL_TEXTURE_2D, tile->textureId());
+            drawQuad(float(ir.left()), float(ir.top()),
+                     float(ir.right()), float(ir.bottom()),
+                     float(tr.left()), float(tr.top()),
+                     float(tr.right()), float(tr.bottom()));
+        }
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_vao.release();
+    m_tileProgram->release();
+    m_baseFbo->release();
+}
+
+void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
+{
+    ensureFbo(m_wavTmpFbo, fboW, fboH);
+    for (auto &fbo : m_wavFbo) {
+        ensureFbo(fbo, fboW, fboH);
+    }
+
+    m_waveletProgram->bind();
+    m_waveletProgram->setUniformValue("uTex", 0);
+    m_vao.bind();
+    glActiveTexture(GL_TEXTURE0);
+    glViewport(0, 0, fboW, fboH);
+
+    GLuint srcTex = m_baseFbo->texture();
+    for (int scale = 0; scale < 4; ++scale) {
+        const float d = float(1 << scale);
+
+        // X pass -> m_wavTmpFbo
+        m_wavTmpFbo->bind();
+        glBindTexture(GL_TEXTURE_2D, srcTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        m_waveletProgram->setUniformValue("uStep", QVector2D(d / float(fboW), 0.0f));
+        drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        m_wavTmpFbo->release();
+
+        // Y pass -> m_wavFbo[scale]
+        m_wavFbo[scale]->bind();
+        glBindTexture(GL_TEXTURE_2D, m_wavTmpFbo->texture());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        m_waveletProgram->setUniformValue("uStep", QVector2D(0.0f, d / float(fboH)));
+        drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        m_wavFbo[scale]->release();
+
+        srcTex = m_wavFbo[scale]->texture();
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    m_vao.release();
+    m_waveletProgram->release();
+}
+
+void GpuPreviewGLWidget::computeHistogramFromBaseFbo()
+{
+    if (!m_histogramEnabled || !m_baseFbo) {
+        return;
+    }
+
+    constexpr int kHistSize = 64;
+    ensureFbo(m_histFbo, kHistSize, kHistSize);
+
+    // Blit m_baseFbo -> 64x64 FBO on GPU, then read back only 16 KB
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_baseFbo->handle());
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_histFbo->handle());
+    glBlitFramebuffer(0, 0, m_baseFbo->width(), m_baseFbo->height(),
+                      0, 0, kHistSize, kHistSize,
+                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m_histFbo->handle());
+    quint8 pixels[kHistSize * kHistSize * 4];
+    glReadPixels(0, 0, kHistSize, kHistSize, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+
+    GpuPreviewHistogramData data;
+    float maxV = 1.0f, maxS = 1.0f, maxH = 1.0f;
+    constexpr int N = kHistSize * kHistSize;
+    constexpr int B = GpuPreviewHistogramData::Bins;
+
+    for (int i = 0; i < N; ++i) {
+        const float r = pixels[i * 4 + 0] * (1.0f / 255.0f);
+        const float g = pixels[i * 4 + 1] * (1.0f / 255.0f);
+        const float b = pixels[i * 4 + 2] * (1.0f / 255.0f);
+        const float a = pixels[i * 4 + 3] * (1.0f / 255.0f);
+        if (a < 0.05f) continue;
+
+        const float maxv = std::max({r, g, b});
+        const float minv = std::min({r, g, b});
+        const float delta = maxv - minv;
+        const float s = (maxv > 1e-6f) ? (delta / maxv) : 0.0f;
+
+        int vb = std::clamp(int(maxv * (B - 1) + 0.5f), 0, B - 1);
+        int sb = std::clamp(int(s * (B - 1) + 0.5f), 0, B - 1);
+        data.v[vb] += 1.0f;
+        data.s[sb] += 1.0f;
+        maxV = std::max(maxV, data.v[vb]);
+        maxS = std::max(maxS, data.s[sb]);
+
+        if (s >= 0.05f && delta > 1e-6f) {
+            float h = 0.0f;
+            if (maxv == r) h = std::fmod((g - b) / delta, 6.0f);
+            else if (maxv == g) h = (b - r) / delta + 2.0f;
+            else h = (r - g) / delta + 4.0f;
+            if (h < 0.0f) h += 6.0f;
+            int hb = std::clamp(int((h / 6.0f) * B), 0, B - 1);
+            data.h[hb] += 1.0f;
+            maxH = std::max(maxH, data.h[hb]);
+        }
+    }
+
+    for (int i = 0; i < B; ++i) {
+        data.v[i] /= maxV;
+        data.s[i] /= maxS;
+        data.h[i] /= maxH;
+    }
+    data.valid = true;
+    Q_EMIT histogramUpdated(data);
+}
+
+void GpuPreviewGLWidget::resizeGL(int /*w*/, int /*h*/)
+{
+}
+
+void GpuPreviewGLWidget::paintGL()
+{
+    const qreal dpr = devicePixelRatioF();
+    const int vpW = qMax(1, int(std::round(width() * dpr)));
+    const int vpH = qMax(1, int(std::round(height() * dpr)));
+
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    glViewport(0, 0, vpW, vpH);
+    glClearColor(0.14f, 0.14f, 0.14f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (!m_canvas || !m_canvas->image() || !m_tileProgram || !m_filterProgram) {
+        return;
+    }
+
+    bool canvasMirrored = false;
+    const QRectF viewRect = computeViewImageRect(canvasMirrored);
+    if (viewRect.isEmpty()) {
+        return;
+    }
+    const bool effectiveMirror = canvasMirrored ^ m_flipOverride;
+
+    // Fit viewRect (accounting for 90-degree rotation) into viewport keeping aspect ratio
+    const bool swapsAxes = (m_rotationSteps % 2) == 1;
+    const double srcW = swapsAxes ? viewRect.height() : viewRect.width();
+    const double srcH = swapsAxes ? viewRect.width()  : viewRect.height();
+    const double scale = std::min(double(vpW) / srcW, double(vpH) / srcH);
+    const int drawW = qMax(1, int(std::round(srcW * scale)));
+    const int drawH = qMax(1, int(std::round(srcH * scale)));
+    const int drawX = (vpW - drawW) / 2;
+    const int drawY = (vpH - drawH) / 2;
+
+    const float distScale = distanceScaleForFilter();
+    const int fboW = qMax(1, int(std::round(drawW * distScale)));
+    const int fboH = qMax(1, int(std::round(drawH * distScale)));
+
+    // Pass 1: gather visible KisTextureTiles straight from shared GL VRAM -> m_baseFbo
+    renderTilesToBaseFbo(viewRect, effectiveMirror, fboW, fboH);
+
+    // Optional wavelet passes on GPU
+    if (filterNeedsWavelet()) {
+        runWaveletPasses(fboW, fboH);
+    }
+
+    // Optional lightweight 64x64 histogram
+    if (m_histogramEnabled) {
+        computeHistogramFromBaseFbo();
+    }
+
+    // Pass 2: filter + composite to QOpenGLWidget default FBO
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    glViewport(drawX, drawY, drawW, drawH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+
+    m_filterProgram->bind();
+    m_filterProgram->setUniformValue("uBase", 0);
+    m_filterProgram->setUniformValue("uWav0", 1);
+    m_filterProgram->setUniformValue("uWav1", 2);
+    m_filterProgram->setUniformValue("uWav2", 3);
+    m_filterProgram->setUniformValue("uWav3", 4);
+    m_filterProgram->setUniformValue("uMode", int(m_filter));
+    m_filterProgram->setUniformValue("uGreyscale", m_greyscale ? 1 : 0);
+    m_filterProgram->setUniformValue("uViewportSize", QVector2D(float(drawW), float(drawH)));
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m_baseFbo->texture());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    if (filterNeedsWavelet()) {
+        for (int i = 0; i < 4; ++i) {
+            glActiveTexture(GL_TEXTURE1 + i);
+            glBindTexture(GL_TEXTURE_2D, m_wavFbo[i]->texture());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        }
+    }
+
+    m_vao.bind();
+    drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    m_vao.release();
+
+    for (int i = 4; i >= 0; --i) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    m_filterProgram->release();
+}
