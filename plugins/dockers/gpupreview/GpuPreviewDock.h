@@ -55,7 +55,6 @@ private Q_SLOTS:
     void slotRotationChanged(int steps);
     void slotLockChanged(bool locked);
     void slotFlipChanged(bool flipped);
-    void slotGreyscaleToggled(bool checked);
     void slotHistogramToggled(bool checked);
 
 private:
@@ -72,7 +71,6 @@ private:
     QToolButton *m_rotBtn = nullptr;
     QToolButton *m_flipBtn = nullptr;
     QToolButton *m_lockBtn = nullptr;
-    QToolButton *m_greyBtn = nullptr;
     QToolButton *m_histBtn = nullptr;
 };
 

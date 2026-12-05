@@ -13,6 +13,7 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QKeySequence>
+#include <QPainter>
 #include <QPixmap>
 #include <QScreen>
 #include <QStandardPaths>
@@ -147,23 +148,36 @@ void ScratchpadDocker::setViewManager(KisViewManager *viewManager)
     m_viewManager = viewManager;
     if (m_viewManager && !m_setupDone) {
         m_pad->setupScratchPad(m_viewManager->canvasResourceProvider(), QColor(48, 48, 48));
+        m_pad->setCanvasZoomLink(false);
         m_pad->setModeManually(true);
         m_pad->setModeType(m_baseMode);
+        m_pad->setEnabled(true);
         m_setupDone = true;
         loadAutosave();
+        m_autosaveTimer.stop();
     }
 }
 
 void ScratchpadDocker::setCanvas(KoCanvasBase *canvas)
 {
     m_canvas = dynamic_cast<KisCanvas2 *>(canvas);
-    setEnabled(m_canvas != nullptr);
+    const bool hasCanvas = (m_canvas != nullptr);
+    setEnabled(hasCanvas);
+    if (m_pad) {
+        m_pad->setEnabled(hasCanvas);
+        if (hasCanvas && m_setupDone) {
+            m_pad->setModeType(m_baseMode);
+        }
+    }
 }
 
 void ScratchpadDocker::unsetCanvas()
 {
     m_canvas = nullptr;
     setEnabled(false);
+    if (m_pad) {
+        m_pad->setEnabled(false);
+    }
 }
 
 QString ScratchpadDocker::autosavePath() const
@@ -185,7 +199,7 @@ void ScratchpadDocker::loadAutosave()
 
 void ScratchpadDocker::slotAutoSave()
 {
-    if (!m_setupDone) return;
+    if (!m_setupDone || !m_pad || m_pad->width() < 120 || m_pad->height() < 120) return;
     const QImage img = m_pad->copyScratchpadImageData();
     if (img.isNull()) return;
     const QString p = autosavePath();
@@ -228,13 +242,42 @@ void ScratchpadDocker::slotClear()
 
 void ScratchpadDocker::slotPasteClipboard()
 {
+    if (!m_setupDone || !m_pad) return;
     QClipboard *cb = QApplication::clipboard();
     if (!cb) return;
-    const QImage img = cb->image();
-    if (!img.isNull()) {
-        m_pad->loadScratchpadImage(img);
-        m_autosaveTimer.start();
+    const QImage pasted = cb->image();
+    if (pasted.isNull()) return;
+
+    // Visible viewport in pad coordinates
+    const qreal s = (m_padScale > 0.0) ? m_padScale : 1.0;
+    const QRect view(m_padViewTL, QSize(qRound(m_pad->width() / s), qRound(m_pad->height() / s)));
+
+    // Grab existing scratchpad content + its top-left in pad coordinates
+    const QRect cBounds = m_pad->contentBounds();
+    const QImage old = m_pad->copyScratchpadImageData();
+    const QPoint oldTL = cBounds.isValid() ? QPoint(qMin(0, cBounds.x()), qMin(0, cBounds.y())) : QPoint();
+    const QRect oldRect(oldTL, old.size());
+
+    // Place pasted image centered in the current visible viewport
+    QRect at(QPoint(), pasted.size());
+    at.moveCenter(view.center());
+
+    const QRect unionRect = old.isNull() ? at : at.united(oldRect);
+    QImage out(unionRect.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(QColor(48, 48, 48));
+    {
+        QPainter p(&out);
+        if (!old.isNull()) {
+            p.drawImage(oldRect.topLeft() - unionRect.topLeft(), old);
+        }
+        p.drawImage(at.topLeft() - unionRect.topLeft(), pasted);
     }
+
+    m_pad->loadScratchpadImage(out);
+    const QPoint newPan(view.x() - unionRect.x(), view.y() - unionRect.y());
+    m_pad->panTo(newPan.x(), newPan.y());
+    m_padViewTL = newPan;
+    m_autosaveTimer.start();
 }
 
 void ScratchpadDocker::slotLoadImage()
@@ -356,7 +399,21 @@ bool ScratchpadDocker::eventFilter(QObject *obj, QEvent *ev)
     const bool isRelease = (t == QEvent::MouseButtonRelease || t == QEvent::TabletRelease);
     const bool isKey = (t == QEvent::KeyPress || t == QEvent::KeyRelease || t == QEvent::ShortcutOverride);
 
-    if (!isMove && !isPress && !isRelease && !isKey && t != QEvent::Wheel && t != QEvent::Resize) {
+    if (!isMove && !isPress && !isRelease && !isKey && t != QEvent::Wheel && t != QEvent::Resize
+        && t != QEvent::Show && t != QEvent::FocusIn && t != QEvent::FocusOut && t != QEvent::Enter) {
+        return false;
+    }
+
+    // KisScratchPad::resetState() resets m_toolMode to HOVERING on Show/FocusIn/FocusOut
+    // even when isModeManuallySet == true. Restore the active mode right after.
+    if (obj == m_pad && (t == QEvent::Show || t == QEvent::FocusIn || t == QEvent::FocusOut || t == QEvent::Enter)) {
+        if (m_setupDone) {
+            QTimer::singleShot(0, this, [this]() {
+                if (m_setupDone && m_pad) {
+                    m_pad->setModeType(m_ctrlSampling ? QStringLiteral("colorsampling") : m_baseMode);
+                }
+            });
+        }
         return false;
     }
 
@@ -425,6 +482,11 @@ bool ScratchpadDocker::eventFilter(QObject *obj, QEvent *ev)
 
     if (isPress) {
         m_pointerDown = true;
+        const bool ctrlNow = bool(QApplication::keyboardModifiers() & Qt::ControlModifier);
+        m_ctrlSampling = ctrlNow;
+        if (m_setupDone) {
+            m_pad->setModeType(m_ctrlSampling ? QStringLiteral("colorsampling") : m_baseMode);
+        }
         setRoamingPicking(m_ctrlSampling || m_baseMode == QLatin1String("colorsampling"));
     }
 

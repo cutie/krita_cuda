@@ -129,16 +129,14 @@ GpuPreviewDock::GpuPreviewDock(int slot)
     controls->addWidget(m_flipBtn);
 
     m_lockBtn = new QToolButton(root);
-    m_lockBtn->setText(i18n("Lock"));
+    m_lockBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("object-unlocked")));
+    m_lockBtn->setIconSize(QSize(16, 16));
     m_lockBtn->setCheckable(true);
     m_lockBtn->setToolTip(i18n("Lock preview region per document (or right-click preview)"));
+    m_lockBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { padding: 2px 4px; border: 1px solid transparent; border-radius: 3px; }"
+        "QToolButton:checked { background-color: #d9822b; border: 1px solid #f5c06b; }"));
     controls->addWidget(m_lockBtn);
-
-    m_greyBtn = new QToolButton(root);
-    m_greyBtn->setText(i18n("Grey"));
-    m_greyBtn->setCheckable(true);
-    m_greyBtn->setToolTip(i18n("Force greyscale output"));
-    controls->addWidget(m_greyBtn);
 
     m_histBtn = new QToolButton(root);
     m_histBtn->setText(i18n("Hist"));
@@ -157,8 +155,6 @@ GpuPreviewDock::GpuPreviewDock(int slot)
             m_glWidget, &GpuPreviewGLWidget::setFlipOverride);
     connect(m_lockBtn, &QToolButton::toggled,
             m_glWidget, &GpuPreviewGLWidget::setLocked);
-    connect(m_greyBtn, &QToolButton::toggled,
-            this, &GpuPreviewDock::slotGreyscaleToggled);
     connect(m_histBtn, &QToolButton::toggled,
             this, &GpuPreviewDock::slotHistogramToggled);
 
@@ -191,10 +187,6 @@ void GpuPreviewDock::loadSettings()
     m_filterCombo->setCurrentIndex(int(f));
     m_glWidget->setFilter(f);
 
-    const bool grey = cfg.readEntry(QStringLiteral("greyscale"), false);
-    m_greyBtn->setChecked(grey);
-    m_glWidget->setGreyscale(grey);
-
     const bool hist = cfg.readEntry(QStringLiteral("histogramVisible"), false);
     m_histBtn->setChecked(hist);
     m_histBar->setVisible(hist);
@@ -208,7 +200,6 @@ void GpuPreviewDock::saveSettings()
                               : QStringLiteral("gpupreview%1").arg(m_slot);
     KConfigGroup cfg = KSharedConfig::openConfig()->group(group);
     cfg.writeEntry(QStringLiteral("lastFilter"), GpuPreviewGLWidget::filterName(m_glWidget->filter()));
-    cfg.writeEntry(QStringLiteral("greyscale"), m_glWidget->greyscale());
     cfg.writeEntry(QStringLiteral("histogramVisible"), m_glWidget->histogramEnabled());
 }
 
@@ -302,6 +293,8 @@ void GpuPreviewDock::slotLockChanged(bool locked)
     if (m_lockBtn->isChecked() != locked) {
         m_lockBtn->setChecked(locked);
     }
+    m_lockBtn->setIcon(KisIconUtils::loadIcon(
+        locked ? QStringLiteral("object-locked") : QStringLiteral("object-unlocked")));
 }
 
 void GpuPreviewDock::slotFlipChanged(bool flipped)
@@ -309,12 +302,6 @@ void GpuPreviewDock::slotFlipChanged(bool flipped)
     if (m_flipBtn->isChecked() != flipped) {
         m_flipBtn->setChecked(flipped);
     }
-}
-
-void GpuPreviewDock::slotGreyscaleToggled(bool checked)
-{
-    m_glWidget->setGreyscale(checked);
-    saveSettings();
 }
 
 void GpuPreviewDock::slotHistogramToggled(bool checked)
