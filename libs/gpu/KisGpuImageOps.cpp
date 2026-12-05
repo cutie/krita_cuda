@@ -9,6 +9,7 @@
 #include "KisGpuTileCache.h"
 
 #include <QHash>
+#include <functional>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QtConcurrent>
@@ -661,20 +662,49 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
         };
         for (int ch = 0; ch < 4; ++ch) fillIdentity(ch);
 
+        // Both filters store their per-channel curves in stock's virtual-channel layout
+        // (KisMultiChannelUtils::getVirtualChannels): 8 = [all colours, R, G, B, A, H, S, L]
+        // (Krita 5.1+), 6 = [all colours, R, G, B, A, L], 4 = [R, G, B, A] (< 3.0). Stock
+        // applies the R/G/B/A curves first, then "all colours" to R, G and B (never alpha),
+        // then H/S/L. A used H/S/L curve has no 1D LUT form: the CPU path takes it.
+        // `transferAt(i)`: slot i's 256-entry transfer, empty for identity / missing.
+        auto lutFromLayout = [&](int nT, const std::function<QVector<quint16>(int)> &transferAt) -> bool {
+            if (nT != 8 && nT != 6 && nT != 4) return false;
+            for (int vi = 5; vi < nT; ++vi) {
+                if (!transferAt(vi).isEmpty()) return false;
+            }
+            const bool hasMaster = (nT >= 6);
+            const QVector<quint16> masterT = hasMaster ? transferAt(0) : QVector<quint16>();
+            const int baseIdx = hasMaster ? 1 : 0;
+            for (int ch = 0; ch < 4; ++ch) {
+                const QVector<quint16> chT = transferAt(baseIdx + ch);
+                for (int i = 0; i < 256; ++i) {
+                    float v = chT.isEmpty() ? (float(i) * (1.0f / 255.0f)) : (float(chT[i]) * (1.0f / 65535.0f));
+                    if (ch < 3 && !masterT.isEmpty()) {
+                        const float mf = std::clamp(v, 0.0f, 1.0f) * 255.0f;
+                        const int m0 = std::min(255, std::max(0, int(std::floor(mf))));
+                        const int m1 = std::min(255, m0 + 1);
+                        const float mt = mf - float(m0);
+                        v = (float(masterT[m0]) * (1.0f - mt) + float(masterT[m1]) * mt) * (1.0f / 65535.0f);
+                    }
+                    lutRGBA[ch * 256 + i] = v;
+                }
+            }
+            return true;
+        };
+
         bool lutReady = false;
         if (filterId == QLatin1String("levels")) {
             if (config->getString("mode", "lightness") == QLatin1String("channels")) {
-                for (int ch = 0; ch < 4; ++ch) {
-                    const QString s = config->getString(QStringLiteral("channel_%1").arg(ch), QString());
-                    if (!s.isEmpty()) {
-                        const KisLevelsCurve lc(s);
-                        if (!lc.isIdentity()) {
-                            const QVector<quint16> t = lc.uint16Transfer(256);
-                            for (int i = 0; i < 256; ++i) lutRGBA[ch * 256 + i] = float(t[i]) * (1.0f / 65535.0f);
-                        }
-                    }
-                }
-                lutReady = true;
+                // the alpha curve is slot 4 in the current layout (was read as slot 3,
+                // with every colour curve one slot off)
+                lutReady = lutFromLayout(config->getInt("number_of_channels", 0), [&](int i) {
+                    const QString s = config->getString(QStringLiteral("channel_%1").arg(i), QString());
+                    if (s.isEmpty()) return QVector<quint16>();
+                    const KisLevelsCurve lc(s);
+                    return lc.isIdentity() ? QVector<quint16>() : lc.uint16Transfer(256);
+                });
+                if (!lutReady) return false;            // a layout or H/S/L curve the LUT can't do
             } else {
                 // Default Levels Lightness mode: apply 1D lightness transfer preserving hue/saturation
                 const QString ls = config->getString(QStringLiteral("lightness"), QString());
@@ -716,53 +746,13 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
                 return true;
             }
         } else {
-            // perchannel: Krita 5.1+ layout has nTransfers==8: [RGBA, R, G, B, A, H, S, L]
-            // Legacy layout has nTransfers==4: [R, G, B, A]
-            const int nT = config->getInt("nTransfers", 0);
-            if (nT == 8 || nT == 6 || nT == 4) {
-                bool hasVirtualHsl = false;
-                if (nT >= 6) {
-                    for (int vi = 5; vi < nT; ++vi) {
-                        const QString s = config->getString(QStringLiteral("curve%1").arg(vi), QString());
-                        if (!s.isEmpty() && !KisCubicCurve(s).isIdentity()) {
-                            hasVirtualHsl = true;
-                            break;
-                        }
-                    }
-                }
-                if (!hasVirtualHsl) {
-                    const bool hasMaster = (nT >= 6);
-                    QVector<quint16> masterT;
-                    if (hasMaster) {
-                        const QString ms = config->getString(QStringLiteral("curve0"), QString());
-                        if (!ms.isEmpty()) {
-                            const KisCubicCurve mc(ms);
-                            if (!mc.isIdentity()) masterT = mc.uint16Transfer(256);
-                        }
-                    }
-                    const int baseIdx = hasMaster ? 1 : 0;
-                    for (int ch = 0; ch < 4; ++ch) {
-                        const QString cs = config->getString(QStringLiteral("curve%1").arg(baseIdx + ch), QString());
-                        QVector<quint16> chT;
-                        if (!cs.isEmpty()) {
-                            const KisCubicCurve cc(cs);
-                            if (!cc.isIdentity()) chT = cc.uint16Transfer(256);
-                        }
-                        for (int i = 0; i < 256; ++i) {
-                            float v = chT.isEmpty() ? (float(i) * (1.0f / 255.0f)) : (float(chT[i]) * (1.0f / 65535.0f));
-                            if (ch < 3 && !masterT.isEmpty()) {
-                                const float mf = std::clamp(v, 0.0f, 1.0f) * 255.0f;
-                                const int m0 = std::min(255, std::max(0, int(std::floor(mf))));
-                                const int m1 = std::min(255, m0 + 1);
-                                const float mt = mf - float(m0);
-                                v = (float(masterT[m0]) * (1.0f - mt) + float(masterT[m1]) * mt) * (1.0f / 65535.0f);
-                            }
-                            lutRGBA[ch * 256 + i] = v;
-                        }
-                    }
-                    lutReady = true;
-                }
-            }
+            // perchannel (Color Adjustment Curves): the same layout, curves in curve%1
+            lutReady = lutFromLayout(config->getInt("nTransfers", 0), [&](int i) {
+                const QString s = config->getString(QStringLiteral("curve%1").arg(i), QString());
+                if (s.isEmpty()) return QVector<quint16>();
+                const KisCubicCurve cc(s);
+                return cc.isIdentity() ? QVector<quint16>() : cc.uint16Transfer(256);
+            });
         }
 
         if (lutReady) {

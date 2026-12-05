@@ -176,6 +176,67 @@ private Q_SLOTS:
         qInfo() << "[GPU Gaussian Blur 5000x5000 radius=30px]" << blurMs << "ms";
     }
 
+    /// Levels in Channels mode on the GPU reads stock's layout, [all colours, R, G, B, A,
+    /// H, S, L]: the Alpha curve (slot 4) clears low-alpha pixels, the R curve touches
+    /// red only, "all colours" touches R, G and B but never alpha. (The GPU path used to
+    /// read slots 0-3 as R, G, B, A: the alpha curve did nothing.)
+    void testLevelsChannelsModeLayout()
+    {
+        if (!KisCudaContext::instance()->isAvailable()) QSKIP("no CUDA");
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        const QRect r(0, 0, 64, 64);
+        auto fresh = [&]() {
+            KisPaintDeviceSP dev = new KisPaintDevice(cs);
+            for (int y = 0; y < 64; ++y) {          // alpha ramps 0..252 down the rows
+                dev->fill(QRect(0, y, 64, 1), KoColor(QColor(200, 120, 40, y * 4), cs));
+            }
+            return dev;
+        };
+        auto levels = [&](int slot, const QString &curve) {
+            KisFilterConfigurationSP cfg = new KisFilterConfiguration(QStringLiteral("levels"), 2, nullptr);
+            cfg->setProperty("mode", QStringLiteral("channels"));
+            cfg->setProperty("number_of_channels", 8);
+            for (int i = 0; i < 8; ++i) cfg->setProperty(QStringLiteral("channel_%1").arg(i), QStringLiteral("0;1;1;0;1"));
+            cfg->setProperty(QStringLiteral("channel_%1").arg(slot), curve);
+            return cfg;
+        };
+        auto at = [&](KisPaintDeviceSP dev, int y) {
+            KoColor c;
+            dev->pixel(10, y, &c);
+            return c.toQColor();
+        };
+
+        // Alpha: input black 0.5, white 0.52 -> under half alpha is cleared, the rest opaque
+        KisPaintDeviceSP a = fresh();
+        QVERIFY(KisGpuImageOps::applyColorFilter(a, r, QStringLiteral("levels"), levels(4, QStringLiteral("0.5;0.52;1;0;1"))));
+        QCOMPARE(at(a, 10).alpha(), 0);             // 40/255
+        QCOMPARE(at(a, 31).alpha(), 0);             // 124/255
+        QCOMPARE(at(a, 40).alpha(), 255);           // 160/255
+        QCOMPARE(at(a, 40).red(), 200);             // colours untouched
+        QCOMPARE(at(a, 40).green(), 120);
+        QCOMPARE(at(a, 40).blue(), 40);
+
+        // R: output white 0.5 halves red only
+        KisPaintDeviceSP red = fresh();
+        QVERIFY(KisGpuImageOps::applyColorFilter(red, r, QStringLiteral("levels"), levels(1, QStringLiteral("0;1;1;0;0.5"))));
+        QVERIFY(qAbs(at(red, 40).red() - 100) <= 1);
+        QCOMPARE(at(red, 40).green(), 120);
+        QCOMPARE(at(red, 40).blue(), 40);
+        QCOMPARE(at(red, 40).alpha(), 160);
+
+        // all colours: output white 0.5 halves R, G, B; alpha stays
+        KisPaintDeviceSP all = fresh();
+        QVERIFY(KisGpuImageOps::applyColorFilter(all, r, QStringLiteral("levels"), levels(0, QStringLiteral("0;1;1;0;0.5"))));
+        QVERIFY(qAbs(at(all, 40).red() - 100) <= 1);
+        QVERIFY(qAbs(at(all, 40).green() - 60) <= 1);
+        QVERIFY(qAbs(at(all, 40).blue() - 20) <= 1);
+        QCOMPARE(at(all, 40).alpha(), 160);
+
+        // a used Hue curve has no 1D LUT form: the GPU declines, the CPU path takes it
+        KisPaintDeviceSP hue = fresh();
+        QVERIFY(!KisGpuImageOps::applyColorFilter(hue, r, QStringLiteral("levels"), levels(5, QStringLiteral("0;1;1;0;0.5"))));
+    }
+
     void testAlpha8BlurAndColorFilters()
     {
         QVERIFY(KisCudaContext::instance()->isAvailable());
