@@ -12,13 +12,19 @@
 #include <QTextEdit>
 #include <QPlainTextEdit>
 #include <QAbstractSpinBox>
+#include <algorithm>
+#include <cmath>
 
 #include <kpluginfactory.h>
 
 #include <KoCanvasController.h>
+#include <KoZoomMode.h>
+#include <KisView.h>
 #include <KisViewManager.h>
 #include <kis_action.h>
 #include <kis_canvas2.h>
+#include <kis_canvas_controller.h>
+#include <kis_coordinates_converter.h>
 
 K_PLUGIN_FACTORY_WITH_JSON(HoverPanPluginFactory, "kritahoverpan.json", registerPlugin<HoverPanPlugin>();)
 
@@ -87,6 +93,8 @@ void HoverPanPlugin::startPanning()
     }
 
     m_panning = true;
+    m_zooming = false;
+    m_ctrlHeld = (QApplication::keyboardModifiers() & Qt::ControlModifier);
     m_lastPos = QCursor::pos();
     m_panTimer.start();
 }
@@ -96,6 +104,8 @@ void HoverPanPlugin::slotStopPanning()
     m_releaseDebounce.stop();
     if (!m_panning) return;
     m_panning = false;
+    m_zooming = false;
+    m_ctrlHeld = false;
     m_panTimer.stop();
 }
 
@@ -105,12 +115,38 @@ void HoverPanPlugin::slotPanTick()
         slotStopPanning();
         return;
     }
+    KisCanvas2 *canvas = viewManager()->canvasBase();
     const QPoint cur = QCursor::pos();
+
+    if (m_ctrlHeld) {
+        if (!m_zooming) {
+            if (!canvas->imageView()) return;
+            m_zooming = true;
+            m_zoomStartY = cur.y();
+            m_zoomStartLevel = canvas->imageView()->viewConverter()->zoom();
+            m_lastPos = cur;
+            return;
+        }
+        if (canvas->imageView()) {
+            const int totalDelta = m_zoomStartY - cur.y();
+            const qreal newZoom = std::clamp(
+                m_zoomStartLevel * std::pow(2.0, totalDelta * 0.007),
+                0.01, 64.0);
+            canvas->imageView()->canvasController()->setZoom(KoZoomMode::ZOOM_CONSTANT, newZoom);
+        }
+        m_lastPos = cur;
+        return;
+    }
+
+    if (m_zooming) {
+        m_zooming = false;
+    }
+
     const QPoint delta = m_lastPos - cur;
     m_lastPos = cur;
     if (delta.isNull()) return;
 
-    KoCanvasController *cc = viewManager()->canvasBase()->canvasController();
+    KoCanvasController *cc = canvas->canvasController();
     if (cc) {
         cc->pan(delta);
     }
@@ -131,8 +167,13 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
 
     auto *ke = static_cast<QKeyEvent *>(event);
 
-    // Block Ctrl while panning so Krita's built-in zoom doesn't trigger
+    // Track Ctrl while panning for hover-zoom and block Krita's built-in Ctrl zoom
     if (m_panning && ke->key() == Qt::Key_Control) {
+        if (t == QEvent::KeyPress || t == QEvent::ShortcutOverride) {
+            m_ctrlHeld = true;
+        } else if (t == QEvent::KeyRelease) {
+            m_ctrlHeld = false;
+        }
         if (t == QEvent::ShortcutOverride) event->accept();
         return true;
     }
