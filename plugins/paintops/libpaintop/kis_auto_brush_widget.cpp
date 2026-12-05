@@ -39,6 +39,7 @@ struct KisAutoBrushWidget::Private {
 
     KisAutoBrushModel *model {0};
     KisSignalCompressor previewCompressor;
+    bool previewDirty {true};
 };
 
 
@@ -155,6 +156,14 @@ void KisAutoBrushWidget::resizeEvent(QResizeEvent *)
     brushPreview->setMaximumHeight(brushPreview->width()); // dirty hack !
 }
 
+void KisAutoBrushWidget::showEvent(QShowEvent *event)
+{
+    KisWdgAutoBrush::showEvent(event);
+    if (m_d->previewDirty) {
+        slotUpdateBrushPreview();
+    }
+}
+
 void KisAutoBrushWidget::setStackedWidget(int index)
 {
     if (index == 1) {
@@ -187,6 +196,12 @@ void KisAutoBrushWidget::slotCurvePropertyChanged(const QString &value)
 
 void KisAutoBrushWidget::slotUpdateBrushPreview()
 {
+    if (!isVisible()) {
+        m_d->previewDirty = true;
+        return;
+    }
+    m_d->previewDirty = false;
+
     KisAutoBrushFactory factory;
 
     QSharedPointer<KisAutoBrush> brush =

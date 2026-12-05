@@ -57,6 +57,7 @@ private Q_SLOTS:
 
 protected:
     void resizeEvent(QResizeEvent *) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     QScopedPointer<KisAspectRatioLocker> m_fadeAspectLocker;
