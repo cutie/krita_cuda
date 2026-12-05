@@ -32,6 +32,7 @@
 #include <kis_selection.h>
 #include <kis_paint_device.h>
 #include <kis_selection_manager.h>
+#include <kis_signal_compressor.h>
 #include "kis_memory_statistics_server.h"
 
 #include "KisView.h"
@@ -146,7 +147,11 @@ void KisStatusBar::setView(QPointer<KisView> imageView)
 {
     if (m_imageView) {
         if (m_imageView->canvasBase()) {
-            m_imageView->canvasBase()->canvasController()->proxyObject->disconnect(this);
+            auto proxy = m_imageView->canvasBase()->canvasController()->proxyObject;
+            proxy->disconnect(this);
+            if (auto *rc = findChild<KisSignalCompressor *>(QStringLiteral("statusbarRotationCompressor"))) {
+                proxy->disconnect(rc);
+            }
         }
         m_imageView->disconnect(this);
         removeStatusBarItem(m_imageView->zoomManager()->zoomActionWidget());
@@ -162,8 +167,15 @@ void KisStatusBar::setView(QPointer<KisView> imageView)
                 this, SLOT(updateStatusBarProfileLabel()));
         connect(m_imageView, SIGNAL(sigSizeChanged(QPointF,QPointF)),
                 this, SLOT(imageSizeChanged()));
+        auto *rotationCompressor = findChild<KisSignalCompressor *>(QStringLiteral("statusbarRotationCompressor"));
+        if (!rotationCompressor) {
+            rotationCompressor = new KisSignalCompressor(100, KisSignalCompressor::POSTPONE, this);
+            rotationCompressor->setObjectName(QStringLiteral("statusbarRotationCompressor"));
+            connect(rotationCompressor, &KisSignalCompressor::timeout,
+                    this, &KisStatusBar::slotCanvasRotationChanged);
+        }
         connect(m_imageView->canvasController()->proxyObject, &KoCanvasControllerProxyObject::documentRotationChanged,
-                this, &KisStatusBar::slotCanvasRotationChanged);
+                rotationCompressor, qOverload<>(&KisSignalCompressor::start));
         updateStatusBarProfileLabel();
         slotCanvasRotationChanged();
         addStatusBarItem(m_imageView->zoomManager()->zoomActionWidget());

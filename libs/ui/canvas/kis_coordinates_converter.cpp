@@ -139,7 +139,6 @@ void KisCoordinatesConverter::recalculateOffsetBoundsAndCrop()
 
     if (!limitRect.contains(m_d->documentOffset)) {
         m_d->documentOffset = snapToDevicePixel(KisAlgebra2D::clampPoint(m_d->documentOffset, limitRect));
-        qDebug() << "    corrected offset:" << m_d->documentOffset;
         correctTransformationToOffset();
     }
 }
