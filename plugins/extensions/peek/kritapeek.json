@@ -1,0 +1,9 @@
+{
+    "Id": "Peek",
+    "Type": "Service",
+    "X-KDE-Library": "kritapeek",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}

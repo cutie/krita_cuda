@@ -1,0 +1,9 @@
+{
+    "Id": "Hover Pan",
+    "Type": "Service",
+    "X-KDE-Library": "kritahoverpan",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}

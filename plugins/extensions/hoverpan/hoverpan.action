@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Krita">
+    <Actions category="Navigation">
+        <text>Hover Pan</text>
+        <Action name="hover_pan">
+            <text>Hover Pan (hold)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+    </Actions>
+</ActionCollection>
