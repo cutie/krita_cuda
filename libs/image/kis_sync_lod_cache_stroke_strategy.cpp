@@ -77,16 +77,20 @@ void KisSyncLodCacheStrokeStrategy::createJobsData(QVector<KisStrokeJobData *> &
         updatesFacade->blockUpdates();
     });
 
+    // incremental: each device regenerates only the blocks that changed since the last
+    // sync (KisPaintDevice::regionForLodSyncing(int)); KRITA_LOD_SYNC_FULL=1 = the stock full sync
+    static const bool fullSync = qEnvironmentVariableIntValue("KRITA_LOD_SYNC_FULL") == 1;
+
     KritaUtils::addJobBarrier(jobs, [sharedData, deviceList, levelOfDetail] () mutable {
         Q_FOREACH (KisPaintDeviceSP device, deviceList) {
-            sharedData->insert(device, toQShared(device->createLodDataStruct(levelOfDetail)));
+            sharedData->insert(device, toQShared(device->createLodDataStruct(levelOfDetail, !fullSync)));
         }
     });
 
     KritaUtils::addJobSequential(jobs, [](){});
 
     Q_FOREACH (KisPaintDeviceSP device, deviceList) {
-        KisRegion region = device->regionForLodSyncing();
+        KisRegion region = fullSync ? device->regionForLodSyncing() : device->regionForLodSyncing(levelOfDetail);
         QVector<QRect> rects = splitRegionIntoPatches(region, optimalPatchSize());
 
         Q_FOREACH (const QRect &rc, rects) {

@@ -1456,6 +1456,99 @@ void syncLodCache(KisPaintDeviceSP dev, int levelOfDetail)
     dev->uploadLodDataStruct(s);
 }
 
+void syncLodCacheIncremental(KisPaintDeviceSP dev, int levelOfDetail)
+{
+    KisPaintDevice::LodDataStruct* s = dev->createLodDataStruct(levelOfDetail, true);
+    KisRegion region = dev->regionForLodSyncing(levelOfDetail);
+    Q_FOREACH(QRect rect2, KritaUtils::splitRegionIntoPatches(region, KritaUtils::optimalPatchSize())) {
+        dev->updateLodDataStruct(s, rect2);
+    }
+    dev->uploadLodDataStruct(s);
+    delete s;
+}
+
+void KisPaintDeviceTest::testIncrementalLodSync()
+{
+    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+    for (int lod : {1, 2}) {
+        // the same edits on both; `ref` is synced the stock way, `inc` incrementally
+        TestingLodDefaultBounds *refBounds = new TestingLodDefaultBounds(QRect(0, 0, 700, 600));
+        TestingLodDefaultBounds *incBounds = new TestingLodDefaultBounds(QRect(0, 0, 700, 600));
+        KisPaintDeviceSP ref = new KisPaintDevice(cs);
+        KisPaintDeviceSP inc = new KisPaintDevice(cs);
+        ref->setDefaultBounds(refBounds);
+        inc->setDefaultBounds(incBounds);
+
+        auto both = [&](std::function<void(KisPaintDeviceSP)> edit) {
+            refBounds->testingSetLevelOfDetail(0);
+            incBounds->testingSetLevelOfDetail(0);
+            edit(ref);
+            edit(inc);
+        };
+        auto syncAndCompare = [&](const char *step) {
+            refBounds->testingSetLevelOfDetail(lod);
+            incBounds->testingSetLevelOfDetail(lod);
+            syncLodCache(ref, lod);
+            syncLodCacheIncremental(inc, lod);
+            const QRect area(-16, -16, (700 >> lod) + 48, (600 >> lod) + 48);
+            QByteArray a(area.width() * area.height() * 4, 0), b(a.size(), 0);
+            ref->readBytes(reinterpret_cast<quint8 *>(a.data()), area);
+            inc->readBytes(reinterpret_cast<quint8 *>(b.data()), area);
+            QVERIFY2(a == b, qPrintable(QString("lod %1, %2: the incremental LoD differs from a full sync").arg(lod).arg(step)));
+        };
+
+        both([](KisPaintDeviceSP d) { fillGradientDevice(d, QRect(10, 10, 500, 400)); });
+        syncAndCompare("first sync");
+
+        both([&](KisPaintDeviceSP d) { d->fill(QRect(200, 150, 37, 23), KoColor(Qt::red, cs)); });
+        syncAndCompare("after a small fill");
+
+        both([&](KisPaintDeviceSP d) { d->fill(QRect(600, 500, 50, 50), KoColor(Qt::blue, cs)); });
+        syncAndCompare("after painting outside the old extent");
+
+        // a LoD-only change (a cancelled LoD preview): the incremental sync must undo it
+        incBounds->testingSetLevelOfDetail(lod);
+        inc->fill(QRect(20 >> lod, 30 >> lod, 40, 40), KoColor(Qt::green, cs));
+        syncAndCompare("after a LoD-only change");
+
+        both([](KisPaintDeviceSP d) { d->clear(QRect(0, 0, 300, 600)); });
+        syncAndCompare("after clearing");
+
+        both([](KisPaintDeviceSP d) { d->moveTo(QPoint(13, 7)); });
+        syncAndCompare("after moving the device");
+
+        both([&](KisPaintDeviceSP d) { d->fill(QRect(410, 90, 9, 300), KoColor(Qt::yellow, cs)); });
+        syncAndCompare("after painting on the moved device");
+    }
+}
+
+void KisPaintDeviceTest::benchmarkIncrementalLodSync()
+{
+    if (qEnvironmentVariableIsEmpty("LOD_SYNC_BENCH")) QSKIP("set LOD_SYNC_BENCH=1");
+    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+    const int lod = 2;
+    TestingLodDefaultBounds *bounds = new TestingLodDefaultBounds(QRect(0, 0, 4000, 4000));
+    KisPaintDeviceSP dev = new KisPaintDevice(cs);
+    dev->setDefaultBounds(bounds);
+    fillGradientDevice(dev, QRect(0, 0, 4000, 4000));
+    bounds->testingSetLevelOfDetail(lod);
+    QElapsedTimer t;
+    t.start();
+    syncLodCache(dev, lod);
+    const double fullMs = t.nsecsElapsed() * 1e-6;
+    t.restart();
+    syncLodCacheIncremental(dev, lod);              // first incremental: does everything
+    const double firstMs = t.nsecsElapsed() * 1e-6;
+    bounds->testingSetLevelOfDetail(0);
+    dev->fill(QRect(1800, 1900, 300, 200), KoColor(Qt::red, cs));
+    bounds->testingSetLevelOfDetail(lod);
+    t.restart();
+    syncLodCacheIncremental(dev, lod);              // after a move-sized change
+    const double againMs = t.nsecsElapsed() * 1e-6;
+    qInfo() << "4000x4000 LoD sync, one thread: full" << fullMs << "ms, first incremental" << firstMs
+            << "ms, incremental after a 300x200 change" << againMs << "ms";
+}
+
 void KisPaintDeviceTest::testLodDevice()
 {
     const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();

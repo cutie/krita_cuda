@@ -925,6 +925,21 @@ public:
     void updateLodDataStruct(LodDataStruct *dst, const QRect &srcRect);
     void uploadLodDataStruct(LodDataStruct *dst);
 
+    /**
+     * Incremental LoD syncing (KisSyncLodCacheStrokeStrategy). The device remembers a
+     * fingerprint of every block of its LoD0 and LoD pixels from the last sync, keeps
+     * the LoD copy, and regenerates only the blocks whose fingerprint changed: what a
+     * stroke, an undo or a cancelled LoD preview touched. Anything structural (another
+     * level of detail, offset, colour space, frame, default pixel, a reset LoD copy)
+     * falls back to regenerating everything. The result is the same as a full sync.
+     *
+     * Use the pair together: the region is aligned to the blocks, and
+     * updateLodDataStruct() then processes each block whose top-left lies in the rect
+     * it is given, so the patches of the region must not overlap (splitRegionIntoPatches).
+     */
+    KisRegion regionForLodSyncing(int incrementalLod) const;
+    LodDataStruct* createLodDataStruct(int lod, bool incremental);
+
     void generateLodCloneDevice(KisPaintDeviceSP dst, const QRect &originalRect, int lod);
 
     void setSupportsWraparoundMode(bool value);

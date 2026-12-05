@@ -35,6 +35,7 @@
 #include "kis_selection.h"
 #include "kis_node.h"
 #include "kis_datamanager.h"
+#include "tiles3/kis_tile_data_interface.h"
 #include "kis_paint_device_writer.h"
 #include "kis_selection_component.h"
 #include "kis_pixel_selection.h"
@@ -416,10 +417,27 @@ public:
     void uploadFrameData(DataSP srcData, DataSP dstData);
 
     struct LodDataStructImpl;
-    LodDataStruct* createLodDataStruct(int lod);
+    LodDataStruct* createLodDataStruct(int lod, bool incremental = false);
     void updateLodDataStruct(LodDataStruct *dst, const QRect &srcRect);
     void uploadLodDataStruct(LodDataStruct *dst);
     KisRegion regionForLodSyncing() const;
+    KisRegion regionForLodSyncing(int incrementalLod) const;
+
+    /// Incremental LoD syncing: what the last sync left, block by block (see
+    /// KisPaintDevice::regionForLodSyncing(int)). Valid only while every key matches.
+    struct LodSyncState {
+        bool valid = false;
+        int lod = 0;
+        const void *srcData = nullptr;          ///< currentNonLodData() then (frames)
+        QPoint srcOffset;
+        const KoColorSpace *colorSpace = nullptr;
+        QByteArray defaultPixel;
+        const void *lodDataManager = nullptr;   ///< m_lodData's (a reset copy is another one)
+        QHash<QPoint, QPair<quint64, quint64>> blocks;  ///< block -> (LoD0 hash, LoD hash)
+    };
+    LodSyncState m_lodSync;
+    bool lodSyncStateMatches(int lod) const;
+    static int lodSyncBlockSize(int lod) { return KisTileData::WIDTH << lod; }
 
     void updateLodDataManager(KisDataManager *srcDataManager,
                               KisDataManager *dstDataManager, const QPoint &srcOffset, const QPoint &dstOffset,
@@ -677,7 +695,70 @@ struct KisPaintDevice::Private::StrategyPolicy {
 struct KisPaintDevice::Private::LodDataStructImpl : public KisPaintDevice::LodDataStruct {
     LodDataStructImpl(Data *_lodData) : lodData(_lodData) {}
     QScopedPointer<Data> lodData;
+
+    // incremental syncing: work block by block; with `previous`, regenerate only the
+    // blocks whose fingerprints changed (lodData then starts as a copy of the LoD data)
+    bool blockwise = false;
+    bool incremental = false;
+    QHash<QPoint, QPair<quint64, quint64>> previous;
+    QMutex freshLock;
+    QHash<QPoint, QPair<quint64, quint64>> fresh;
 };
+
+namespace {
+/// A fast 64-bit fingerprint of a pixel block (four independent multiply-xor lanes).
+quint64 lodBlockHash(const quint8 *data, size_t size)
+{
+    const quint64 k = 0x9E3779B97F4A7C15ULL;
+    quint64 h[4] = {k, k ^ 1, k ^ 2, k ^ 3};
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        quint64 w[4];
+        memcpy(w, data + i, 32);
+        for (int l = 0; l < 4; ++l) {
+            h[l] = (h[l] ^ w[l]) * k;
+            h[l] ^= h[l] >> 29;
+        }
+    }
+    quint64 r = size;
+    for (; i < size; ++i) r = (r ^ data[i]) * k;
+    for (int l = 0; l < 4; ++l) r = ((r ^ h[l]) * k) ^ (r >> 31);
+    return r;
+}
+
+quint64 lodRectHash(const KisDataManager *dm, const QRect &rc, QVector<quint8> &buf)
+{
+    const int px = dm->pixelSize();
+    buf.resize(rc.width() * rc.height() * px);
+    dm->readBytes(buf.data(), rc.x(), rc.y(), rc.width(), rc.height());
+    return lodBlockHash(buf.constData(), size_t(buf.size()));
+}
+
+QRect alignedToGrid(const QRect &rc, int grid)
+{
+    auto down = [grid](int v) { return v >= 0 ? v / grid * grid : -((-v + grid - 1) / grid) * grid; };
+    const int x0 = down(rc.left()), y0 = down(rc.top());
+    const int x1 = down(rc.right()) + grid, y1 = down(rc.bottom()) + grid;
+    return QRect(x0, y0, x1 - x0, y1 - y0);
+}
+}
+
+bool KisPaintDevice::Private::lodSyncStateMatches(int lod) const
+{
+    const Data *srcData = currentNonLodData();
+    return m_lodSync.valid && m_lodData &&
+           m_lodSync.lod == lod &&
+           m_lodSync.srcData == srcData &&
+           m_lodSync.srcOffset == QPoint(srcData->x(), srcData->y()) &&
+           m_lodSync.colorSpace == srcData->colorSpace() &&
+           m_lodSync.lodDataManager == m_lodData->dataManager().data() &&
+           m_lodData->levelOfDetail() == lod &&
+           m_lodData->colorSpace() == srcData->colorSpace() &&
+           m_lodData->x() == KisLodTransform::coordToLodCoord(srcData->x(), lod) &&
+           m_lodData->y() == KisLodTransform::coordToLodCoord(srcData->y(), lod) &&
+           m_lodSync.defaultPixel == QByteArray(reinterpret_cast<const char *>(srcData->dataManager()->defaultPixel()),
+                                                srcData->dataManager()->pixelSize());
+}
 
 KisRegion KisPaintDevice::Private::regionForLodSyncing() const
 {
@@ -685,14 +766,43 @@ KisRegion KisPaintDevice::Private::regionForLodSyncing() const
     return srcData->dataManager()->region().translated(srcData->x(), srcData->y());
 }
 
-KisPaintDevice::LodDataStruct* KisPaintDevice::Private::createLodDataStruct(int newLod)
+KisRegion KisPaintDevice::Private::regionForLodSyncing(int lod) const
+{
+    // whole blocks, so every block's top-left lies in exactly one patch; plus what the
+    // LoD copy holds where LoD0 has nothing any more (it must be cleared there)
+    const int block = lodSyncBlockSize(lod);
+    QRegion region;
+    for (const QRect &rc : regionForLodSyncing().rects()) region += alignedToGrid(rc, block);
+    if (lodSyncStateMatches(lod)) {
+        QRect lodExtent = m_lodData->dataManager()->extent().translated(m_lodData->x(), m_lodData->y());
+        if (!lodExtent.isEmpty()) {
+            const QRect src(lodExtent.x() << lod, lodExtent.y() << lod, lodExtent.width() << lod, lodExtent.height() << lod);
+            region += alignedToGrid(src, block);
+        }
+    }
+    return KisRegion::fromQRegion(region);
+}
+
+KisPaintDevice::LodDataStruct* KisPaintDevice::Private::createLodDataStruct(int newLod, bool incremental)
 {
     KIS_SAFE_ASSERT_RECOVER_NOOP(newLod > 0);
 
     Data *srcData = currentNonLodData();
 
+    if (incremental && lodSyncStateMatches(newLod)) {
+        // start from the current LoD copy (tiles shared, copy-on-write): blocks whose
+        // fingerprints did not change are already right
+        LodDataStructImpl *lodStruct = new LodDataStructImpl(new Data(q, m_lodData.data(), true));
+        lodStruct->blockwise = true;
+        lodStruct->incremental = true;
+        lodStruct->previous = m_lodSync.blocks;
+        lodStruct->lodData->cache()->invalidate();
+        return lodStruct;
+    }
+
     Data *lodData = new Data(q, srcData, false);
-    LodDataStruct *lodStruct = new LodDataStructImpl(lodData);
+    LodDataStructImpl *lodStruct = new LodDataStructImpl(lodData);
+    lodStruct->blockwise = incremental;
 
     int expectedX = KisLodTransform::coordToLodCoord(srcData->x(), newLod);
     int expectedY = KisLodTransform::coordToLodCoord(srcData->y(), newLod);
@@ -814,11 +924,48 @@ void KisPaintDevice::Private::updateLodDataStruct(LodDataStruct *_dst, const QRe
     Data *srcData = currentNonLodData();
 
     const int lod = lodData->levelOfDetail();
+    const QPoint srcOffset(srcData->x(), srcData->y());
+    const QPoint lodOffset(lodData->x(), lodData->y());
 
-    updateLodDataManager(srcData->dataManager().data(), lodData->dataManager().data(),
-                         QPoint(srcData->x(), srcData->y()),
-                         QPoint(lodData->x(), lodData->y()),
-                         originalRect, lod);
+    if (!dst->blockwise) {
+        updateLodDataManager(srcData->dataManager().data(), lodData->dataManager().data(),
+                             srcOffset, lodOffset, originalRect, lod);
+        return;
+    }
+
+    // block by block: each block whose top-left lies in originalRect (the region is
+    // block-aligned and its patches don't overlap, so every block is done exactly once)
+    const int block = lodSyncBlockSize(lod);
+    const int lodBlock = KisTileData::WIDTH;
+    KisDataManager *srcDm = srcData->dataManager().data();
+    KisDataManager *lodDm = lodData->dataManager().data();
+    auto firstAtOrAfter = [block](int v) { return (v >= 0 ? (v + block - 1) / block : -((-v) / block)); };
+    const int bx0 = firstAtOrAfter(originalRect.left()), bx1 = firstAtOrAfter(originalRect.right() + 1);
+    const int by0 = firstAtOrAfter(originalRect.top()), by1 = firstAtOrAfter(originalRect.bottom() + 1);
+
+    QVector<quint8> buf;
+    QVector<QPair<QPoint, QPair<quint64, quint64>>> done;
+    for (int by = by0; by < by1; ++by) {
+        for (int bx = bx0; bx < bx1; ++bx) {
+            const QPoint key(bx, by);
+            const QRect srcRect(bx * block, by * block, block, block);
+            const QRect lodRect(bx * lodBlock, by * lodBlock, lodBlock, lodBlock);
+            const quint64 srcHash = lodRectHash(srcDm, srcRect.translated(-srcOffset), buf);
+
+            if (dst->incremental) {
+                auto it = dst->previous.constFind(key);
+                if (it != dst->previous.constEnd() && it->first == srcHash &&
+                    lodRectHash(lodDm, lodRect.translated(-lodOffset), buf) == it->second) {
+                    done.append({key, *it});              // neither side changed: keep it
+                    continue;
+                }
+            }
+            updateLodDataManager(srcDm, lodDm, srcOffset, lodOffset, srcRect, lod);
+            done.append({key, {srcHash, lodRectHash(lodDm, lodRect.translated(-lodOffset), buf)}});
+        }
+    }
+    QMutexLocker l(&dst->freshLock);
+    for (const auto &d : done) dst->fresh.insert(d.first, d.second);
 }
 
 void KisPaintDevice::Private::generateLodCloneDevice(KisPaintDeviceSP dst, const QRect &originalRect, int lod)
@@ -844,6 +991,21 @@ void KisPaintDevice::Private::uploadLodDataStruct(LodDataStruct *_dst)
 
     m_lodData->prepareClone(dst->lodData.data());
     m_lodData->dataManager()->bitBltRough(dst->lodData->dataManager(), dst->lodData->dataManager()->extent());
+
+    // what the next incremental sync compares against (a plain sync leaves no record)
+    m_lodSync = LodSyncState();
+    if (dst->blockwise) {
+        const Data *srcData = currentNonLodData();
+        m_lodSync.valid = true;
+        m_lodSync.lod = dst->lodData->levelOfDetail();
+        m_lodSync.srcData = srcData;
+        m_lodSync.srcOffset = QPoint(srcData->x(), srcData->y());
+        m_lodSync.colorSpace = srcData->colorSpace();
+        m_lodSync.defaultPixel = QByteArray(reinterpret_cast<const char *>(srcData->dataManager()->defaultPixel()),
+                                            srcData->dataManager()->pixelSize());
+        m_lodSync.lodDataManager = m_lodData->dataManager().data();
+        m_lodSync.blocks = std::move(dst->fresh);
+    }
 }
 
 void KisPaintDevice::Private::transferFromData(Data *data, KisPaintDeviceSP targetDevice)
@@ -2158,6 +2320,16 @@ KisRegion KisPaintDevice::regionForLodSyncing() const
 KisPaintDevice::LodDataStruct* KisPaintDevice::createLodDataStruct(int lod)
 {
     return m_d->createLodDataStruct(lod);
+}
+
+KisRegion KisPaintDevice::regionForLodSyncing(int incrementalLod) const
+{
+    return m_d->regionForLodSyncing(incrementalLod);
+}
+
+KisPaintDevice::LodDataStruct* KisPaintDevice::createLodDataStruct(int lod, bool incremental)
+{
+    return m_d->createLodDataStruct(lod, incremental);
 }
 
 void KisPaintDevice::updateLodDataStruct(LodDataStruct *dst, const QRect &srcRect)
