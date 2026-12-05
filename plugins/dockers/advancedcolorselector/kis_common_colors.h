@@ -28,12 +28,16 @@ public Q_SLOTS:
     void updateSettings() override;
     void recalculate();
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 private:
     QMutex m_mutex;
     QTimer m_recalculationTimer;
     QToolButton* m_reloadButton;
     QList<KoColor> m_calculatedColors;
     KisImageWSP m_image;
+    bool m_dirtyWhenHidden {false};
 };
 
 #endif

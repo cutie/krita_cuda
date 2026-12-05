@@ -106,9 +106,22 @@ void KisCommonColors::setColors(QList<KoColor> colors)
     m_calculatedColors = colors;
 }
 
+void KisCommonColors::showEvent(QShowEvent *event)
+{
+    KisColorPatches::showEvent(event);
+    if (m_dirtyWhenHidden) {
+        m_dirtyWhenHidden = false;
+        m_recalculationTimer.start();
+    }
+}
+
 void KisCommonColors::recalculate()
 {
     if (!m_canvas) {
+        return;
+    }
+    if (!isVisible()) {
+        m_dirtyWhenHidden = true;
         return;
     }
     if(!m_reloadButton->isEnabled()) {
@@ -117,12 +130,16 @@ void KisCommonColors::recalculate()
         m_recalculationTimer.start();
         return;
     }
+    m_dirtyWhenHidden = false;
     m_reloadButton->setEnabled(false);
-    qApp->processEvents();
 
     KisImageWSP kisImage = m_canvas->image();
+    if (!kisImage) {
+        m_reloadButton->setEnabled(true);
+        return;
+    }
 
-    QImage image = kisImage->projection()->createThumbnailUncached(1024, 1024, kisImage->bounds(), 1, KoColorConversionTransformation::internalRenderingIntent(), KoColorConversionTransformation::internalConversionFlags());
+    QImage image = kisImage->projection()->createThumbnailUncached(256, 256, kisImage->bounds(), 1, KoColorConversionTransformation::internalRenderingIntent(), KoColorConversionTransformation::internalConversionFlags());
 
     KisCommonColorsRecalculationRunner* runner = new KisCommonColorsRecalculationRunner(image, patchCount(), this);
     QThreadPool::globalInstance()->start(runner);
