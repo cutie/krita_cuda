@@ -439,6 +439,10 @@ GpuPreviewGLWidget::~GpuPreviewGLWidget()
         m_tileProgram.reset();
         m_filterProgram.reset();
         m_waveletProgram.reset();
+        if (m_tileSampler != 0) {
+            glDeleteSamplers(1, &m_tileSampler);
+            m_tileSampler = 0;
+        }
         m_vbo.destroy();
         m_vao.destroy();
         doneCurrent();
@@ -713,6 +717,16 @@ void GpuPreviewGLWidget::initializeGL()
     m_vbo.release();
     m_vao.release();
 
+    // Dedicated sampler object for reading shared KisTextureTiles:
+    // overrides MIN_FILTER to GL_LINEAR (sampling level 0 without mutating
+    // Krita's shared texture parameters), preventing black incomplete-mipmap
+    // tiles and stale blurry LOD planes.
+    glGenSamplers(1, &m_tileSampler);
+    glSamplerParameteri(m_tileSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(m_tileSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(m_tileSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(m_tileSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
     buildShaders();
 }
 
@@ -820,6 +834,7 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     const int lastRow  = textures->yToRow(aligned.bottom());
 
     glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, m_tileSampler);
     m_vao.bind();
 
     for (int col = firstCol; col <= lastCol; ++col) {
@@ -839,6 +854,7 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     }
 
     glBindTexture(GL_TEXTURE_2D, 0);
+    glBindSampler(0, 0);
     m_vao.release();
     m_tileProgram->release();
     m_baseFbo->release();

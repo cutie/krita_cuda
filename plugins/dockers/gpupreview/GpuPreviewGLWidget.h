@@ -142,6 +142,7 @@ private:
     QHash<QString, GpuPreviewLockState> m_lockedViews;
 
     bool m_glInitialized = false;
+    GLuint m_tileSampler = 0;
     QOpenGLVertexArrayObject m_vao;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
 
