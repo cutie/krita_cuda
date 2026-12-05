@@ -579,6 +579,19 @@ void KisGpuCanvasPresentTest::benchmarkSoftProofingRefresh()
     KisCudaContext::instance()->synchronizeCompute();
     glFinish();
     std::printf("    re-enable soft proofing (cached LUT) + full refresh: %.1f ms\n", t.nsecsElapsed() * 1e-6);
+    // ...and off again: the stock refresh (per-tile CPU conversion) vs the presenter's
+    t.restart();
+    gpu->setProofingConfig(off);
+    gpu->recalculateCache(gpu->updateCache(bounds, image), false);
+    glFinish();
+    std::printf("    disable soft proofing, stock full refresh: %.1f ms\n", t.nsecsElapsed() * 1e-6);
+    gpu->setProofingConfig(cfg);
+    t.restart();
+    gpu->setProofingConfig(off);
+    QVERIFY(gpu->presentFromCpuProjection(bounds, true));
+    KisCudaContext::instance()->synchronizeCompute();
+    glFinish();
+    std::printf("    disable soft proofing, presenter full refresh: %.1f ms\n", t.nsecsElapsed() * 1e-6);
     std::printf("    4000x4000 soft proofing on (full refresh): cpu=%.1f ms  gpu=%.1f ms (LUT build %.1f ms)  repaint=%.1f ms\n",
                 cpuMs, gpuMs, lutMs, againMs);
 }
