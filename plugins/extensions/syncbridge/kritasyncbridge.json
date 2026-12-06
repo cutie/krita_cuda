@@ -1,0 +1,9 @@
+{
+    "Id": "SyncBridgePlugin",
+    "Type": "Service",
+    "X-KDE-Library": "kritasyncbridge",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}

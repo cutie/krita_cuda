@@ -27,7 +27,10 @@
 #include <KoColorSpace.h>
 #include <KoCompositeOp.h>
 #include <KoCompositeOpRegistry.h>
+#include <KoToolBase.h>
+#include <KoToolManager.h>
 #include <KoZoomMode.h>
+#include <KisOptionCollectionWidget.h>
 #include <KisView.h>
 #include <KisViewManager.h>
 #include <kis_action.h>
@@ -37,6 +40,8 @@
 #include <kis_coordinates_converter.h>
 #include <kis_node.h>
 #include <kis_node_manager.h>
+#include <kis_slider_spin_box.h>
+#include <widgets/kis_selection_options.h>
 
 namespace {
 
@@ -65,10 +70,19 @@ constexpr BlendModeEntry kBlendModes[] = {
 };
 
 constexpr int kBlendModeCount = int(sizeof(kBlendModes) / sizeof(kBlendModes[0]));
-constexpr int kVDeadzonePx = 14;
+constexpr int kVDeadzonePx = 28;
+constexpr int kVMinHoldMs = 140;     // ignore quick V,<key> chord taps even while cursor moves
 constexpr int kVOpacitySpanPx = 250; // full 0-100% over 250px vertical move
 constexpr int kVBlendStepPx = 36;    // pixels per blend mode step
 constexpr int kVDoubleTapMs = 350;
+
+constexpr int kGDeadzonePx = 20;
+constexpr int kGMinHoldMs = 100;
+constexpr int kGThresholdSpanPx = 250; // 1..100 over 250px vertical move
+constexpr int kGGrowStepPx = 18;       // 1px grow/shrink per 18px horizontal move
+constexpr int kGGrowMin = -40;
+constexpr int kGGrowMax = 40;
+constexpr int kGDoubleTapMs = 350;
 
 int blendIndexForId(const QString &id)
 {
@@ -105,9 +119,36 @@ public:
     void showOpacity(int pct, const QPoint &globalPos)
     {
         m_hideTimer.stop();
-        m_mode = Mode::Opacity;
-        m_opacityPct = std::clamp(pct, 0, 100);
-        m_primary = QStringLiteral("Opacity  %1%").arg(m_opacityPct);
+        m_mode = Mode::Bar;
+        m_barFrac = std::clamp(pct, 0, 100) / 100.0;
+        m_barBipolar = false;
+        m_primary = QStringLiteral("Opacity  %1%").arg(std::clamp(pct, 0, 100));
+        m_prev.clear();
+        m_next.clear();
+        positionAndShow(globalPos);
+    }
+
+    void showThreshold(int val, const QPoint &globalPos)
+    {
+        m_hideTimer.stop();
+        m_mode = Mode::Bar;
+        m_barFrac = (std::clamp(val, 1, 100) - 1) / 99.0;
+        m_barBipolar = false;
+        m_primary = QStringLiteral("Threshold  %1").arg(std::clamp(val, 1, 100));
+        m_prev.clear();
+        m_next.clear();
+        positionAndShow(globalPos);
+    }
+
+    void showGrowShrink(int px, const QPoint &globalPos)
+    {
+        m_hideTimer.stop();
+        m_mode = Mode::Bar;
+        px = std::clamp(px, kGGrowMin, kGGrowMax);
+        m_barFrac = double(px) / double(kGGrowMax); // -1.0 .. +1.0
+        m_barBipolar = true;
+        const QString sign = (px > 0) ? QStringLiteral("+") : QString();
+        m_primary = QStringLiteral("Grow / Shrink  %1%2 px").arg(sign).arg(px);
         m_prev.clear();
         m_next.clear();
         positionAndShow(globalPos);
@@ -151,7 +192,7 @@ protected:
         QFont f = font();
         f.setPointSizeF(9.5);
 
-        if (m_mode == Mode::Opacity) {
+        if (m_mode == Mode::Bar) {
             f.setBold(true);
             p.setFont(f);
             p.setPen(QColor(242, 242, 246));
@@ -164,10 +205,22 @@ protected:
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(255, 255, 255, 36));
             p.drawRoundedRect(QRectF(barX, barY, barW, barH), 2.0, 2.0);
-            const qreal fillW = barW * (m_opacityPct / 100.0);
-            if (fillW > 0.5) {
-                p.setBrush(QColor(232, 152, 62));
-                p.drawRoundedRect(QRectF(barX, barY, fillW, barH), 2.0, 2.0);
+            if (m_barBipolar) {
+                const qreal midX = barX + barW * 0.5;
+                const qreal fillW = (barW * 0.5) * std::abs(m_barFrac);
+                if (fillW > 0.5) {
+                    p.setBrush(m_barFrac >= 0.0 ? QColor(110, 195, 120) : QColor(225, 110, 100));
+                    const qreal fx = (m_barFrac >= 0.0) ? midX : (midX - fillW);
+                    p.drawRoundedRect(QRectF(fx, barY, fillW, barH), 2.0, 2.0);
+                }
+                p.setBrush(QColor(255, 255, 255, 120));
+                p.drawRect(QRectF(midX - 0.5, barY - 1.0, 1.0, barH + 2.0));
+            } else {
+                const qreal fillW = barW * std::clamp(m_barFrac, 0.0, 1.0);
+                if (fillW > 0.5) {
+                    p.setBrush(QColor(232, 152, 62));
+                    p.drawRoundedRect(QRectF(barX, barY, fillW, barH), 2.0, 2.0);
+                }
             }
         } else if (m_mode == Mode::BlendMode) {
             QFont fDim = f;
@@ -210,7 +263,7 @@ protected:
     }
 
 private:
-    enum class Mode { Opacity, BlendMode, Toast };
+    enum class Mode { Bar, BlendMode, Toast };
 
     void positionAndShow(const QPoint &globalPos)
     {
@@ -221,7 +274,7 @@ private:
 
         int w = 130;
         int h = 34;
-        if (m_mode == Mode::Opacity) {
+        if (m_mode == Mode::Bar) {
             w = std::max(128, fmMain.horizontalAdvance(m_primary) + 28);
             h = 36;
         } else if (m_mode == Mode::BlendMode) {
@@ -254,7 +307,8 @@ private:
     }
 
     Mode m_mode = Mode::Toast;
-    int m_opacityPct = 100;
+    double m_barFrac = 1.0;
+    bool m_barBipolar = false;
     QString m_primary;
     QString m_prev;
     QString m_next;
@@ -290,6 +344,13 @@ HoverPanPlugin::HoverPanPlugin(QObject *parent, const QVariantList &)
     m_vReleaseDebounce.setInterval(55);
     connect(&m_vReleaseDebounce, &QTimer::timeout, this, &HoverPanPlugin::slotStopVGesture);
 
+    m_gTickTimer.setInterval(8);
+    connect(&m_gTickTimer, &QTimer::timeout, this, &HoverPanPlugin::slotGTick);
+
+    m_gReleaseDebounce.setSingleShot(true);
+    m_gReleaseDebounce.setInterval(55);
+    connect(&m_gReleaseDebounce, &QTimer::timeout, this, &HoverPanPlugin::slotStopGGesture);
+
     m_hud = new LayerGestureHud();
 
     qApp->installEventFilter(this);
@@ -302,6 +363,7 @@ HoverPanPlugin::~HoverPanPlugin()
     }
     slotStopPanning();
     slotStopVGesture();
+    slotStopGGesture();
     delete m_hud;
     m_hud = nullptr;
 }
@@ -478,6 +540,7 @@ void HoverPanPlugin::startVHold()
     m_vLastOpacityPct = m_vStartOpacityPct;
     m_vStartBlendIdx = blendIndexForId(node->compositeOpId());
     m_vLastBlendIdx = m_vStartBlendIdx;
+    m_vHoldTimer.start();
     m_vTickTimer.start();
 }
 
@@ -576,6 +639,9 @@ void HoverPanPlugin::slotVTick()
     const int dy = m_vStartPos.y() - cur.y(); // up is positive
 
     if (m_vAxis == VAxis::None) {
+        if (m_vHoldTimer.elapsed() < kVMinHoldMs) {
+            return;
+        }
         if (std::abs(dx) < kVDeadzonePx && std::abs(dy) < kVDeadzonePx) {
             return;
         }
@@ -609,12 +675,202 @@ void HoverPanPlugin::slotVTick()
 }
 
 // ---------------------------------------------------------------------------
+// G Contiguous Selection Gesture (vertical = threshold, horizontal = grow/shrink)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+KisSelectionOptions *findContiguousSelectionOptions(KisCanvas2 *canvas)
+{
+    if (!canvas) return nullptr;
+    if (KoToolManager::instance()->activeToolId() != QLatin1String("KisToolSelectContiguous")) {
+        return nullptr;
+    }
+    KoToolBase *tool = KoToolManager::instance()->toolById(canvas, QStringLiteral("KisToolSelectContiguous"));
+    if (!tool) return nullptr;
+    const auto widgets = tool->optionWidgets();
+    for (const QPointer<QWidget> &w : widgets) {
+        if (auto *opts = qobject_cast<KisSelectionOptions *>(w.data())) {
+            return opts;
+        }
+    }
+    return nullptr;
+}
+
+KisSliderSpinBox *findThresholdSlider(KisSelectionOptions *opts)
+{
+    if (!opts) return nullptr;
+    auto *section = qobject_cast<KisOptionCollectionWidgetWithHeader *>(
+        opts->widget(QStringLiteral("sectionSelectionExtent")));
+    if (!section) return nullptr;
+    return qobject_cast<KisSliderSpinBox *>(section->widget(QStringLiteral("sliderThreshold")));
+}
+
+} // namespace
+
+void HoverPanPlugin::startGHold()
+{
+    if (m_gHeld) return;
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    if (cursorOverIgnoredWidget() || isTextInputFocused()) return;
+
+    QWidget *cw = viewManager()->canvasBase()->canvasWidget();
+    if (!cw || !cw->isVisible() || !cw->underMouse()) return;
+
+    m_gHeld = true;
+    m_gInitialized = false;
+    m_gAxis = GAxis::None;
+    m_gStartPos = QCursor::pos();
+    m_gHoldTimer.start();
+    m_gTickTimer.start();
+}
+
+void HoverPanPlugin::slotStopGGesture()
+{
+    m_gReleaseDebounce.stop();
+    m_gTickTimer.stop();
+    if (!m_gHeld) return;
+
+    const bool didScrub = (m_gAxis != GAxis::None);
+    const bool wasContiguous = m_gInitialized
+        || (viewManager() && viewManager()->canvasBase()
+            && findContiguousSelectionOptions(viewManager()->canvasBase()) != nullptr);
+    m_gHeld = false;
+    m_gInitialized = false;
+    m_gAxis = GAxis::None;
+    if (didScrub) {
+        if (m_hud) m_hud->hide();
+        m_gLastTapTimer.invalidate();
+    } else if (wasContiguous) {
+        m_gLastTapTimer.start();
+    }
+}
+
+void HoverPanPlugin::resetContiguousDefaults()
+{
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    KisSelectionOptions *opts = findContiguousSelectionOptions(viewManager()->canvasBase());
+    if (!opts) return;
+    if (KisSliderSpinBox *slider = findThresholdSlider(opts)) {
+        slider->setValue(1);
+    }
+    opts->setGrowSelection(0);
+    if (m_hud) {
+        m_hud->showToast(QStringLiteral("Magic Wand Reset  ·  Threshold 1 · Grow 0 px"), QCursor::pos());
+    }
+}
+
+void HoverPanPlugin::applyContiguousThreshold(int val)
+{
+    val = std::clamp(val, 1, 100);
+    if (val == m_gLastThreshold) return;
+    m_gLastThreshold = val;
+
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    KisSelectionOptions *opts = findContiguousSelectionOptions(viewManager()->canvasBase());
+    if (KisSliderSpinBox *slider = findThresholdSlider(opts)) {
+        slider->setValue(val);
+    }
+}
+
+void HoverPanPlugin::applyContiguousGrow(int val)
+{
+    val = std::clamp(val, kGGrowMin, kGGrowMax);
+    if (val == m_gLastGrow) return;
+    m_gLastGrow = val;
+
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    if (KisSelectionOptions *opts = findContiguousSelectionOptions(viewManager()->canvasBase())) {
+        opts->setGrowSelection(val);
+    }
+}
+
+void HoverPanPlugin::slotGTick()
+{
+    if (!m_gHeld || !viewManager() || !viewManager()->canvasBase()) {
+        slotStopGGesture();
+        return;
+    }
+
+    if (!m_gInitialized) {
+        // Wait briefly after G press for Krita to finish switching to KisToolSelectContiguous.
+        // If G was the 2nd key of a chord (e.g. V,G or Q,G), activeToolId won't be Contiguous.
+        KisSelectionOptions *opts = findContiguousSelectionOptions(viewManager()->canvasBase());
+        if (!opts) {
+            if (m_gHoldTimer.elapsed() > 80) {
+                slotStopGGesture();
+            }
+            return;
+        }
+        KisSliderSpinBox *slider = findThresholdSlider(opts);
+        m_gStartThreshold = slider ? slider->value() : 8;
+        m_gLastThreshold = m_gStartThreshold;
+        m_gStartGrow = opts->growSelection();
+        m_gLastGrow = m_gStartGrow;
+        m_gInitialized = true;
+    }
+
+    const QPoint cur = QCursor::pos();
+    const int dx = cur.x() - m_gStartPos.x();
+    const int dy = m_gStartPos.y() - cur.y(); // up is positive
+
+    if (m_gAxis == GAxis::None) {
+        if (m_gHoldTimer.elapsed() < kGMinHoldMs) {
+            return;
+        }
+        if (std::abs(dx) < kGDeadzonePx && std::abs(dy) < kGDeadzonePx) {
+            return;
+        }
+        m_gAxis = (std::abs(dy) >= std::abs(dx)) ? GAxis::Threshold : GAxis::GrowShrink;
+        m_gStartPos = cur;
+        if (m_gAxis == GAxis::Threshold) {
+            if (m_hud) m_hud->showThreshold(m_gStartThreshold, cur);
+        } else {
+            if (m_hud) m_hud->showGrowShrink(m_gStartGrow, cur);
+        }
+        return;
+    }
+
+    if (m_gAxis == GAxis::Threshold) {
+        const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
+        const double mult = (mods & Qt::ControlModifier) ? 0.25 : 1.0;
+        int val = m_gStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        if (mods & Qt::ShiftModifier) {
+            val = std::max(1, int(std::round(val / 5.0)) * 5);
+        }
+        val = std::clamp(val, 1, 100);
+        applyContiguousThreshold(val);
+        if (m_hud) m_hud->showThreshold(val, cur);
+    } else if (m_gAxis == GAxis::GrowShrink) {
+        const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
+        int deltaPx = int(std::round(double(dx) / double(kGGrowStepPx)));
+        int val = m_gStartGrow + deltaPx;
+        if (mods & Qt::ShiftModifier) {
+            val = int(std::round(val / 5.0)) * 5;
+        }
+        val = std::clamp(val, kGGrowMin, kGGrowMax);
+        applyContiguousGrow(val);
+        if (m_hud) m_hud->showGrowShrink(val, cur);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global event filter
 // ---------------------------------------------------------------------------
 
 bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
 {
     const QEvent::Type t = event->type();
+    if (t == QEvent::Shortcut) {
+        // Any completed shortcut (e.g. V,Q / V,W / V,S where Qt fires Shortcut directly
+        // without sending ShortcutOverride for the 2nd key) cancels pending V/G tap state.
+        m_vLastTapTimer.invalidate();
+        m_gLastTapTimer.invalidate();
+        if (m_vHeld && m_vAxis == VAxis::None) {
+            cancelVHoldForChord();
+        }
+        return false;
+    }
     if (t != QEvent::KeyPress && t != QEvent::KeyRelease && t != QEvent::ShortcutOverride
         && t != QEvent::WindowDeactivate && t != QEvent::FocusOut) {
         return false;
@@ -626,6 +882,7 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
     if (t == QEvent::WindowDeactivate || t == QEvent::FocusOut) {
         if (m_panning) slotStopPanning();
         if (m_vHeld) cancelVHoldForChord();
+        if (m_gHeld) slotStopGGesture();
         m_vStaleChord = false;
         return false;
     }
@@ -643,6 +900,7 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
     // --- V Layer Gesture ---
     if (ke->key() == Qt::Key_V) {
         if (t == QEvent::ShortcutOverride) {
+            m_gLastTapTimer.invalidate();
             // Absorb auto-repeat or debounce-window V while held (prevents V,V from firing while holding).
             // Do NOT absorb the initial ShortcutOverride as it bubbles up the widget tree!
             if (m_vHeld && (ke->isAutoRepeat() || m_vReleaseDebounce.isActive())) {
@@ -683,20 +941,63 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
                 return false;
             }
         }
-    } else if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress) {
-        // Any non-modifier key pressed while V is held (before scrubbing) means user is completing V,<key>
+    } else if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress || t == QEvent::KeyRelease) {
+        // Any non-modifier key pressed/released while V is held (before scrubbing) means user completed V,<key>
         const bool isModKey = (ke->key() == Qt::Key_Shift || ke->key() == Qt::Key_Control
                                || ke->key() == Qt::Key_Alt || ke->key() == Qt::Key_Meta);
         if (!isModKey) {
             m_vLastTapTimer.invalidate();
+            if (ke->key() != Qt::Key_G) {
+                m_gLastTapTimer.invalidate();
+            }
             if (m_vHeld) {
                 if (m_vAxis == VAxis::None) {
                     cancelVHoldForChord();
-                } else {
-                    // Actively scrubbing: swallow stray keys
+                } else if (t != QEvent::KeyRelease) {
+                    // Actively scrubbing: swallow stray key presses
                     if (t == QEvent::ShortcutOverride) event->accept();
                     return true;
                 }
+            }
+        }
+    }
+
+    // --- G Contiguous Selection Gesture ---
+    if (ke->key() == Qt::Key_G && !m_vHeld) {
+        if (t == QEvent::ShortcutOverride) {
+            if (m_gHeld && (ke->isAutoRepeat() || m_gReleaseDebounce.isActive())) {
+                m_gReleaseDebounce.stop();
+                event->accept();
+                return true;
+            }
+            if (m_gHeld) {
+                return false;
+            }
+            // Double-tap G,G within 350ms -> reset Contiguous Selection to Threshold 1, Grow 0
+            if (!ke->isAutoRepeat() && ke->modifiers() == Qt::NoModifier
+                && m_gLastTapTimer.isValid() && m_gLastTapTimer.elapsed() <= kGDoubleTapMs
+                && !isTextInputFocused() && !cursorOverIgnoredWidget()) {
+                m_gLastTapTimer.invalidate();
+                event->accept();
+                resetContiguousDefaults();
+                return true;
+            }
+            if (!ke->isAutoRepeat() && ke->modifiers() == Qt::NoModifier) {
+                startGHold();
+            }
+            return false;
+        }
+        if (t == QEvent::KeyPress) {
+            if (m_gHeld && (ke->isAutoRepeat() || m_gReleaseDebounce.isActive())) {
+                m_gReleaseDebounce.stop();
+                return true;
+            }
+            return false;
+        }
+        if (t == QEvent::KeyRelease) {
+            if (m_gHeld) {
+                m_gReleaseDebounce.start();
+                return false;
             }
         }
     }
