@@ -1029,6 +1029,67 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
         return;
     }
 
+    // When soft-proofing is enabled, KisTextureTiles contain the proofed LUT output
+    // (e.g. greyscale or CMYK), which corrupts color-analysis preview modes (HSV, 4-split,
+    // Lab, Wavelet, Histogram). Sample directly from the un-proofed KisImage projection instead.
+    if (textures->softProofingActive() && m_canvas->image() && m_canvas->image()->projection()) {
+        const KoColorProfile *profile = nullptr;
+        auto intent = KoColorConversionTransformation::internalRenderingIntent();
+        auto flags = KoColorConversionTransformation::internalConversionFlags();
+        if (m_canvas->displayColorConverter()) {
+            const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
+            profile = cfg.profile;
+            intent = cfg.intent;
+            flags = cfg.conversionFlags;
+        }
+        QImage qimg = m_canvas->image()->projection()->convertToQImage(
+            profile, aligned.x(), aligned.y(), aligned.width(), aligned.height(), intent, flags);
+        if (!qimg.isNull()) {
+            if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
+                qimg = qimg.convertToFormat(QImage::Format_ARGB32);
+            }
+            if (m_animTex == 0) {
+                glGenTextures(1, &m_animTex);
+            }
+            QMatrix4x4 ortho;
+            ortho.ortho(float(viewRect.left()), float(viewRect.right()),
+                        float(viewRect.bottom()), float(viewRect.top()),
+                        -1.0f, 1.0f);
+            QMatrix4x4 post;
+            if (m_rotationSteps != 0) {
+                post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
+            }
+            if (mirrored) {
+                post.scale(-1.0f, 1.0f, 1.0f);
+            }
+            const QMatrix4x4 mvp = post * ortho;
+
+            m_tileProgram->bind();
+            m_tileProgram->setUniformValue("uMvp", mvp);
+            m_tileProgram->setUniformValue("uTex", 0);
+
+            glActiveTexture(GL_TEXTURE0);
+            glBindSampler(0, m_tileSampler);
+            glBindTexture(GL_TEXTURE_2D, m_animTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qimg.width(), qimg.height(), 0,
+                         GL_BGRA, GL_UNSIGNED_BYTE, qimg.constBits());
+
+            m_vao.bind();
+            drawQuad(float(aligned.left()), float(aligned.top()),
+                     float(aligned.right() + 1), float(aligned.bottom() + 1),
+                     0.0f, 0.0f, 1.0f, 1.0f);
+            m_vao.release();
+
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glBindSampler(0, 0);
+            m_tileProgram->release();
+        }
+        m_baseFbo->release();
+        return;
+    }
+
     // Build MVP: image coords -> [-1,1] NDC, then mirror, then 90-degree rotation
     QMatrix4x4 ortho;
     ortho.ortho(float(viewRect.left()), float(viewRect.right()),

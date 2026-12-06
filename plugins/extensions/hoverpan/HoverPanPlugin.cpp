@@ -84,6 +84,9 @@ constexpr int kGGrowMin = -40;
 constexpr int kGGrowMax = 40;
 constexpr int kGDoubleTapMs = 350;
 
+constexpr int kFCloseGapMax = 32;
+constexpr int kFCloseGapStepPx = 14; // 1px close gap per 14px horizontal move
+
 int blendIndexForId(const QString &id)
 {
     for (int i = 0; i < kBlendModeCount; ++i) {
@@ -149,6 +152,19 @@ public:
         m_barBipolar = true;
         const QString sign = (px > 0) ? QStringLiteral("+") : QString();
         m_primary = QStringLiteral("Grow / Shrink  %1%2 px").arg(sign).arg(px);
+        m_prev.clear();
+        m_next.clear();
+        positionAndShow(globalPos);
+    }
+
+    void showCloseGap(int px, const QPoint &globalPos)
+    {
+        m_hideTimer.stop();
+        m_mode = Mode::Bar;
+        px = std::clamp(px, 0, kFCloseGapMax);
+        m_barFrac = double(px) / double(kFCloseGapMax);
+        m_barBipolar = false;
+        m_primary = QStringLiteral("Close Gap  %1 px").arg(px);
         m_prev.clear();
         m_next.clear();
         positionAndShow(globalPos);
@@ -351,6 +367,13 @@ HoverPanPlugin::HoverPanPlugin(QObject *parent, const QVariantList &)
     m_gReleaseDebounce.setInterval(55);
     connect(&m_gReleaseDebounce, &QTimer::timeout, this, &HoverPanPlugin::slotStopGGesture);
 
+    m_fTickTimer.setInterval(8);
+    connect(&m_fTickTimer, &QTimer::timeout, this, &HoverPanPlugin::slotFTick);
+
+    m_fReleaseDebounce.setSingleShot(true);
+    m_fReleaseDebounce.setInterval(55);
+    connect(&m_fReleaseDebounce, &QTimer::timeout, this, &HoverPanPlugin::slotStopFGesture);
+
     m_hud = new LayerGestureHud();
 
     qApp->installEventFilter(this);
@@ -364,6 +387,7 @@ HoverPanPlugin::~HoverPanPlugin()
     slotStopPanning();
     slotStopVGesture();
     slotStopGGesture();
+    slotStopFGesture();
     delete m_hud;
     m_hud = nullptr;
 }
@@ -450,6 +474,12 @@ void HoverPanPlugin::slotPanTick()
     KisCanvas2 *canvas = viewManager()->canvasBase();
     const QPoint cur = QCursor::pos();
 
+    // Query live hardware modifier state directly so X11 auto-repeat KeyRelease/KeyPress
+    // pairs on Ctrl/Shift never cause zoom/rotate to flicker back into panning.
+    const Qt::KeyboardModifiers liveMods = QApplication::queryKeyboardModifiers();
+    m_ctrlHeld = bool(liveMods & Qt::ControlModifier);
+    m_shiftHeld = bool(liveMods & Qt::ShiftModifier);
+
     if (m_ctrlHeld) {
         if (!m_zooming) {
             if (!canvas->imageView()) return;
@@ -459,7 +489,7 @@ void HoverPanPlugin::slotPanTick()
             m_lastPos = cur;
             return;
         }
-        if (canvas->imageView()) {
+        if (cur.y() != m_lastPos.y() && canvas->imageView()) {
             const int totalDelta = m_zoomStartY - cur.y();
             const qreal newZoom = std::clamp(
                 m_zoomStartLevel * std::pow(2.0, totalDelta * 0.007),
@@ -855,6 +885,190 @@ void HoverPanPlugin::slotGTick()
 }
 
 // ---------------------------------------------------------------------------
+// F Fill Tool Gesture (vertical = threshold, horizontal = close gap, F,F = reset)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+KisOptionCollectionWidgetWithHeader *findFillExtentSection(KisCanvas2 *canvas)
+{
+    if (!canvas) return nullptr;
+    if (KoToolManager::instance()->activeToolId() != QLatin1String("KritaFill/KisToolFill")) {
+        return nullptr;
+    }
+    KoToolBase *tool = KoToolManager::instance()->toolById(canvas, QStringLiteral("KritaFill/KisToolFill"));
+    if (!tool) return nullptr;
+    const auto widgets = tool->optionWidgets();
+    for (const QPointer<QWidget> &w : widgets) {
+        if (auto *col = qobject_cast<KisOptionCollectionWidget *>(w.data())) {
+            if (auto *sec = qobject_cast<KisOptionCollectionWidgetWithHeader *>(
+                    col->widget(QStringLiteral("sectionRegionExtent")))) {
+                return sec;
+            }
+        }
+    }
+    return nullptr;
+}
+
+KisSliderSpinBox *findFillThresholdSlider(KisOptionCollectionWidgetWithHeader *sec)
+{
+    return sec ? qobject_cast<KisSliderSpinBox *>(sec->widget(QStringLiteral("sliderThreshold"))) : nullptr;
+}
+
+KisSliderSpinBox *findFillCloseGapSlider(KisOptionCollectionWidgetWithHeader *sec)
+{
+    return sec ? qobject_cast<KisSliderSpinBox *>(sec->widget(QStringLiteral("sliderCloseGap"))) : nullptr;
+}
+
+} // namespace
+
+void HoverPanPlugin::startFHold()
+{
+    if (m_fHeld) return;
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    if (cursorOverIgnoredWidget() || isTextInputFocused()) return;
+
+    QWidget *cw = viewManager()->canvasBase()->canvasWidget();
+    if (!cw || !cw->isVisible() || !cw->underMouse()) return;
+
+    m_fHeld = true;
+    m_fInitialized = false;
+    m_fAxis = FAxis::None;
+    m_fStartPos = QCursor::pos();
+    m_fHoldTimer.start();
+    m_fTickTimer.start();
+}
+
+void HoverPanPlugin::slotStopFGesture()
+{
+    m_fReleaseDebounce.stop();
+    m_fTickTimer.stop();
+    if (!m_fHeld) return;
+
+    const bool didScrub = (m_fAxis != FAxis::None);
+    const bool wasFill = m_fInitialized
+        || (viewManager() && viewManager()->canvasBase()
+            && findFillExtentSection(viewManager()->canvasBase()) != nullptr);
+    m_fHeld = false;
+    m_fInitialized = false;
+    m_fAxis = FAxis::None;
+    if (didScrub) {
+        if (m_hud) m_hud->hide();
+        m_fLastTapTimer.invalidate();
+    } else if (wasFill) {
+        m_fLastTapTimer.start();
+    }
+}
+
+void HoverPanPlugin::resetFillDefaults()
+{
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    auto *sec = findFillExtentSection(viewManager()->canvasBase());
+    if (!sec) return;
+    if (KisSliderSpinBox *s = findFillThresholdSlider(sec)) {
+        s->setValue(1);
+    }
+    if (KisSliderSpinBox *s = findFillCloseGapSlider(sec)) {
+        s->setValue(0);
+    }
+    if (m_hud) {
+        m_hud->showToast(QStringLiteral("Fill Reset  ·  Threshold 1 · Close Gap 0 px"), QCursor::pos());
+    }
+}
+
+void HoverPanPlugin::applyFillThreshold(int val)
+{
+    val = std::clamp(val, 1, 100);
+    if (val == m_fLastThreshold) return;
+    m_fLastThreshold = val;
+
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    if (KisSliderSpinBox *s = findFillThresholdSlider(findFillExtentSection(viewManager()->canvasBase()))) {
+        s->setValue(val);
+    }
+}
+
+void HoverPanPlugin::applyFillCloseGap(int val)
+{
+    val = std::clamp(val, 0, kFCloseGapMax);
+    if (val == m_fLastCloseGap) return;
+    m_fLastCloseGap = val;
+
+    if (!viewManager() || !viewManager()->canvasBase()) return;
+    if (KisSliderSpinBox *s = findFillCloseGapSlider(findFillExtentSection(viewManager()->canvasBase()))) {
+        s->setValue(val);
+    }
+}
+
+void HoverPanPlugin::slotFTick()
+{
+    if (!m_fHeld || !viewManager() || !viewManager()->canvasBase()) {
+        slotStopFGesture();
+        return;
+    }
+
+    if (!m_fInitialized) {
+        auto *sec = findFillExtentSection(viewManager()->canvasBase());
+        if (!sec) {
+            if (m_fHoldTimer.elapsed() > 80) {
+                slotStopFGesture();
+            }
+            return;
+        }
+        KisSliderSpinBox *st = findFillThresholdSlider(sec);
+        KisSliderSpinBox *sg = findFillCloseGapSlider(sec);
+        m_fStartThreshold = st ? st->value() : 8;
+        m_fLastThreshold = m_fStartThreshold;
+        m_fStartCloseGap = sg ? sg->value() : 0;
+        m_fLastCloseGap = m_fStartCloseGap;
+        m_fInitialized = true;
+    }
+
+    const QPoint cur = QCursor::pos();
+    const int dx = cur.x() - m_fStartPos.x();
+    const int dy = m_fStartPos.y() - cur.y(); // up is positive
+
+    if (m_fAxis == FAxis::None) {
+        if (m_fHoldTimer.elapsed() < kGMinHoldMs) {
+            return;
+        }
+        if (std::abs(dx) < kGDeadzonePx && std::abs(dy) < kGDeadzonePx) {
+            return;
+        }
+        m_fAxis = (std::abs(dy) >= std::abs(dx)) ? FAxis::Threshold : FAxis::CloseGap;
+        m_fStartPos = cur;
+        if (m_fAxis == FAxis::Threshold) {
+            if (m_hud) m_hud->showThreshold(m_fStartThreshold, cur);
+        } else {
+            if (m_hud) m_hud->showCloseGap(m_fStartCloseGap, cur);
+        }
+        return;
+    }
+
+    if (m_fAxis == FAxis::Threshold) {
+        const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
+        const double mult = (mods & Qt::ControlModifier) ? 0.25 : 1.0;
+        int val = m_fStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        if (mods & Qt::ShiftModifier) {
+            val = std::max(1, int(std::round(val / 5.0)) * 5);
+        }
+        val = std::clamp(val, 1, 100);
+        applyFillThreshold(val);
+        if (m_hud) m_hud->showThreshold(val, cur);
+    } else if (m_fAxis == FAxis::CloseGap) {
+        const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
+        int deltaPx = int(std::round(double(dx) / double(kFCloseGapStepPx)));
+        int val = m_fStartCloseGap + deltaPx;
+        if (mods & Qt::ShiftModifier) {
+            val = int(std::round(val / 4.0)) * 4;
+        }
+        val = std::clamp(val, 0, kFCloseGapMax);
+        applyFillCloseGap(val);
+        if (m_hud) m_hud->showCloseGap(val, cur);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global event filter
 // ---------------------------------------------------------------------------
 
@@ -863,9 +1077,10 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
     const QEvent::Type t = event->type();
     if (t == QEvent::Shortcut) {
         // Any completed shortcut (e.g. V,Q / V,W / V,S where Qt fires Shortcut directly
-        // without sending ShortcutOverride for the 2nd key) cancels pending V/G tap state.
+        // without sending ShortcutOverride for the 2nd key) cancels pending V/G/F tap state.
         m_vLastTapTimer.invalidate();
         m_gLastTapTimer.invalidate();
+        m_fLastTapTimer.invalidate();
         if (m_vHeld && m_vAxis == VAxis::None) {
             cancelVHoldForChord();
         }
@@ -883,6 +1098,7 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
         if (m_panning) slotStopPanning();
         if (m_vHeld) cancelVHoldForChord();
         if (m_gHeld) slotStopGGesture();
+        if (m_fHeld) slotStopFGesture();
         m_vStaleChord = false;
         return false;
     }
@@ -901,6 +1117,7 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
     if (ke->key() == Qt::Key_V) {
         if (t == QEvent::ShortcutOverride) {
             m_gLastTapTimer.invalidate();
+            m_fLastTapTimer.invalidate();
             // Absorb auto-repeat or debounce-window V while held (prevents V,V from firing while holding).
             // Do NOT absorb the initial ShortcutOverride as it bubbles up the widget tree!
             if (m_vHeld && (ke->isAutoRepeat() || m_vReleaseDebounce.isActive())) {
@@ -949,6 +1166,9 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
             m_vLastTapTimer.invalidate();
             if (ke->key() != Qt::Key_G) {
                 m_gLastTapTimer.invalidate();
+            }
+            if (ke->key() != Qt::Key_F) {
+                m_fLastTapTimer.invalidate();
             }
             if (m_vHeld) {
                 if (m_vAxis == VAxis::None) {
@@ -1002,15 +1222,53 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
         }
     }
 
+    // --- F Fill Tool Gesture ---
+    if (ke->key() == Qt::Key_F && !m_vHeld) {
+        if (t == QEvent::ShortcutOverride) {
+            if (m_fHeld && (ke->isAutoRepeat() || m_fReleaseDebounce.isActive())) {
+                m_fReleaseDebounce.stop();
+                event->accept();
+                return true;
+            }
+            if (m_fHeld) {
+                return false;
+            }
+            // Double-tap F,F within 350ms -> reset Fill Tool to Threshold 1, Close Gap 0
+            if (!ke->isAutoRepeat() && ke->modifiers() == Qt::NoModifier
+                && m_fLastTapTimer.isValid() && m_fLastTapTimer.elapsed() <= kGDoubleTapMs
+                && !isTextInputFocused() && !cursorOverIgnoredWidget()) {
+                m_fLastTapTimer.invalidate();
+                event->accept();
+                resetFillDefaults();
+                return true;
+            }
+            if (!ke->isAutoRepeat() && ke->modifiers() == Qt::NoModifier) {
+                startFHold();
+            }
+            return false;
+        }
+        if (t == QEvent::KeyPress) {
+            if (m_fHeld && (ke->isAutoRepeat() || m_fReleaseDebounce.isActive())) {
+                m_fReleaseDebounce.stop();
+                return true;
+            }
+            return false;
+        }
+        if (t == QEvent::KeyRelease) {
+            if (m_fHeld) {
+                m_fReleaseDebounce.start();
+                return false;
+            }
+        }
+    }
+
     // --- HoverPan (D) ---
-    // Track Ctrl (hover-zoom) and Shift (hover-rotate) while panning.
-    // Always return false so KisInputManager never misses modifier KeyRelease events.
+    // Pressing Ctrl/Shift while panning hands X11 auto-repeat over to the modifier key,
+    // so cancel any pending D release-debounce from the previous D auto-repeat cycle.
+    // Always return false so KisInputManager never misses modifier events.
     if (m_panning && (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)) {
-        const bool pressed = (t == QEvent::KeyPress || t == QEvent::ShortcutOverride);
-        if (ke->key() == Qt::Key_Control) {
-            m_ctrlHeld = pressed;
-        } else {
-            m_shiftHeld = pressed;
+        if (t == QEvent::KeyPress || t == QEvent::ShortcutOverride) {
+            m_releaseDebounce.stop();
         }
         return false;
     }

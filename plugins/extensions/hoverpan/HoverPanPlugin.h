@@ -30,6 +30,8 @@ private Q_SLOTS:
     void slotStopVGesture();
     void slotGTick();
     void slotStopGGesture();
+    void slotFTick();
+    void slotStopFGesture();
 
 private:
     enum class VAxis {
@@ -42,6 +44,12 @@ private:
         None = 0,
         Threshold,
         GrowShrink
+    };
+
+    enum class FAxis {
+        None = 0,
+        Threshold,
+        CloseGap
     };
 
     bool matchesShortcutKey(int key) const;
@@ -59,6 +67,11 @@ private:
     void resetContiguousDefaults();
     void applyContiguousThreshold(int val);
     void applyContiguousGrow(int val);
+
+    void startFHold();
+    void resetFillDefaults();
+    void applyFillThreshold(int val);
+    void applyFillCloseGap(int val);
 
     QPointer<KisAction> m_action;
     bool m_panning = false;
@@ -99,6 +112,20 @@ private:
     QTimer m_gReleaseDebounce;
     QElapsedTimer m_gHoldTimer;
     QElapsedTimer m_gLastTapTimer;
+
+    // F Fill Tool gesture state (vertical = threshold, horizontal = close gap, F,F = reset)
+    bool m_fHeld = false;
+    bool m_fInitialized = false;
+    FAxis m_fAxis = FAxis::None;
+    QPoint m_fStartPos;
+    int m_fStartThreshold = 8;
+    int m_fLastThreshold = -1;
+    int m_fStartCloseGap = 0;
+    int m_fLastCloseGap = -1;
+    QTimer m_fTickTimer;
+    QTimer m_fReleaseDebounce;
+    QElapsedTimer m_fHoldTimer;
+    QElapsedTimer m_fLastTapTimer;
 
     LayerGestureHud *m_hud = nullptr;
 };
