@@ -232,6 +232,9 @@ KisScratchPad::KisScratchPad(QWidget *parent)
 
 KisScratchPad::~KisScratchPad()
 {
+    m_undoStack.clear();
+    m_redoStack.clear();
+
     delete m_infoBuilder;
 
     delete m_undoAdapter;
@@ -418,6 +421,7 @@ void KisScratchPad::pointerMove(KoPointerEvent *event)
 
 void KisScratchPad::beginStroke(KoPointerEvent *event)
 {
+    pushUndoState(false);
 
     m_helper->initPaint(event,
                         documentToWidget().map(event->point),
@@ -818,7 +822,8 @@ void KisScratchPad::setupScratchPad(KisCanvasResourceProvider* resourceProvider,
     m_paintLayer->setGraphListener(m_nodeListener);
     m_paintLayer->paintDevice()->setDefaultBounds(new KisScratchPadDefaultBounds(this));
 
-    fillDefault();
+    fillDefaultImpl();
+    clearUndoHistory();
 }
 
 void KisScratchPad::setCutoutOverlayRect(const QRect& rc)
@@ -920,10 +925,12 @@ void KisScratchPad::loadScratchpadImage(QImage image)
 {
     if (!m_paintLayer) return;
 
+    pushUndoState(true);
+
     m_translateTransform.reset(); // image will be loaded at 0,0, so reset panning location
     updateTransformations();
 
-    fillDefault(); // wipes out whatever was there before
+    fillDefaultImpl(); // wipes out whatever was there before
 
     QRect imageSize = image.rect();
     KisPaintDeviceSP paintDevice = m_paintLayer->paintDevice();
@@ -940,6 +947,130 @@ void KisScratchPad::loadScratchpadImage(QImage image)
     }
 
     update();
+}
+
+void KisScratchPad::paintImageAt(const QImage &image, const QPoint &docPos)
+{
+    if (!m_paintLayer || image.isNull()) return;
+
+    pushUndoState(false);
+
+    KisPaintDeviceSP paintDevice = m_paintLayer->paintDevice();
+    KisPaintDeviceSP device = new KisPaintDevice(paintDevice->colorSpace());
+    device->convertFromQImage(image, 0);
+
+    {
+        KisUpdateSchedulerLockWithFeedback l(m_updateScheduler);
+        KisPainter painter(paintDevice);
+        painter.beginTransaction();
+        painter.bitBlt(docPos, device, image.rect());
+        painter.deleteTransaction();
+    }
+
+    update();
+    Q_EMIT contentChanged();
+}
+
+bool KisScratchPad::canUndo() const
+{
+    return !m_undoStack.isEmpty();
+}
+
+bool KisScratchPad::canRedo() const
+{
+    return !m_redoStack.isEmpty();
+}
+
+void KisScratchPad::clearUndoHistory()
+{
+    if (m_undoStack.isEmpty() && m_redoStack.isEmpty()) return;
+    m_undoStack.clear();
+    m_redoStack.clear();
+    Q_EMIT undoStateChanged();
+}
+
+void KisScratchPad::pushUndoState(bool saveTransform)
+{
+    if (!m_paintLayer) return;
+    {
+        KisUpdateSchedulerLockWithFeedback l(m_updateScheduler);
+        UndoEntry entry;
+        entry.device = new KisPaintDevice(*m_paintLayer->paintDevice(), KritaUtils::CopySnapshot, nullptr);
+        entry.translateTransform = m_translateTransform;
+        entry.restoreTransform = saveTransform;
+        m_undoStack.append(entry);
+        if (m_undoStack.size() > kMaxUndoSteps) {
+            m_undoStack.removeFirst();
+        }
+    }
+    m_redoStack.clear();
+    Q_EMIT undoStateChanged();
+}
+
+void KisScratchPad::undo()
+{
+    if (!m_paintLayer || m_undoStack.isEmpty()) return;
+    if (m_helper && m_helper->isRunning()) {
+        m_helper->endPaint();
+    }
+
+    UndoEntry target = m_undoStack.takeLast();
+    {
+        KisUpdateSchedulerLockWithFeedback l(m_updateScheduler);
+        UndoEntry current;
+        current.device = new KisPaintDevice(*m_paintLayer->paintDevice(), KritaUtils::CopySnapshot, nullptr);
+        current.translateTransform = m_translateTransform;
+        current.restoreTransform = target.restoreTransform;
+        m_redoStack.append(current);
+        if (m_redoStack.size() > kMaxUndoSteps) {
+            m_redoStack.removeFirst();
+        }
+        m_paintLayer->paintDevice()->makeFullCopyFrom(*target.device, KritaUtils::CopySnapshot, m_paintLayer.data());
+        m_paintLayer->paintDevice()->setDirty();
+    }
+
+    if (target.restoreTransform && target.translateTransform != m_translateTransform) {
+        m_translateTransform = target.translateTransform;
+        updateTransformations();
+        updateViewport();
+    }
+
+    update();
+    Q_EMIT contentChanged();
+    Q_EMIT undoStateChanged();
+}
+
+void KisScratchPad::redo()
+{
+    if (!m_paintLayer || m_redoStack.isEmpty()) return;
+    if (m_helper && m_helper->isRunning()) {
+        m_helper->endPaint();
+    }
+
+    UndoEntry target = m_redoStack.takeLast();
+    {
+        KisUpdateSchedulerLockWithFeedback l(m_updateScheduler);
+        UndoEntry current;
+        current.device = new KisPaintDevice(*m_paintLayer->paintDevice(), KritaUtils::CopySnapshot, nullptr);
+        current.translateTransform = m_translateTransform;
+        current.restoreTransform = target.restoreTransform;
+        m_undoStack.append(current);
+        if (m_undoStack.size() > kMaxUndoSteps) {
+            m_undoStack.removeFirst();
+        }
+        m_paintLayer->paintDevice()->makeFullCopyFrom(*target.device, KritaUtils::CopySnapshot, m_paintLayer.data());
+        m_paintLayer->paintDevice()->setDirty();
+    }
+
+    if (target.restoreTransform && target.translateTransform != m_translateTransform) {
+        m_translateTransform = target.translateTransform;
+        updateTransformations();
+        updateViewport();
+    }
+
+    update();
+    Q_EMIT contentChanged();
+    Q_EMIT undoStateChanged();
 }
 
 QImage KisScratchPad::copyScratchpadImageData()
@@ -987,6 +1118,13 @@ void KisScratchPad::slotScreenChanged(QScreen *screen)
 }
 
 void KisScratchPad::fillDefault()
+{
+    if (!m_paintLayer) return;
+    pushUndoState(false);
+    fillDefaultImpl();
+}
+
+void KisScratchPad::fillDefaultImpl()
 {
     if (!m_paintLayer) return;
     KisPaintDeviceSP paintDevice = m_paintLayer->paintDevice();

@@ -182,7 +182,16 @@ public Q_SLOTS:
 
     void loadScratchpadImage(QImage image);
 
+    void paintImageAt(const QImage &image, const QPoint &docPos);
+
     QImage copyScratchpadImageData();
+
+    bool canUndo() const;
+    bool canRedo() const;
+    void clearUndoHistory();
+
+    void undo();
+    void redo();
 
 Q_SIGNALS:
     /**
@@ -201,6 +210,8 @@ Q_SIGNALS:
      * @param rect new viewport bounds
      */
     void viewportChanged(const QRect rect);
+
+    void undoStateChanged();
 
 private Q_SLOTS:
     void slotScreenChanged(QScreen *screen);
@@ -245,6 +256,14 @@ private:
     friend KisScratchPadEventFilter;
 
     void resetWheelDelta();
+    void pushUndoState(bool saveTransform = false);
+    void fillDefaultImpl();
+
+    struct UndoEntry {
+        KisPaintDeviceSP device;
+        QTransform translateTransform;
+        bool restoreTransform = false;
+    };
 
 private:
     enum Mode {
@@ -303,6 +322,9 @@ private:
     int m_scaleBorderWidth;
 
     QImage m_presetImage;
+    QVector<UndoEntry> m_undoStack;
+    QVector<UndoEntry> m_redoStack;
+    static constexpr int kMaxUndoSteps = 50;
     QScopedPointer<KisScreenMigrationTracker> m_screenMigrationTracker;
     KisMultiSurfaceStateManager m_multiSurfaceStateManager;
     KisMultiSurfaceStateManager::State m_multiSurfaceState;

@@ -69,6 +69,7 @@ private Q_SLOTS:
 
 private:
     bool isDocumentAnimated() const;
+    void effectiveRange(int &outStart, int &outEnd) const;
     bool matchesActionKey(const QEvent *ev, const QString &actionName) const;
     void handleScrubMove(const QPoint &globalPos);
     void toggleTransport(bool pingPong);

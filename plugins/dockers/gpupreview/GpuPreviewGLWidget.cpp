@@ -12,11 +12,18 @@
 #include <cmath>
 
 #include <KoCanvasController.h>
+#include <KoCompositeOpRegistry.h>
 #include <KisDocument.h>
 #include <KisView.h>
 #include <kis_coordinates_converter.h>
 #include <kis_display_color_converter.h>
+#include <kis_group_layer.h>
 #include <kis_image.h>
+#include <kis_image_animation_interface.h>
+#include <kis_keyframe_channel.h>
+#include <kis_painter.h>
+#include <kis_raster_keyframe_channel.h>
+#include <kis_time_span.h>
 #include <opengl/kis_opengl_canvas2.h>
 #include <opengl/kis_opengl_image_textures.h>
 #include <opengl/kis_texture_tile.h>
@@ -418,10 +425,13 @@ GpuPreviewGLWidget::GpuPreviewGLWidget(QWidget *parent)
             this, &GpuPreviewGLWidget::slotTriggerUpdate);
     connect(&m_viewChangeCompressor, &KisSignalCompressor::timeout,
             this, &GpuPreviewGLWidget::slotTriggerUpdate);
+    connect(&m_animTimer, &QTimer::timeout,
+            this, &GpuPreviewGLWidget::slotAnimTick);
 }
 
 GpuPreviewGLWidget::~GpuPreviewGLWidget()
 {
+    m_animTimer.stop();
     if (m_glInitialized && context()) {
         makeCurrent();
         m_baseFbo.reset();
@@ -437,6 +447,10 @@ GpuPreviewGLWidget::~GpuPreviewGLWidget()
         if (m_tileSampler != 0) {
             glDeleteSamplers(1, &m_tileSampler);
             m_tileSampler = 0;
+        }
+        if (m_animTex != 0) {
+            glDeleteTextures(1, &m_animTex);
+            m_animTex = 0;
         }
         m_vbo.destroy();
         m_vao.destroy();
@@ -463,6 +477,10 @@ void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
 
     m_canvas = canvas;
 
+    if (m_animPlaying) {
+        setAnimationPlaying(false);
+    }
+
     if (m_canvas) {
         if (m_canvas->image()) {
             connect(m_canvas->image().data(), SIGNAL(sigImageUpdated(QRect)),
@@ -486,6 +504,7 @@ void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
         }
     }
 
+    updatePlayableState();
     requestRefresh();
 }
 
@@ -583,6 +602,7 @@ void GpuPreviewGLWidget::slotCanvasStateChanged()
 
 void GpuPreviewGLWidget::slotTriggerUpdate()
 {
+    updatePlayableState();
     if (isVisible()) {
         update();
     }
@@ -591,6 +611,7 @@ void GpuPreviewGLWidget::slotTriggerUpdate()
 void GpuPreviewGLWidget::showEvent(QShowEvent *event)
 {
     QOpenGLWidget::showEvent(event);
+    updatePlayableState();
     requestRefresh();
 }
 
@@ -607,11 +628,206 @@ void GpuPreviewGLWidget::mousePressEvent(QMouseEvent *event)
         return;
     }
     if (event->button() == Qt::LeftButton) {
-        requestRefresh();
+        if (canPlayAnimation() || m_animPlaying) {
+            toggleAnimationPlayback();
+        } else {
+            requestRefresh();
+        }
         event->accept();
         return;
     }
     QOpenGLWidget::mousePressEvent(event);
+}
+
+namespace {
+
+bool hasAnimatedNodeRecursive(KisNodeSP node)
+{
+    if (!node) return false;
+    if (node->isAnimated()) return true;
+    KisNodeSP child = node->firstChild();
+    while (child) {
+        if (hasAnimatedNodeRecursive(child)) return true;
+        child = child->nextSibling();
+    }
+    return false;
+}
+
+void maxKeyframeRecursive(KisNodeSP node, int &maxFrame)
+{
+    if (!node) return;
+    if (KisKeyframeChannel *ch = node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false)) {
+        const QSet<int> times = ch->allKeyframeTimes();
+        for (int t : times) {
+            if (t > maxFrame) maxFrame = t;
+        }
+    }
+    KisNodeSP child = node->firstChild();
+    while (child) {
+        maxKeyframeRecursive(child, maxFrame);
+        child = child->nextSibling();
+    }
+}
+
+} // namespace
+
+bool GpuPreviewGLWidget::animFrameRange(int &outStart, int &outEnd) const
+{
+    outStart = 0;
+    outEnd = 0;
+    if (!m_canvas || !m_canvas->image() || !m_canvas->image()->animationInterface()) {
+        return false;
+    }
+    KisImage *img = m_canvas->image().data();
+    KisImageAnimationInterface *anim = img->animationInterface();
+    if (!hasAnimatedNodeRecursive(img->root())) {
+        return false;
+    }
+    const KisTimeSpan active = anim->activePlaybackRange();
+    if (active.isValid() && !active.isInfinite() && active.end() > active.start()) {
+        outStart = active.start();
+        outEnd = active.end();
+        return true;
+    }
+    const KisTimeSpan doc = anim->documentPlaybackRange();
+    if (doc.isValid() && !doc.isInfinite() && doc.end() > doc.start()) {
+        outStart = doc.start();
+        outEnd = doc.end();
+        return true;
+    }
+    int maxKey = 0;
+    maxKeyframeRecursive(img->root(), maxKey);
+    if (maxKey > 0) {
+        outStart = 0;
+        outEnd = maxKey;
+        return true;
+    }
+    return false;
+}
+
+bool GpuPreviewGLWidget::canPlayAnimation() const
+{
+    int s = 0, e = 0;
+    return animFrameRange(s, e) && (e > s);
+}
+
+void GpuPreviewGLWidget::updatePlayableState()
+{
+    const bool playable = canPlayAnimation();
+    if (playable != m_lastPlayable) {
+        m_lastPlayable = playable;
+        Q_EMIT playableChanged(playable);
+    }
+}
+
+void GpuPreviewGLWidget::setAnimationPlaying(bool playing)
+{
+    if (playing) {
+        int start = 0, end = 0;
+        if (!animFrameRange(start, end) || end <= start) {
+            return;
+        }
+        KisImageAnimationInterface *anim = m_canvas->image()->animationInterface();
+        const int fps = std::max(1, anim->framerate());
+        if (!m_animPlaying) {
+            const int cur = anim->currentUITime();
+            m_animFrame = (cur >= start && cur <= end) ? cur : start;
+        }
+        m_animPlaying = true;
+        m_animTimer.start(std::max(16, int(std::round(1000.0 / double(fps)))));
+        Q_EMIT playingChanged(true);
+        if (isVisible()) {
+            update();
+        }
+    } else {
+        if (!m_animPlaying && !m_animTimer.isActive()) {
+            return;
+        }
+        m_animTimer.stop();
+        m_animPlaying = false;
+        Q_EMIT playingChanged(false);
+        if (isVisible()) {
+            update();
+        }
+    }
+}
+
+void GpuPreviewGLWidget::toggleAnimationPlayback()
+{
+    setAnimationPlaying(!m_animPlaying);
+}
+
+void GpuPreviewGLWidget::slotAnimTick()
+{
+    if (!m_animPlaying || !isVisible()) {
+        if (m_animPlaying && !isVisible()) {
+            setAnimationPlaying(false);
+        }
+        return;
+    }
+    int start = 0, end = 0;
+    if (!animFrameRange(start, end) || end <= start) {
+        setAnimationPlaying(false);
+        return;
+    }
+    if (m_animFrame < start || m_animFrame >= end) {
+        m_animFrame = start;
+    } else {
+        ++m_animFrame;
+    }
+    const int fps = std::max(1, m_canvas->image()->animationInterface()->framerate());
+    const int desiredMs = std::max(16, int(std::round(1000.0 / double(fps))));
+    if (m_animTimer.interval() != desiredMs) {
+        m_animTimer.setInterval(desiredMs);
+    }
+    update();
+}
+
+void GpuPreviewGLWidget::compositeNodeAtTime(KisNodeSP node, KisPaintDeviceSP dst,
+                                             const QRect &rect, int time)
+{
+    if (!node || !node->visible()) return;
+
+    if (dynamic_cast<KisGroupLayer *>(node.data())) {
+        const bool needsTemp = (node->parent() != nullptr) &&
+                               (node->opacity() < OPACITY_OPAQUE_U8 ||
+                                node->compositeOpId() != COMPOSITE_OVER);
+        KisPaintDeviceSP target = needsTemp
+                                      ? KisPaintDeviceSP(new KisPaintDevice(dst->colorSpace()))
+                                      : dst;
+        KisNodeSP child = node->firstChild();
+        while (child) {
+            compositeNodeAtTime(child, target, rect, time);
+            child = child->nextSibling();
+        }
+        if (needsTemp) {
+            KisPainter p(dst);
+            p.setOpacityU8(node->opacity());
+            p.setCompositeOpId(node->compositeOpId());
+            p.bitBlt(rect.topLeft(), target, rect);
+        }
+        return;
+    }
+
+    KisPaintDeviceSP srcDev;
+    if (node->isAnimated()) {
+        if (auto *rkc = dynamic_cast<KisRasterKeyframeChannel *>(
+                node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false))) {
+            KisRasterKeyframeSP kf = rkc->activeKeyframeAt<KisRasterKeyframe>(time);
+            if (!kf) return;
+            srcDev = new KisPaintDevice(node->paintDevice()->colorSpace());
+            kf->writeFrameToDevice(srcDev);
+        }
+    }
+    if (!srcDev) {
+        srcDev = node->projection();
+    }
+    if (!srcDev) return;
+
+    KisPainter painter(dst);
+    painter.setOpacityU8(node->opacity());
+    painter.setCompositeOpId(node->compositeOpId());
+    painter.bitBlt(rect.topLeft(), srcDev, rect);
 }
 
 QString GpuPreviewGLWidget::currentDocumentKey() const
@@ -864,6 +1080,99 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     m_baseFbo->release();
 }
 
+void GpuPreviewGLWidget::renderAnimFrameToBaseFbo(int frame, const QRectF &viewRect, bool mirrored,
+                                                  int fboW, int fboH)
+{
+    ensureFbo(m_baseFbo, fboW, fboH);
+    m_baseFbo->bind();
+    glViewport(0, 0, fboW, fboH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    KisImageWSP img = m_canvas ? m_canvas->image() : KisImageWSP();
+    if (!img || !img->root()) {
+        m_baseFbo->release();
+        return;
+    }
+
+    const QRect aligned = viewRect.toAlignedRect().intersected(img->bounds());
+    if (aligned.isEmpty()) {
+        m_baseFbo->release();
+        return;
+    }
+
+    KisPaintDeviceSP composite = new KisPaintDevice(img->colorSpace());
+    compositeNodeAtTime(img->root(), composite, aligned, frame);
+
+    const KoColorProfile *profile = nullptr;
+    auto intent = KoColorConversionTransformation::internalRenderingIntent();
+    auto flags = KoColorConversionTransformation::internalConversionFlags();
+    if (m_canvas->displayColorConverter()) {
+        const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
+        profile = cfg.profile;
+        intent = cfg.intent;
+        flags = cfg.conversionFlags;
+    }
+
+    QImage qimg = composite->convertToQImage(profile,
+                                             aligned.x(), aligned.y(),
+                                             aligned.width(), aligned.height(),
+                                             intent, flags);
+    if (qimg.isNull()) {
+        m_baseFbo->release();
+        return;
+    }
+    if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
+        qimg = qimg.convertToFormat(QImage::Format_ARGB32);
+    }
+
+    if (m_animTex == 0) {
+        glGenTextures(1, &m_animTex);
+    }
+
+    QMatrix4x4 ortho;
+    ortho.ortho(float(viewRect.left()), float(viewRect.right()),
+                float(viewRect.bottom()), float(viewRect.top()),
+                -1.0f, 1.0f);
+
+    QMatrix4x4 post;
+    if (m_rotationSteps != 0) {
+        post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
+    }
+    if (mirrored) {
+        post.scale(-1.0f, 1.0f, 1.0f);
+    }
+    const QMatrix4x4 mvp = post * ortho;
+
+    m_tileProgram->bind();
+    m_tileProgram->setUniformValue("uMvp", mvp);
+    m_tileProgram->setUniformValue("uTex", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, m_tileSampler);
+    glBindTexture(GL_TEXTURE_2D, m_animTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qimg.width(), qimg.height(), 0,
+                 GL_BGRA, GL_UNSIGNED_BYTE, qimg.constBits());
+
+    m_vao.bind();
+    drawQuad(float(aligned.left()), float(aligned.top()),
+             float(aligned.right() + 1), float(aligned.bottom() + 1),
+             0.0f, 0.0f, 1.0f, 1.0f);
+    m_vao.release();
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindSampler(0, 0);
+    m_tileProgram->release();
+    m_baseFbo->release();
+}
+
 void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
 {
     // Run 7 continuous B3-spline à-trous octaves (d = 1, 2, 4, 8, 16, 32, 64)
@@ -1035,8 +1344,12 @@ void GpuPreviewGLWidget::paintGL()
     const int fboW = qMax(1, int(std::round(drawW * distScale)));
     const int fboH = qMax(1, int(std::round(drawH * distScale)));
 
-    // Pass 1: gather visible KisTextureTiles straight from shared GL VRAM -> m_baseFbo
-    renderTilesToBaseFbo(viewRect, effectiveMirror, fboW, fboH);
+    // Pass 1: gather either live animation frame or shared KisTextureTiles -> m_baseFbo
+    if (m_animPlaying) {
+        renderAnimFrameToBaseFbo(m_animFrame, viewRect, effectiveMirror, fboW, fboH);
+    } else {
+        renderTilesToBaseFbo(viewRect, effectiveMirror, fboW, fboH);
+    }
 
     // Optional wavelet passes on GPU
     if (filterNeedsWavelet()) {

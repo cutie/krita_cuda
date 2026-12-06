@@ -56,6 +56,9 @@ private Q_SLOTS:
     void slotLockChanged(bool locked);
     void slotFlipChanged(bool flipped);
     void slotHistogramToggled(bool checked);
+    void slotPlayingChanged(bool playing);
+    void slotPlayableChanged(bool playable);
+    void slotTogglePlayAll();
 
 private:
     void loadSettings();
@@ -71,6 +74,7 @@ private:
     QToolButton *m_rotBtn = nullptr;
     QToolButton *m_flipBtn = nullptr;
     QToolButton *m_lockBtn = nullptr;
+    QToolButton *m_playBtn = nullptr;
     QToolButton *m_histBtn = nullptr;
 };
 

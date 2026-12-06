@@ -13,7 +13,7 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QKeySequence>
-#include <QPainter>
+#include <QMenu>
 #include <QPixmap>
 #include <QScreen>
 #include <QStandardPaths>
@@ -34,6 +34,7 @@
 #include <kis_action_manager.h>
 #include <kis_canvas2.h>
 #include <kis_canvas_resource_provider.h>
+#include <kis_icon_utils.h>
 #include <widgets/kis_scratch_pad.h>
 
 // ---------------------------------------------------------------------------
@@ -53,6 +54,7 @@ ScratchpadDocker::ScratchpadDocker()
     m_pad = new KisScratchPad(root);
     m_pad->setMinimumSize(100, 100);
     m_pad->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_pad->setFocusPolicy(Qt::ClickFocus);
     m_pad->setProperty("gumdrops_hoverpan_ignore", true);
     m_pad->setProperty("gumdrops_sample_surface", true);
     vbox->addWidget(m_pad, 1);
@@ -61,29 +63,33 @@ ScratchpadDocker::ScratchpadDocker()
     bar->setContentsMargins(0, 0, 0, 0);
     bar->setSpacing(2);
 
-    m_paintBtn = new QToolButton(root);
-    m_paintBtn->setText(i18n("Paint"));
-    m_paintBtn->setCheckable(true);
-    m_paintBtn->setChecked(true);
-    bar->addWidget(m_paintBtn);
+    const QSize iconSize(16, 16);
 
-    m_panBtn = new QToolButton(root);
-    m_panBtn->setText(i18n("Pan"));
-    m_panBtn->setCheckable(true);
-    bar->addWidget(m_panBtn);
+    m_undoBtn = new QToolButton(root);
+    m_undoBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("edit-undo")));
+    m_undoBtn->setIconSize(iconSize);
+    m_undoBtn->setToolTip(i18n("Undo (Ctrl+Z)"));
+    m_undoBtn->setEnabled(false);
+    bar->addWidget(m_undoBtn);
+
+    m_redoBtn = new QToolButton(root);
+    m_redoBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("edit-redo")));
+    m_redoBtn->setIconSize(iconSize);
+    m_redoBtn->setToolTip(i18n("Redo (Ctrl+Shift+Z)"));
+    m_redoBtn->setEnabled(false);
+    bar->addWidget(m_redoBtn);
 
     m_sampleBtn = new QToolButton(root);
-    m_sampleBtn->setText(i18n("Pick"));
+    m_sampleBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("krita_tool_color_sampler")));
+    m_sampleBtn->setIconSize(iconSize);
     m_sampleBtn->setCheckable(true);
+    m_sampleBtn->setToolTip(i18n("Pick color"));
     bar->addWidget(m_sampleBtn);
 
-    auto *pasteBtn = new QToolButton(root);
-    pasteBtn->setText(i18n("Paste"));
-    pasteBtn->setToolTip(i18n("Paste clipboard image into scratchpad"));
-    bar->addWidget(pasteBtn);
-
     auto *clearBtn = new QToolButton(root);
-    clearBtn->setText(i18n("Clear"));
+    clearBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("edit-delete")));
+    clearBtn->setIconSize(iconSize);
+    clearBtn->setToolTip(i18n("Clear scratchpad"));
     bar->addWidget(clearBtn);
 
     auto *resetBtn = new QToolButton(root);
@@ -91,26 +97,28 @@ ScratchpadDocker::ScratchpadDocker()
     resetBtn->setToolTip(i18n("Reset scratchpad zoom and pan"));
     bar->addWidget(resetBtn);
 
-    auto *loadBtn = new QToolButton(root);
-    loadBtn->setText(i18n("Load"));
-    bar->addWidget(loadBtn);
-
-    auto *saveBtn = new QToolButton(root);
-    saveBtn->setText(i18n("Save"));
-    bar->addWidget(saveBtn);
-
     bar->addStretch(1);
+
+    auto *gearBtn = new QToolButton(root);
+    gearBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("configure")));
+    gearBtn->setIconSize(iconSize);
+    gearBtn->setToolTip(i18n("Scratchpad options"));
+    gearBtn->setPopupMode(QToolButton::InstantPopup);
+    auto *gearMenu = new QMenu(gearBtn);
+    gearMenu->addAction(i18n("Load Image..."), this, &ScratchpadDocker::slotLoadImage);
+    gearMenu->addAction(i18n("Save Image..."), this, &ScratchpadDocker::slotSaveImage);
+    gearBtn->setMenu(gearMenu);
+    bar->addWidget(gearBtn);
+
     vbox->addLayout(bar, 0);
     setWidget(root);
 
-    connect(m_paintBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotSetModePaint);
-    connect(m_panBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotSetModePan);
-    connect(m_sampleBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotSetModeSample);
-    connect(pasteBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotPasteClipboard);
+    connect(m_undoBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotUndo);
+    connect(m_redoBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotRedo);
+    connect(m_sampleBtn, &QToolButton::toggled, this, &ScratchpadDocker::slotToggleSample);
     connect(clearBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotClear);
     connect(resetBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotResetView);
-    connect(loadBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotLoadImage);
-    connect(saveBtn, &QToolButton::clicked, this, &ScratchpadDocker::slotSaveImage);
+    connect(m_pad, &KisScratchPad::undoStateChanged, this, &ScratchpadDocker::slotUpdateUndoButtons);
 
     connect(m_pad, &KisScratchPad::scaleChanged, this, [this](qreal s) {
         if (s > 0.0) m_padScale = s;
@@ -193,6 +201,7 @@ void ScratchpadDocker::loadAutosave()
         QImage img(p);
         if (!img.isNull()) {
             m_pad->loadScratchpadImage(img);
+            m_pad->clearUndoHistory();
         }
     }
 }
@@ -207,35 +216,39 @@ void ScratchpadDocker::slotAutoSave()
     img.save(p, "PNG");
 }
 
-void ScratchpadDocker::slotSetModePaint()
+void ScratchpadDocker::slotToggleSample(bool checked)
 {
-    m_baseMode = QStringLiteral("painting");
-    m_paintBtn->setChecked(true);
-    m_panBtn->setChecked(false);
-    m_sampleBtn->setChecked(false);
-    if (!m_ctrlSampling && !m_pointerDown) m_pad->setModeType(m_baseMode);
+    m_baseMode = checked ? QStringLiteral("colorsampling") : QStringLiteral("painting");
+    if (!m_ctrlSampling && !m_pointerDown && m_setupDone) {
+        m_pad->setModeType(m_baseMode);
+    }
 }
 
-void ScratchpadDocker::slotSetModePan()
+void ScratchpadDocker::slotUndo()
 {
-    m_baseMode = QStringLiteral("panning");
-    m_paintBtn->setChecked(false);
-    m_panBtn->setChecked(true);
-    m_sampleBtn->setChecked(false);
-    if (!m_ctrlSampling && !m_pointerDown) m_pad->setModeType(m_baseMode);
+    if (!m_setupDone || !m_pad) return;
+    if (!m_pad->hasFocus()) m_pad->setFocus(Qt::OtherFocusReason);
+    m_pad->undo();
 }
 
-void ScratchpadDocker::slotSetModeSample()
+void ScratchpadDocker::slotRedo()
 {
-    m_baseMode = QStringLiteral("colorsampling");
-    m_paintBtn->setChecked(false);
-    m_panBtn->setChecked(false);
-    m_sampleBtn->setChecked(true);
-    if (!m_ctrlSampling && !m_pointerDown) m_pad->setModeType(m_baseMode);
+    if (!m_setupDone || !m_pad) return;
+    if (!m_pad->hasFocus()) m_pad->setFocus(Qt::OtherFocusReason);
+    m_pad->redo();
+}
+
+void ScratchpadDocker::slotUpdateUndoButtons()
+{
+    if (!m_pad) return;
+    if (m_undoBtn) m_undoBtn->setEnabled(m_pad->canUndo());
+    if (m_redoBtn) m_redoBtn->setEnabled(m_pad->canRedo());
 }
 
 void ScratchpadDocker::slotClear()
 {
+    if (!m_setupDone || !m_pad) return;
+    if (!m_pad->hasFocus()) m_pad->setFocus(Qt::OtherFocusReason);
     m_pad->fillDefault();
     m_autosaveTimer.start();
 }
@@ -248,35 +261,13 @@ void ScratchpadDocker::slotPasteClipboard()
     const QImage pasted = cb->image();
     if (pasted.isNull()) return;
 
-    // Visible viewport in pad coordinates
     const qreal s = (m_padScale > 0.0) ? m_padScale : 1.0;
     const QRect view(m_padViewTL, QSize(qRound(m_pad->width() / s), qRound(m_pad->height() / s)));
 
-    // Grab existing scratchpad content + its top-left in pad coordinates
-    const QRect cBounds = m_pad->contentBounds();
-    const QImage old = m_pad->copyScratchpadImageData();
-    const QPoint oldTL = cBounds.isValid() ? QPoint(qMin(0, cBounds.x()), qMin(0, cBounds.y())) : QPoint();
-    const QRect oldRect(oldTL, old.size());
-
-    // Place pasted image centered in the current visible viewport
     QRect at(QPoint(), pasted.size());
     at.moveCenter(view.center());
 
-    const QRect unionRect = old.isNull() ? at : at.united(oldRect);
-    QImage out(unionRect.size(), QImage::Format_ARGB32_Premultiplied);
-    out.fill(QColor(48, 48, 48));
-    {
-        QPainter p(&out);
-        if (!old.isNull()) {
-            p.drawImage(oldRect.topLeft() - unionRect.topLeft(), old);
-        }
-        p.drawImage(at.topLeft() - unionRect.topLeft(), pasted);
-    }
-
-    m_pad->loadScratchpadImage(out);
-    const QPoint newPan(view.x() - unionRect.x(), view.y() - unionRect.y());
-    m_pad->panTo(newPan.x(), newPan.y());
-    m_padViewTL = newPan;
+    m_pad->paintImageAt(pasted, at.topLeft());
     m_autosaveTimer.start();
 }
 
@@ -363,24 +354,36 @@ void ScratchpadDocker::setRoamingPicking(bool on)
     }
 }
 
+bool ScratchpadDocker::isScratchpadFocused() const
+{
+    QWidget *fw = QApplication::focusWidget();
+    return fw && fw->window() == window() && (fw == this || isAncestorOf(fw));
+}
+
 bool ScratchpadDocker::matchesActionKey(const QEvent *ev, const QString &actionName) const
 {
-    if (!m_viewManager || !m_viewManager->actionManager()) return false;
-    KisAction *a = m_viewManager->actionManager()->actionByName(actionName);
-    if (!a) return false;
     const auto *ke = static_cast<const QKeyEvent *>(ev);
     if (ke->isAutoRepeat() && actionName == QLatin1String("edit_paste")) {
         return false;
     }
-    const QList<QKeySequence> seqs = a->shortcuts();
-    if (actionName == QLatin1String("hover_pan")) {
-        for (const QKeySequence &s : seqs) {
-            if (s.count() == 1 && s[0].key() == ke->key()) return true;
+    if (m_viewManager && m_viewManager->actionManager()) {
+        KisAction *a = m_viewManager->actionManager()->actionByName(actionName);
+        if (a) {
+            const QList<QKeySequence> seqs = a->shortcuts();
+            if (actionName == QLatin1String("hover_pan")) {
+                for (const QKeySequence &s : seqs) {
+                    if (s.count() == 1 && s[0].key() == ke->key()) return true;
+                }
+                return false;
+            }
+            const QKeySequence pressed(ke->keyCombination());
+            if (seqs.contains(pressed)) return true;
         }
-        return false;
     }
-    const QKeySequence pressed(ke->keyCombination());
-    return seqs.contains(pressed);
+    if (actionName == QLatin1String("edit_undo")) return ke->matches(QKeySequence::Undo);
+    if (actionName == QLatin1String("edit_redo")) return ke->matches(QKeySequence::Redo);
+    if (actionName == QLatin1String("edit_paste")) return ke->matches(QKeySequence::Paste);
+    return false;
 }
 
 qreal ScratchpadDocker::minSafeScale() const
@@ -447,6 +450,33 @@ bool ScratchpadDocker::eventFilter(QObject *obj, QEvent *ev)
         return false;
     }
 
+    // Handle keyboard shortcuts when scratchpad is focused (or hovered for paste)
+    if (m_setupDone && m_pad->isVisible() && m_pad->isEnabled()
+        && (t == QEvent::ShortcutOverride || t == QEvent::KeyPress)) {
+        const bool focused = isScratchpadFocused();
+        if (focused && matchesActionKey(ev, QStringLiteral("edit_undo"))) {
+            if (t == QEvent::ShortcutOverride) {
+                ev->accept();
+                slotUndo();
+            }
+            return true;
+        }
+        if (focused && matchesActionKey(ev, QStringLiteral("edit_redo"))) {
+            if (t == QEvent::ShortcutOverride) {
+                ev->accept();
+                slotRedo();
+            }
+            return true;
+        }
+        if ((focused || m_pad->underMouse()) && matchesActionKey(ev, QStringLiteral("edit_paste"))) {
+            if (t == QEvent::ShortcutOverride) {
+                ev->accept();
+                slotPasteClipboard();
+            }
+            return true;
+        }
+    }
+
     if (!m_pad->isVisible() || !m_pad->isEnabled() || !m_pad->underMouse()) {
         m_panning = false;
         if (!m_pointerDown && m_ctrlSampling) {
@@ -463,12 +493,6 @@ bool ScratchpadDocker::eventFilter(QObject *obj, QEvent *ev)
         return false;
     }
 
-    if (t == QEvent::ShortcutOverride && matchesActionKey(ev, QStringLiteral("edit_paste"))) {
-        ev->accept();
-        slotPasteClipboard();
-        return true;
-    }
-
     if ((t == QEvent::ShortcutOverride || t == QEvent::KeyPress)
         && matchesActionKey(ev, QStringLiteral("hover_pan"))) {
         m_panReleaseTimer.stop();
@@ -481,6 +505,9 @@ bool ScratchpadDocker::eventFilter(QObject *obj, QEvent *ev)
     }
 
     if (isPress) {
+        if (!m_pad->hasFocus()) {
+            m_pad->setFocus(Qt::MouseFocusReason);
+        }
         m_pointerDown = true;
         const bool ctrlNow = bool(QApplication::keyboardModifiers() & Qt::ControlModifier);
         m_ctrlSampling = ctrlNow;

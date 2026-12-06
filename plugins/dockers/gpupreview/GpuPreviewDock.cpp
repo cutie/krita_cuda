@@ -84,10 +84,19 @@ void GpuPreviewHistogramBar::paintEvent(QPaintEvent * /*event*/)
 // GpuPreviewDock
 // ---------------------------------------------------------------------------
 
+namespace {
+QVector<GpuPreviewDock *> &allPreviewDocks()
+{
+    static QVector<GpuPreviewDock *> s_docks;
+    return s_docks;
+}
+} // namespace
+
 GpuPreviewDock::GpuPreviewDock(int slot)
     : QDockWidget(slot == 1 ? i18n("Preview") : i18n("Preview %1", slot))
     , m_slot(slot)
 {
+    allPreviewDocks().append(this);
     setObjectName(slot == 1
                       ? QStringLiteral("GpuPreviewDocker")
                       : QStringLiteral("GpuPreviewDocker%1").arg(slot));
@@ -138,6 +147,17 @@ GpuPreviewDock::GpuPreviewDock(int slot)
         "QToolButton:checked { background-color: #d9822b; border: 1px solid #f5c06b; }"));
     controls->addWidget(m_lockBtn);
 
+    m_playBtn = new QToolButton(root);
+    m_playBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("animation_play")));
+    m_playBtn->setIconSize(QSize(16, 16));
+    m_playBtn->setCheckable(true);
+    m_playBtn->setVisible(false);
+    m_playBtn->setToolTip(i18n("Play/stop animation preview (or click preview)"));
+    m_playBtn->setStyleSheet(QStringLiteral(
+        "QToolButton { padding: 2px 4px; border: 1px solid transparent; border-radius: 3px; }"
+        "QToolButton:checked { background-color: #3a8f4a; border: 1px solid #6bd67f; }"));
+    controls->addWidget(m_playBtn);
+
     m_histBtn = new QToolButton(root);
     m_histBtn->setText(i18n("Hist"));
     m_histBtn->setCheckable(true);
@@ -155,6 +175,8 @@ GpuPreviewDock::GpuPreviewDock(int slot)
             m_glWidget, &GpuPreviewGLWidget::setFlipOverride);
     connect(m_lockBtn, &QToolButton::toggled,
             m_glWidget, &GpuPreviewGLWidget::setLocked);
+    connect(m_playBtn, &QToolButton::toggled,
+            m_glWidget, &GpuPreviewGLWidget::setAnimationPlaying);
     connect(m_histBtn, &QToolButton::toggled,
             this, &GpuPreviewDock::slotHistogramToggled);
 
@@ -164,6 +186,10 @@ GpuPreviewDock::GpuPreviewDock(int slot)
             this, &GpuPreviewDock::slotLockChanged);
     connect(m_glWidget, &GpuPreviewGLWidget::flipChanged,
             this, &GpuPreviewDock::slotFlipChanged);
+    connect(m_glWidget, &GpuPreviewGLWidget::playingChanged,
+            this, &GpuPreviewDock::slotPlayingChanged);
+    connect(m_glWidget, &GpuPreviewGLWidget::playableChanged,
+            this, &GpuPreviewDock::slotPlayableChanged);
     connect(m_glWidget, &GpuPreviewGLWidget::histogramUpdated,
             m_histBar, &GpuPreviewHistogramBar::setData);
 
@@ -173,6 +199,7 @@ GpuPreviewDock::GpuPreviewDock(int slot)
 
 GpuPreviewDock::~GpuPreviewDock()
 {
+    allPreviewDocks().removeAll(this);
     saveSettings();
 }
 
@@ -222,7 +249,7 @@ void GpuPreviewDock::setViewManager(KisViewManager *viewManager)
         }
     };
 
-    bind(QStringLiteral("preview_refresh"), &GpuPreviewDock::slotRefresh);
+    bind(QStringLiteral("preview_refresh"), &GpuPreviewDock::slotTogglePlayAll);
     bind(QStringLiteral("preview_flip"), &GpuPreviewDock::slotFlip);
     bind(QStringLiteral("preview_next_filter"), &GpuPreviewDock::slotNextFilter);
     bind(QStringLiteral("preview_prev_filter"), &GpuPreviewDock::slotPrevFilter);
@@ -309,4 +336,47 @@ void GpuPreviewDock::slotHistogramToggled(bool checked)
     m_histBar->setVisible(checked);
     m_glWidget->setHistogramEnabled(checked);
     saveSettings();
+}
+
+void GpuPreviewDock::slotPlayingChanged(bool playing)
+{
+    if (m_playBtn->isChecked() != playing) {
+        m_playBtn->blockSignals(true);
+        m_playBtn->setChecked(playing);
+        m_playBtn->blockSignals(false);
+    }
+    m_playBtn->setIcon(KisIconUtils::loadIcon(
+        playing ? QStringLiteral("animation_stop") : QStringLiteral("animation_play")));
+    if (playing) {
+        m_playBtn->setVisible(true);
+    } else {
+        m_playBtn->setVisible(m_glWidget->canPlayAnimation());
+    }
+}
+
+void GpuPreviewDock::slotPlayableChanged(bool playable)
+{
+    m_playBtn->setVisible(playable || m_glWidget->isAnimationPlaying());
+}
+
+void GpuPreviewDock::slotTogglePlayAll()
+{
+    bool anyPlaying = false;
+    for (GpuPreviewDock *d : allPreviewDocks()) {
+        if (d && d->m_glWidget && d->m_glWidget->isAnimationPlaying()) {
+            anyPlaying = true;
+            break;
+        }
+    }
+    const bool target = !anyPlaying;
+    for (GpuPreviewDock *d : allPreviewDocks()) {
+        if (!d || !d->m_glWidget) continue;
+        if (target) {
+            if (d->isVisible() && d->m_glWidget->canPlayAnimation()) {
+                d->m_glWidget->setAnimationPlaying(true);
+            }
+        } else {
+            d->m_glWidget->setAnimationPlaying(false);
+        }
+    }
 }

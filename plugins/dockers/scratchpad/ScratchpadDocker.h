@@ -33,9 +33,10 @@ protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private Q_SLOTS:
-    void slotSetModePaint();
-    void slotSetModePan();
-    void slotSetModeSample();
+    void slotToggleSample(bool checked);
+    void slotUndo();
+    void slotRedo();
+    void slotUpdateUndoButtons();
     void slotClear();
     void slotPasteClipboard();
     void slotLoadImage();
@@ -45,6 +46,7 @@ private Q_SLOTS:
     void slotStopPan();
 
 private:
+    bool isScratchpadFocused() const;
     QString autosavePath() const;
     void loadAutosave();
     void setForegroundFromQColor(const QColor &c);
@@ -59,8 +61,8 @@ private:
     QPointer<KisCanvas2> m_canvas;
     KisScratchPad *m_pad = nullptr;
 
-    QToolButton *m_paintBtn = nullptr;
-    QToolButton *m_panBtn = nullptr;
+    QToolButton *m_undoBtn = nullptr;
+    QToolButton *m_redoBtn = nullptr;
     QToolButton *m_sampleBtn = nullptr;
 
     QString m_baseMode = QStringLiteral("painting");

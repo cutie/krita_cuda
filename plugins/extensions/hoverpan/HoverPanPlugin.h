@@ -4,12 +4,14 @@
 #ifndef HOVER_PAN_PLUGIN_H
 #define HOVER_PAN_PLUGIN_H
 
+#include <QElapsedTimer>
 #include <QPoint>
 #include <QPointer>
 #include <QTimer>
 #include <KisActionPlugin.h>
 
 class KisAction;
+class LayerGestureHud;
 
 class HoverPanPlugin : public KisActionPlugin
 {
@@ -24,11 +26,26 @@ protected:
 private Q_SLOTS:
     void slotPanTick();
     void slotStopPanning();
+    void slotVTick();
+    void slotStopVGesture();
 
 private:
+    enum class VAxis {
+        None = 0,
+        Opacity,
+        BlendMode
+    };
+
     bool matchesShortcutKey(int key) const;
     bool cursorOverIgnoredWidget() const;
+    bool isTextInputFocused() const;
     void startPanning();
+
+    void startVHold();
+    void cancelVHoldForChord();
+    void resetActiveLayerDefaults();
+    void applyOpacityPercent(int pct);
+    void applyBlendIndex(int idx);
 
     QPointer<KisAction> m_action;
     bool m_panning = false;
@@ -40,6 +57,21 @@ private:
     QPoint m_lastPos;
     QTimer m_panTimer;
     QTimer m_releaseDebounce;
+
+    // V layer gesture state (vertical = opacity, horizontal = blend mode, V,V = reset)
+    bool m_vHeld = false;
+    VAxis m_vAxis = VAxis::None;
+    bool m_vChordCleared = false;
+    bool m_vStaleChord = false;
+    QPoint m_vStartPos;
+    int m_vStartOpacityPct = 100;
+    int m_vLastOpacityPct = -1;
+    int m_vStartBlendIdx = 0;
+    int m_vLastBlendIdx = -1;
+    QTimer m_vTickTimer;
+    QTimer m_vReleaseDebounce;
+    QElapsedTimer m_vLastTapTimer;
+    LayerGestureHud *m_hud = nullptr;
 };
 
 #endif // HOVER_PAN_PLUGIN_H

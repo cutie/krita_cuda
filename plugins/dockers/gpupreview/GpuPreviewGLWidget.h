@@ -13,10 +13,13 @@
 #include <QPointer>
 #include <QRectF>
 #include <QHash>
+#include <QTimer>
 #include <QVector>
 #include <memory>
 
 #include <kis_canvas2.h>
+#include <kis_node.h>
+#include <kis_paint_device.h>
 #include <kis_signal_compressor.h>
 
 enum class GpuPreviewFilter {
@@ -91,6 +94,11 @@ public:
     void setHistogramEnabled(bool enabled);
     bool histogramEnabled() const { return m_histogramEnabled; }
 
+    bool canPlayAnimation() const;
+    bool isAnimationPlaying() const { return m_animPlaying; }
+    void setAnimationPlaying(bool playing);
+    void toggleAnimationPlayback();
+
     void requestRefresh();
 
     static QString filterName(GpuPreviewFilter f);
@@ -101,6 +109,8 @@ Q_SIGNALS:
     void flipChanged(bool flipped);
     void rotationChanged(int steps);
     void histogramUpdated(const GpuPreviewHistogramData &data);
+    void playingChanged(bool playing);
+    void playableChanged(bool playable);
 
 protected:
     void initializeGL() override;
@@ -113,17 +123,22 @@ private Q_SLOTS:
     void slotImageUpdated(const QRect &rc);
     void slotCanvasStateChanged();
     void slotTriggerUpdate();
+    void slotAnimTick();
 
 private:
     QString currentDocumentKey() const;
     QRectF computeViewImageRect(bool &outMirrored) const;
     float distanceScaleForFilter() const;
     bool filterNeedsWavelet() const;
+    bool animFrameRange(int &outStart, int &outEnd) const;
+    void updatePlayableState();
+    void compositeNodeAtTime(KisNodeSP node, KisPaintDeviceSP dst, const QRect &rect, int time);
 
     void ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h,
                    GLenum internalFormat = GL_RGBA8);
     void buildShaders();
     void renderTilesToBaseFbo(const QRectF &viewRect, bool mirrored, int fboW, int fboH);
+    void renderAnimFrameToBaseFbo(int frame, const QRectF &viewRect, bool mirrored, int fboW, int fboH);
     void runWaveletPasses(int fboW, int fboH);
     void computeHistogramFromBaseFbo();
     void drawQuad(float x0, float y0, float x1, float y1,
@@ -143,6 +158,11 @@ private:
 
     bool m_glInitialized = false;
     GLuint m_tileSampler = 0;
+    GLuint m_animTex = 0;
+    QTimer m_animTimer;
+    int m_animFrame = 0;
+    bool m_animPlaying = false;
+    bool m_lastPlayable = false;
     QOpenGLVertexArrayObject m_vao;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
 

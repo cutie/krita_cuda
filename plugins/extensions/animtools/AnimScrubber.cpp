@@ -179,6 +179,23 @@ bool AnimScrubber::isDocumentAnimated() const
     return m_vm->image()->animationInterface()->hasAnimation();
 }
 
+void AnimScrubber::effectiveRange(int &outStart, int &outEnd) const
+{
+    outStart = 0;
+    outEnd = 0;
+    if (!m_vm || !m_vm->image()) return;
+    KisImage *img = m_vm->image().data();
+    if (m_clipLocked) {
+        playbackSpan(img, outStart, outEnd);
+        return;
+    }
+    int ps = 0, pe = 0;
+    playbackSpan(img, ps, pe);
+    const int lastKey = lastKeyframeAcrossAllLayers(img);
+    outStart = 0;
+    outEnd = (lastKey > 0) ? lastKey : pe;
+}
+
 void AnimScrubber::seekToFrame(int frame)
 {
     if (!m_vm || !m_vm->image() || !m_vm->image()->animationInterface()) return;
@@ -189,8 +206,12 @@ void AnimScrubber::seekToFrame(int frame)
         int start = 0, end = 0;
         playbackSpan(m_vm->image().data(), start, end);
         if (end > start) {
-            const int span = end - start + 1;
-            frame = start + (((frame - start) % span) + span) % span;
+            if (m_mode == AnimScrubMode::Block) {
+                frame = std::clamp(frame, start, end);
+            } else {
+                const int span = end - start + 1;
+                frame = start + (((frame - start) % span) + span) % span;
+            }
         }
     }
 
@@ -201,26 +222,65 @@ void AnimScrubber::seekToFrame(int frame)
 
 void AnimScrubber::stepFrame(int delta)
 {
-    if (!m_vm || !m_vm->image() || !m_vm->image()->animationInterface()) return;
-    const int cur = m_vm->image()->animationInterface()->currentUITime();
+    if (!m_vm || !m_vm->image() || !m_vm->image()->animationInterface() || delta == 0) return;
+    KisImageAnimationInterface *anim = m_vm->image()->animationInterface();
+    const int cur = anim->currentUITime();
+    int start = 0, end = 0;
+    effectiveRange(start, end);
 
     if (m_mode == AnimScrubMode::Keyframe) {
         const QVector<int> keys = activeLayerKeyframes(m_vm);
         if (!keys.isEmpty()) {
             if (delta > 0) {
                 for (int k : keys) {
+                    if (m_clipLocked && (k < start || k > end)) continue;
                     if (k > cur) { seekToFrame(k); return; }
                 }
-                if (m_clipLocked) seekToFrame(keys.first());
-            } else if (delta < 0) {
-                for (int i = keys.size() - 1; i >= 0; --i) {
-                    if (keys[i] < cur) { seekToFrame(keys[i]); return; }
+                if (m_clipLocked) {
+                    for (int k : keys) {
+                        if (k >= start && k <= end) { seekToFrame(k); return; }
+                    }
                 }
-                if (m_clipLocked) seekToFrame(keys.last());
+            } else {
+                for (int i = keys.size() - 1; i >= 0; --i) {
+                    const int k = keys[i];
+                    if (m_clipLocked && (k < start || k > end)) continue;
+                    if (k < cur) { seekToFrame(k); return; }
+                }
+                if (m_clipLocked) {
+                    for (int i = keys.size() - 1; i >= 0; --i) {
+                        if (keys[i] >= start && keys[i] <= end) { seekToFrame(keys[i]); return; }
+                    }
+                }
             }
             return;
         }
     }
+
+    if (m_mode == AnimScrubMode::Block) {
+        int target = cur + delta;
+        if (end > start) {
+            target = std::clamp(target, start, end);
+        } else {
+            target = std::max(0, target);
+        }
+        if (anim->currentUITime() != target) {
+            anim->switchCurrentTimeAsync(target, KisImageAnimationInterface::STAO_NONE);
+        }
+        return;
+    }
+
+    // Normal & SingleFrame: wrap within effective range
+    if (end > start) {
+        const int span = end - start + 1;
+        const int pos = std::clamp(cur, start, end);
+        const int next = start + (((pos - start + delta) % span) + span) % span;
+        if (anim->currentUITime() != next) {
+            anim->switchCurrentTimeAsync(next, KisImageAnimationInterface::STAO_NONE);
+        }
+        return;
+    }
+
     seekToFrame(cur + delta);
 }
 
@@ -380,6 +440,13 @@ void AnimScrubber::slotScrubReleaseTimeout()
 
 void AnimScrubber::handleScrubMove(const QPoint &globalPos)
 {
+    // Ignore cursor jitter briefly right after an A/D step
+    if (m_lastStepTimer.isValid() && m_lastStepTimer.elapsed() < m_adCooldownMs) {
+        m_lastCursor = globalPos;
+        m_accumPx = 0.0;
+        return;
+    }
+
     const int dx = globalPos.x() - m_lastCursor.x();
     m_lastCursor = globalPos;
     if (dx == 0) return;
@@ -465,9 +532,14 @@ bool AnimScrubber::eventFilter(QObject * /*obj*/, QEvent *ev)
         const bool fwd  = matchesActionKey(ev, QStringLiteral("anim_scrub_step_forward")) || ke->key() == Qt::Key_D;
         if (back || fwd) {
             ev->accept();
-            if (t == QEvent::KeyPress) {
-                if (!ke->isAutoRepeat() || !m_lastStepTimer.isValid() || m_lastStepTimer.elapsed() >= m_adCooldownMs) {
+            m_scrubReleaseTimer.stop();
+            if (t == QEvent::ShortcutOverride) {
+                // SingleFrame steps once per tap (no hold-repeat);
+                // Normal, Block, and Keyframe repeat while held.
+                if (!ke->isAutoRepeat() || m_mode != AnimScrubMode::SingleFrame) {
                     m_lastStepTimer.start();
+                    m_accumPx = 0.0;
+                    m_lastCursor = QCursor::pos();
                     stepFrame(fwd ? 1 : -1);
                 }
             }

@@ -3,7 +3,7 @@
     <Actions category="Preview">
         <text>Preview</text>
         <Action name="preview_refresh">
-            <text>Refresh preview</text>
+            <text>Play/Stop preview animation</text>
             <shortcut></shortcut>
             <isCheckable>false</isCheckable>
         </Action>
