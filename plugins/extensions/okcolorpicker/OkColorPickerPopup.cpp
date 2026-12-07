@@ -29,6 +29,8 @@
 #include <kis_canvas_resource_provider.h>
 #include <kis_image.h>
 #include <kis_selection.h>
+#include <kis_selection_decoration.h>
+#include <kis_selection_manager.h>
 
 // ---------------------------------------------------------------------------
 // OkCanvasColorOverlay
@@ -294,6 +296,7 @@ OkColorPickerPopup::OkColorPickerPopup(KisViewManager *vm, QWidget *parent)
 
 OkColorPickerPopup::~OkColorPickerPopup()
 {
+    restoreShopAnts();
     delete m_tooltip;
     delete m_canvasOverlay;
 }
@@ -362,9 +365,39 @@ void OkColorPickerPopup::showAtCursor()
 
 void OkColorPickerPopup::shopLastStroke()
 {
+    hideShopAnts();
     showAtCursor();
     m_shopMode = true;
     showModeToast(QStringLiteral("Shop Stroke (middle-click / drag to refill)"));
+}
+
+void OkColorPickerPopup::hideShopAnts()
+{
+    if (m_antsHiddenByShop) return;
+    if (OkColor::readSetting(QStringLiteral("shop_hide_ants"), QStringLiteral("1")) == QLatin1String("0")) {
+        return;
+    }
+    if (!m_vm || !m_vm->canvasBase() || !m_vm->selectionManager()) return;
+    KisSelectionDecoration *deco = qobject_cast<KisSelectionDecoration *>(
+        m_vm->canvasBase()->decoration(QStringLiteral("selection")).data());
+    if (deco && deco->selectionVisible()) {
+        m_vm->selectionManager()->toggleDisplaySelection();
+        m_vm->canvasBase()->updateCanvas();
+        m_antsHiddenByShop = true;
+    }
+}
+
+void OkColorPickerPopup::restoreShopAnts()
+{
+    if (!m_antsHiddenByShop) return;
+    m_antsHiddenByShop = false;
+    if (!m_vm || !m_vm->canvasBase() || !m_vm->selectionManager()) return;
+    KisSelectionDecoration *deco = qobject_cast<KisSelectionDecoration *>(
+        m_vm->canvasBase()->decoration(QStringLiteral("selection")).data());
+    if (deco && !deco->selectionVisible()) {
+        m_vm->selectionManager()->toggleDisplaySelection();
+        m_vm->canvasBase()->updateCanvas();
+    }
 }
 
 void OkColorPickerPopup::toggleRingMode()
@@ -738,5 +771,6 @@ void OkColorPickerPopup::hideEvent(QHideEvent *event)
     m_tooltipTimer.stop();
     m_tooltip->hide();
     m_shopMode = false;
+    restoreShopAnts();
     QWidget::hideEvent(event);
 }

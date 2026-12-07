@@ -105,6 +105,8 @@ private:
     void cycleColorSpace(bool reverse);
     void showModeToast(const QString &text);
     void fillSelection();
+    void hideShopAnts();
+    void restoreShopAnts();
     bool matchesSpawnShortcut(QKeyEvent *event) const;
     QVector<CycleEntry> parseCycleOrder() const;
     QStringList currentReadoutLines() const;
@@ -133,6 +135,7 @@ private:
     bool m_dragging = false;
     bool m_applyPending = false;
     bool m_shopMode = false;
+    bool m_antsHiddenByShop = false;
 
     QElapsedTimer m_lastSTap;
     QElapsedTimer m_lastFill;
