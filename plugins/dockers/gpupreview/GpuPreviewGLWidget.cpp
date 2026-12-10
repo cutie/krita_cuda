@@ -3,17 +3,22 @@
  */
 #include "GpuPreviewGLWidget.h"
 
-#include <QMouseEvent>
-#include <QMatrix4x4>
-#include <QOpenGLContext>
+#include <QApplication>
+#include <QCoreApplication>
 #include <QDebug>
+#include <QMatrix4x4>
+#include <QMouseEvent>
+#include <QOpenGLContext>
+#include <QThread>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include <KoCanvasController.h>
 #include <KoCompositeOpRegistry.h>
 #include <KisDocument.h>
+#include <KisGpuMergeHook.h>
 #include <KisView.h>
 #include <kis_coordinates_converter.h>
 #include <kis_display_color_converter.h>
@@ -413,28 +418,307 @@ GpuPreviewFilter GpuPreviewGLWidget::filterFromName(const QString &name)
     return GpuPreviewFilter::Normal;
 }
 
-GpuPreviewGLWidget::GpuPreviewGLWidget(QWidget *parent)
+namespace {
+
+void compositeNodeAtTimeWorker(KisNodeSP node, KisPaintDeviceSP dst,
+                               const QRect &rect, int time)
+{
+    if (!node || !node->visible()) return;
+    if (KisGpuMergeHook::isGpuStrokeActive()) return;
+
+    if (dynamic_cast<KisGroupLayer *>(node.data())) {
+        const bool needsTemp = (node->parent() != nullptr) &&
+                               (node->opacity() < OPACITY_OPAQUE_U8 ||
+                                node->compositeOpId() != COMPOSITE_OVER);
+        KisPaintDeviceSP target = needsTemp
+                                      ? KisPaintDeviceSP(new KisPaintDevice(dst->colorSpace()))
+                                      : dst;
+        KisNodeSP child = node->firstChild();
+        while (child) {
+            compositeNodeAtTimeWorker(child, target, rect, time);
+            if (KisGpuMergeHook::isGpuStrokeActive()) return;
+            child = child->nextSibling();
+        }
+        if (needsTemp) {
+            KisPainter p(dst);
+            p.setOpacityU8(node->opacity());
+            p.setCompositeOpId(node->compositeOpId());
+            p.bitBlt(rect.topLeft(), target, rect);
+        }
+        return;
+    }
+
+    KisPaintDeviceSP srcDev;
+    if (node->isAnimated()) {
+        if (auto *rkc = dynamic_cast<KisRasterKeyframeChannel *>(
+                node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false))) {
+            KisRasterKeyframeSP kf = rkc->activeKeyframeAt<KisRasterKeyframe>(time);
+            if (!kf) return;
+            srcDev = new KisPaintDevice(node->paintDevice()->colorSpace());
+            kf->writeFrameToDevice(srcDev);
+        }
+    }
+    if (!srcDev) {
+        srcDev = node->projection();
+    }
+    if (!srcDev) return;
+
+    KisPainter painter(dst);
+    painter.setOpacityU8(node->opacity());
+    painter.setCompositeOpId(node->compositeOpId());
+    painter.bitBlt(rect.topLeft(), srcDev, rect);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// GpuPreviewWorker (dedicated low-priority background thread)
+// ---------------------------------------------------------------------------
+
+GpuPreviewWorker::GpuPreviewWorker(QObject *parent)
+    : QObject(parent)
+{
+}
+
+GpuPreviewWorker *GpuPreviewWorker::instance()
+{
+    static GpuPreviewWorker *s_worker = nullptr;
+    static QThread *s_thread = nullptr;
+    if (!s_worker) {
+        qRegisterMetaType<GpuPreviewHistogramData>("GpuPreviewHistogramData");
+        qRegisterMetaType<KisImageWSP>("KisImageWSP");
+        s_thread = new QThread();
+        s_thread->setObjectName(QStringLiteral("GpuPreviewWorker"));
+        s_worker = new GpuPreviewWorker();
+        s_worker->moveToThread(s_thread);
+        QObject::connect(s_thread, &QThread::finished, s_worker, &QObject::deleteLater);
+        if (QCoreApplication *app = QCoreApplication::instance()) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, [t = s_thread]() {
+                t->quit();
+                t->wait(1000);
+            });
+        }
+        s_thread->start(QThread::LowPriority);
+    }
+    return s_worker;
+}
+
+void GpuPreviewWorker::captureSoftProof(quintptr widgetId,
+                                        quint64 generation,
+                                        KisImageWSP image,
+                                        QRectF viewRect,
+                                        QRect aligned,
+                                        bool mirrored,
+                                        int targetW,
+                                        int targetH,
+                                        const KoColorProfile *profile,
+                                        int intent,
+                                        int conversionFlags)
+{
+    KisImageSP img = image.toStrongRef();
+    if (!img || !img->projection() || aligned.isEmpty()) return;
+
+    // Drawing always takes priority: yield immediately if a stroke is active or
+    // the image is busy (never block the main canvas or wait on a barrier).
+    if (KisGpuMergeHook::isGpuStrokeActive() || !img->isIdle()) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+    if (!img->tryBarrierLock(true)) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+
+    QImage qimg = img->projection()->convertToQImage(
+        profile,
+        aligned.x(), aligned.y(),
+        aligned.width(), aligned.height(),
+        static_cast<KoColorConversionTransformation::Intent>(intent),
+        static_cast<KoColorConversionTransformation::ConversionFlags>(conversionFlags));
+    img->unlock();
+
+    if (qimg.isNull()) return;
+    if (KisGpuMergeHook::isGpuStrokeActive()) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+
+    // Downscale on the worker thread so the GL upload is tiny (~300px, <0.05ms).
+    const int maxW = qMax(64, targetW * 2);
+    const int maxH = qMax(64, targetH * 2);
+    if (qimg.width() > maxW || qimg.height() > maxH) {
+        qimg = qimg.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
+        qimg = qimg.convertToFormat(QImage::Format_ARGB32);
+    }
+
+    Q_EMIT softProofReady(widgetId, generation, qimg, viewRect, aligned, mirrored);
+}
+
+void GpuPreviewWorker::renderAnimFrame(quintptr widgetId,
+                                       quint64 generation,
+                                       KisImageWSP image,
+                                       int frame,
+                                       QRectF viewRect,
+                                       QRect aligned,
+                                       bool mirrored,
+                                       int targetW,
+                                       int targetH,
+                                       const KoColorProfile *profile,
+                                       int intent,
+                                       int conversionFlags)
+{
+    KisImageSP img = image.toStrongRef();
+    if (!img || !img->root() || aligned.isEmpty()) return;
+
+    if (KisGpuMergeHook::isGpuStrokeActive() || !img->isIdle()) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+    if (!img->tryBarrierLock(true)) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+
+    KisPaintDeviceSP composite = new KisPaintDevice(img->colorSpace());
+    compositeNodeAtTimeWorker(img->root(), composite, aligned, frame);
+    const bool aborted = KisGpuMergeHook::isGpuStrokeActive();
+    QImage qimg;
+    if (!aborted) {
+        qimg = composite->convertToQImage(
+            profile,
+            aligned.x(), aligned.y(),
+            aligned.width(), aligned.height(),
+            static_cast<KoColorConversionTransformation::Intent>(intent),
+            static_cast<KoColorConversionTransformation::ConversionFlags>(conversionFlags));
+    }
+    img->unlock();
+
+    if (aborted || KisGpuMergeHook::isGpuStrokeActive()) {
+        Q_EMIT jobDeferred(widgetId, generation);
+        return;
+    }
+    if (qimg.isNull()) return;
+
+    const int maxW = qMax(64, targetW * 2);
+    const int maxH = qMax(64, targetH * 2);
+    if (qimg.width() > maxW || qimg.height() > maxH) {
+        qimg = qimg.scaled(maxW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
+        qimg = qimg.convertToFormat(QImage::Format_ARGB32);
+    }
+
+    Q_EMIT animFrameReady(widgetId, generation, frame, qimg, viewRect, aligned, mirrored);
+}
+
+void GpuPreviewWorker::computeHistogram(quintptr widgetId,
+                                        quint64 generation,
+                                        QByteArray rgbaPixels,
+                                        int pixelCount)
+{
+    if (pixelCount <= 0 || rgbaPixels.size() < pixelCount * 4) return;
+    if (KisGpuMergeHook::isGpuStrokeActive()) return;
+
+    const auto *pixels = reinterpret_cast<const quint8 *>(rgbaPixels.constData());
+    GpuPreviewHistogramData data;
+    float maxV = 1.0f, maxS = 1.0f, maxH = 1.0f;
+    constexpr int B = GpuPreviewHistogramData::Bins;
+
+    for (int i = 0; i < pixelCount; ++i) {
+        const float r = pixels[i * 4 + 0] * (1.0f / 255.0f);
+        const float g = pixels[i * 4 + 1] * (1.0f / 255.0f);
+        const float b = pixels[i * 4 + 2] * (1.0f / 255.0f);
+        const float a = pixels[i * 4 + 3] * (1.0f / 255.0f);
+        if (a < 0.05f) continue;
+
+        const float maxv = std::max({r, g, b});
+        const float minv = std::min({r, g, b});
+        const float delta = maxv - minv;
+        const float s = (maxv > 1e-6f) ? (delta / maxv) : 0.0f;
+
+        const int vb = std::clamp(int(maxv * (B - 1) + 0.5f), 0, B - 1);
+        const int sb = std::clamp(int(s * (B - 1) + 0.5f), 0, B - 1);
+        data.v[vb] += 1.0f;
+        data.s[sb] += 1.0f;
+        maxV = std::max(maxV, data.v[vb]);
+        maxS = std::max(maxS, data.s[sb]);
+
+        if (s >= 0.05f && delta > 1e-6f) {
+            float h = 0.0f;
+            if (maxv == r) h = std::fmod((g - b) / delta, 6.0f);
+            else if (maxv == g) h = (b - r) / delta + 2.0f;
+            else h = (r - g) / delta + 4.0f;
+            if (h < 0.0f) h += 6.0f;
+            const int hb = std::clamp(int((h / 6.0f) * B), 0, B - 1);
+            data.h[hb] += 1.0f;
+            maxH = std::max(maxH, data.h[hb]);
+        }
+    }
+
+    for (int i = 0; i < B; ++i) {
+        data.v[i] /= maxV;
+        data.s[i] /= maxS;
+        data.h[i] /= maxH;
+    }
+    data.valid = true;
+    Q_EMIT histogramReady(widgetId, generation, data);
+}
+
+// ---------------------------------------------------------------------------
+// GpuPreviewGLWidget
+// ---------------------------------------------------------------------------
+
+GpuPreviewGLWidget::GpuPreviewGLWidget(QWidget *parent, int slot)
     : QOpenGLWidget(parent)
-    , m_updateCompressor(33, KisSignalCompressor::FIRST_ACTIVE)
-    , m_viewChangeCompressor(120, KisSignalCompressor::POSTPONE)
+    , m_slot(qMax(1, slot))
+    // POSTPONE ensures zero preview updates fire while the user is actively
+    // painting; stagger across slots 1..3 so multiple previews never pile up.
+    , m_updateCompressor(140 + (qMax(1, slot) - 1) * 35, KisSignalCompressor::POSTPONE)
+    , m_viewChangeCompressor(150 + (qMax(1, slot) - 1) * 35, KisSignalCompressor::POSTPONE)
 {
     setMinimumSize(80, 80);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     setContextMenuPolicy(Qt::PreventContextMenu);
+
+    m_busyDeferTimer.setSingleShot(true);
+    m_busyDeferTimer.setInterval(65);
+    connect(&m_busyDeferTimer, &QTimer::timeout,
+            this, &GpuPreviewGLWidget::slotBusyRetry);
+
+    m_histPollTimer.setSingleShot(false);
+    m_histPollTimer.setInterval(20);
+    connect(&m_histPollTimer, &QTimer::timeout,
+            this, &GpuPreviewGLWidget::slotPollHistogramPbo);
+
     connect(&m_updateCompressor, &KisSignalCompressor::timeout,
             this, &GpuPreviewGLWidget::slotTriggerUpdate);
     connect(&m_viewChangeCompressor, &KisSignalCompressor::timeout,
             this, &GpuPreviewGLWidget::slotTriggerUpdate);
     connect(&m_animTimer, &QTimer::timeout,
             this, &GpuPreviewGLWidget::slotAnimTick);
+
+    GpuPreviewWorker *worker = GpuPreviewWorker::instance();
+    connect(worker, &GpuPreviewWorker::softProofReady,
+            this, &GpuPreviewGLWidget::slotSoftProofReady, Qt::QueuedConnection);
+    connect(worker, &GpuPreviewWorker::animFrameReady,
+            this, &GpuPreviewGLWidget::slotAnimFrameReady, Qt::QueuedConnection);
+    connect(worker, &GpuPreviewWorker::jobDeferred,
+            this, &GpuPreviewGLWidget::slotWorkerJobDeferred, Qt::QueuedConnection);
+    connect(worker, &GpuPreviewWorker::histogramReady,
+            this, &GpuPreviewGLWidget::slotHistogramReady, Qt::QueuedConnection);
 }
 
 GpuPreviewGLWidget::~GpuPreviewGLWidget()
 {
     m_animTimer.stop();
+    m_busyDeferTimer.stop();
+    m_histPollTimer.stop();
     if (m_glInitialized && context()) {
         makeCurrent();
         m_baseFbo.reset();
+        m_cachedOutputFbo.reset();
         m_wavSrcFbo.reset();
         m_wavTmpFbo.reset();
         for (auto &fbo : m_wavFbo) {
@@ -452,10 +736,61 @@ GpuPreviewGLWidget::~GpuPreviewGLWidget()
             glDeleteTextures(1, &m_animTex);
             m_animTex = 0;
         }
+        if (m_histFence != nullptr) {
+            glDeleteSync(m_histFence);
+            m_histFence = nullptr;
+        }
+        if (m_histPbo != 0) {
+            glDeleteBuffers(1, &m_histPbo);
+            m_histPbo = 0;
+        }
         m_vbo.destroy();
         m_vao.destroy();
         doneCurrent();
     }
+}
+
+bool GpuPreviewGLWidget::isCanvasBusy() const
+{
+    if (KisGpuMergeHook::isGpuStrokeActive()) {
+        return true;
+    }
+    if (QApplication::mouseButtons() != Qt::NoButton) {
+        return true;
+    }
+    if (!m_canvas) {
+        return false;
+    }
+    if (KisImageWSP img = m_canvas->image()) {
+        if (!img->isIdle()) {
+            return true;
+        }
+    }
+    if (auto *glCanvas = dynamic_cast<KisOpenGLCanvas2 *>(m_canvas->canvasWidget())) {
+        if (glCanvas->isBusy()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void GpuPreviewGLWidget::markDirtyAndSchedule(bool asyncSourceDirty)
+{
+    m_contentDirty = true;
+    if (asyncSourceDirty) {
+        m_asyncSourceDirty = true;
+        ++m_sourceGen;
+    }
+    if (!isVisible()) {
+        return;
+    }
+    if (isCanvasBusy()) {
+        if (!m_busyDeferTimer.isActive()) {
+            m_busyDeferTimer.start();
+        }
+        return;
+    }
+    update();
 }
 
 void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
@@ -476,6 +811,9 @@ void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
     }
 
     m_canvas = canvas;
+    m_asyncImage = QImage();
+    m_asyncAnimFrame = -1;
+    m_inFlightGen = 0;
 
     if (m_animPlaying) {
         setAnimationPlaying(false);
@@ -512,14 +850,14 @@ void GpuPreviewGLWidget::setFilter(GpuPreviewFilter filter)
 {
     if (m_filter == filter) return;
     m_filter = filter;
-    requestRefresh();
+    markDirtyAndSchedule(/*asyncSourceDirty=*/false);
 }
 
 void GpuPreviewGLWidget::setGreyscale(bool grey)
 {
     if (m_greyscale == grey) return;
     m_greyscale = grey;
-    requestRefresh();
+    markDirtyAndSchedule(/*asyncSourceDirty=*/false);
 }
 
 void GpuPreviewGLWidget::setFlipOverride(bool flip)
@@ -527,7 +865,7 @@ void GpuPreviewGLWidget::setFlipOverride(bool flip)
     if (m_flipOverride == flip) return;
     m_flipOverride = flip;
     Q_EMIT flipChanged(m_flipOverride);
-    requestRefresh();
+    markDirtyAndSchedule(/*asyncSourceDirty=*/false);
 }
 
 void GpuPreviewGLWidget::toggleFlipOverride()
@@ -541,7 +879,7 @@ void GpuPreviewGLWidget::setRotationSteps(int steps)
     if (m_rotationSteps == steps) return;
     m_rotationSteps = steps;
     Q_EMIT rotationChanged(m_rotationSteps);
-    requestRefresh();
+    markDirtyAndSchedule(/*asyncSourceDirty=*/false);
 }
 
 void GpuPreviewGLWidget::rotateClockwise()
@@ -581,14 +919,17 @@ void GpuPreviewGLWidget::setHistogramEnabled(bool enabled)
 
 void GpuPreviewGLWidget::requestRefresh()
 {
-    if (isVisible()) {
-        update();
-    }
+    markDirtyAndSchedule(/*asyncSourceDirty=*/true);
 }
 
 void GpuPreviewGLWidget::slotImageUpdated(const QRect &/*rc*/)
 {
+    // Never touch GL or trigger repaints directly on image updates: postpone
+    // until drawing stops so the main canvas thread keeps 100% priority.
     if (isVisible()) {
+        m_contentDirty = true;
+        m_asyncSourceDirty = true;
+        ++m_sourceGen;
         m_updateCompressor.start();
     }
 }
@@ -596,16 +937,40 @@ void GpuPreviewGLWidget::slotImageUpdated(const QRect &/*rc*/)
 void GpuPreviewGLWidget::slotCanvasStateChanged()
 {
     if (isVisible() && !m_locked) {
+        m_contentDirty = true;
+        m_asyncSourceDirty = true;
+        ++m_sourceGen;
         m_viewChangeCompressor.start();
     }
 }
 
 void GpuPreviewGLWidget::slotTriggerUpdate()
 {
-    updatePlayableState();
-    if (isVisible()) {
-        update();
+    if (!isVisible()) {
+        return;
     }
+    if (isCanvasBusy()) {
+        if (!m_busyDeferTimer.isActive()) {
+            m_busyDeferTimer.start();
+        }
+        return;
+    }
+    updatePlayableState();
+    m_contentDirty = true;
+    update();
+}
+
+void GpuPreviewGLWidget::slotBusyRetry()
+{
+    if (!isVisible() || !m_contentDirty) {
+        return;
+    }
+    if (isCanvasBusy()) {
+        m_busyDeferTimer.start();
+        return;
+    }
+    updatePlayableState();
+    update();
 }
 
 void GpuPreviewGLWidget::showEvent(QShowEvent *event)
@@ -736,9 +1101,7 @@ void GpuPreviewGLWidget::setAnimationPlaying(bool playing)
         m_animPlaying = true;
         m_animTimer.start(std::max(16, int(std::round(1000.0 / double(fps)))));
         Q_EMIT playingChanged(true);
-        if (isVisible()) {
-            update();
-        }
+        markDirtyAndSchedule(/*asyncSourceDirty=*/true);
     } else {
         if (!m_animPlaying && !m_animTimer.isActive()) {
             return;
@@ -746,9 +1109,7 @@ void GpuPreviewGLWidget::setAnimationPlaying(bool playing)
         m_animTimer.stop();
         m_animPlaying = false;
         Q_EMIT playingChanged(false);
-        if (isVisible()) {
-            update();
-        }
+        markDirtyAndSchedule(/*asyncSourceDirty=*/true);
     }
 }
 
@@ -763,6 +1124,10 @@ void GpuPreviewGLWidget::slotAnimTick()
         if (m_animPlaying && !isVisible()) {
             setAnimationPlaying(false);
         }
+        return;
+    }
+    // Pause animation frame work while the user is actively drawing on canvas.
+    if (isCanvasBusy()) {
         return;
     }
     int start = 0, end = 0;
@@ -780,54 +1145,137 @@ void GpuPreviewGLWidget::slotAnimTick()
     if (m_animTimer.interval() != desiredMs) {
         m_animTimer.setInterval(desiredMs);
     }
+    markDirtyAndSchedule(/*asyncSourceDirty=*/true);
+}
+
+void GpuPreviewGLWidget::dispatchSoftProofJob(const QRectF &viewRect, const QRect &aligned,
+                                              bool mirrored, int fboW, int fboH)
+{
+    if (!m_canvas || !m_canvas->image() || aligned.isEmpty()) return;
+    if (m_inFlightGen == m_sourceGen) return;
+    m_inFlightGen = m_sourceGen;
+
+    const KoColorProfile *profile = nullptr;
+    auto intent = KoColorConversionTransformation::internalRenderingIntent();
+    auto flags = KoColorConversionTransformation::internalConversionFlags();
+    if (m_canvas->displayColorConverter()) {
+        const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
+        profile = cfg.profile;
+        intent = cfg.intent;
+        flags = cfg.conversionFlags;
+    }
+
+    QMetaObject::invokeMethod(
+        GpuPreviewWorker::instance(),
+        "captureSoftProof",
+        Qt::QueuedConnection,
+        Q_ARG(quintptr, reinterpret_cast<quintptr>(this)),
+        Q_ARG(quint64, m_sourceGen),
+        Q_ARG(KisImageWSP, m_canvas->image()),
+        Q_ARG(QRectF, viewRect),
+        Q_ARG(QRect, aligned),
+        Q_ARG(bool, mirrored),
+        Q_ARG(int, fboW),
+        Q_ARG(int, fboH),
+        Q_ARG(const KoColorProfile *, profile),
+        Q_ARG(int, int(intent)),
+        Q_ARG(int, int(flags)));
+}
+
+void GpuPreviewGLWidget::dispatchAnimFrameJob(int frame, const QRectF &viewRect, const QRect &aligned,
+                                              bool mirrored, int fboW, int fboH)
+{
+    if (!m_canvas || !m_canvas->image() || aligned.isEmpty()) return;
+    if (m_inFlightGen == m_sourceGen) return;
+    m_inFlightGen = m_sourceGen;
+
+    const KoColorProfile *profile = nullptr;
+    auto intent = KoColorConversionTransformation::internalRenderingIntent();
+    auto flags = KoColorConversionTransformation::internalConversionFlags();
+    if (m_canvas->displayColorConverter()) {
+        const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
+        profile = cfg.profile;
+        intent = cfg.intent;
+        flags = cfg.conversionFlags;
+    }
+
+    QMetaObject::invokeMethod(
+        GpuPreviewWorker::instance(),
+        "renderAnimFrame",
+        Qt::QueuedConnection,
+        Q_ARG(quintptr, reinterpret_cast<quintptr>(this)),
+        Q_ARG(quint64, m_sourceGen),
+        Q_ARG(KisImageWSP, m_canvas->image()),
+        Q_ARG(int, frame),
+        Q_ARG(QRectF, viewRect),
+        Q_ARG(QRect, aligned),
+        Q_ARG(bool, mirrored),
+        Q_ARG(int, fboW),
+        Q_ARG(int, fboH),
+        Q_ARG(const KoColorProfile *, profile),
+        Q_ARG(int, int(intent)),
+        Q_ARG(int, int(flags)));
+}
+
+void GpuPreviewGLWidget::slotSoftProofReady(quintptr widgetId, quint64 generation,
+                                            QImage image, QRectF viewRect,
+                                            QRect aligned, bool mirrored)
+{
+    if (widgetId != reinterpret_cast<quintptr>(this)) return;
+    if (generation != m_sourceGen) return;
+    m_asyncImage = std::move(image);
+    m_asyncViewRect = viewRect;
+    m_asyncAligned = aligned;
+    m_asyncMirrored = mirrored;
+    m_asyncAnimFrame = -1;
+    m_asyncSourceDirty = false;
+    m_contentDirty = true;
+    if (!isVisible()) return;
+    if (isCanvasBusy()) {
+        if (!m_busyDeferTimer.isActive()) m_busyDeferTimer.start();
+        return;
+    }
     update();
 }
 
-void GpuPreviewGLWidget::compositeNodeAtTime(KisNodeSP node, KisPaintDeviceSP dst,
-                                             const QRect &rect, int time)
+void GpuPreviewGLWidget::slotAnimFrameReady(quintptr widgetId, quint64 generation,
+                                            int frame, QImage image, QRectF viewRect,
+                                            QRect aligned, bool mirrored)
 {
-    if (!node || !node->visible()) return;
-
-    if (dynamic_cast<KisGroupLayer *>(node.data())) {
-        const bool needsTemp = (node->parent() != nullptr) &&
-                               (node->opacity() < OPACITY_OPAQUE_U8 ||
-                                node->compositeOpId() != COMPOSITE_OVER);
-        KisPaintDeviceSP target = needsTemp
-                                      ? KisPaintDeviceSP(new KisPaintDevice(dst->colorSpace()))
-                                      : dst;
-        KisNodeSP child = node->firstChild();
-        while (child) {
-            compositeNodeAtTime(child, target, rect, time);
-            child = child->nextSibling();
-        }
-        if (needsTemp) {
-            KisPainter p(dst);
-            p.setOpacityU8(node->opacity());
-            p.setCompositeOpId(node->compositeOpId());
-            p.bitBlt(rect.topLeft(), target, rect);
-        }
+    if (widgetId != reinterpret_cast<quintptr>(this)) return;
+    if (generation != m_sourceGen) return;
+    m_asyncImage = std::move(image);
+    m_asyncViewRect = viewRect;
+    m_asyncAligned = aligned;
+    m_asyncMirrored = mirrored;
+    m_asyncAnimFrame = frame;
+    m_asyncSourceDirty = false;
+    m_contentDirty = true;
+    if (!isVisible()) return;
+    if (isCanvasBusy()) {
+        if (!m_busyDeferTimer.isActive()) m_busyDeferTimer.start();
         return;
     }
+    update();
+}
 
-    KisPaintDeviceSP srcDev;
-    if (node->isAnimated()) {
-        if (auto *rkc = dynamic_cast<KisRasterKeyframeChannel *>(
-                node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false))) {
-            KisRasterKeyframeSP kf = rkc->activeKeyframeAt<KisRasterKeyframe>(time);
-            if (!kf) return;
-            srcDev = new KisPaintDevice(node->paintDevice()->colorSpace());
-            kf->writeFrameToDevice(srcDev);
-        }
+void GpuPreviewGLWidget::slotWorkerJobDeferred(quintptr widgetId, quint64 generation)
+{
+    if (widgetId != reinterpret_cast<quintptr>(this)) return;
+    if (m_inFlightGen == generation) {
+        m_inFlightGen = 0;
     }
-    if (!srcDev) {
-        srcDev = node->projection();
+    if (isVisible() && !m_busyDeferTimer.isActive()) {
+        m_busyDeferTimer.start();
     }
-    if (!srcDev) return;
+}
 
-    KisPainter painter(dst);
-    painter.setOpacityU8(node->opacity());
-    painter.setCompositeOpId(node->compositeOpId());
-    painter.bitBlt(rect.topLeft(), srcDev, rect);
+void GpuPreviewGLWidget::slotHistogramReady(quintptr widgetId, quint64 generation,
+                                            GpuPreviewHistogramData data)
+{
+    if (widgetId != reinterpret_cast<quintptr>(this)) return;
+    if (generation != m_histGen) return;
+    Q_EMIT histogramUpdated(data);
 }
 
 QString GpuPreviewGLWidget::currentDocumentKey() const
@@ -997,6 +1445,67 @@ void GpuPreviewGLWidget::drawQuad(float x0, float y0, float x1, float y1,
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
+void GpuPreviewGLWidget::uploadAsyncImageToBaseFbo(const QImage &qimg, const QRectF &viewRect,
+                                                   const QRect &aligned, bool mirrored,
+                                                   int fboW, int fboH)
+{
+    ensureFbo(m_baseFbo, fboW, fboH);
+    m_baseFbo->bind();
+    glViewport(0, 0, fboW, fboH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (qimg.isNull() || aligned.isEmpty()) {
+        m_baseFbo->release();
+        return;
+    }
+
+    if (m_animTex == 0) {
+        glGenTextures(1, &m_animTex);
+    }
+
+    QMatrix4x4 ortho;
+    ortho.ortho(float(viewRect.left()), float(viewRect.right()),
+                float(viewRect.bottom()), float(viewRect.top()),
+                -1.0f, 1.0f);
+    QMatrix4x4 post;
+    if (m_rotationSteps != 0) {
+        post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
+    }
+    if (mirrored) {
+        post.scale(-1.0f, 1.0f, 1.0f);
+    }
+    const QMatrix4x4 mvp = post * ortho;
+
+    m_tileProgram->bind();
+    m_tileProgram->setUniformValue("uMvp", mvp);
+    m_tileProgram->setUniformValue("uTex", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, m_tileSampler);
+    glBindTexture(GL_TEXTURE_2D, m_animTex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qimg.width(), qimg.height(), 0,
+                 GL_BGRA, GL_UNSIGNED_BYTE, qimg.constBits());
+
+    m_vao.bind();
+    drawQuad(float(aligned.left()), float(aligned.top()),
+             float(aligned.right() + 1), float(aligned.bottom() + 1),
+             0.0f, 0.0f, 1.0f, 1.0f);
+    m_vao.release();
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindSampler(0, 0);
+    m_tileProgram->release();
+    m_baseFbo->release();
+}
+
 void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirrored,
                                               int fboW, int fboH)
 {
@@ -1025,67 +1534,6 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     const QRect imgBounds = textures->storedImageBounds();
     const QRect aligned = viewRect.toAlignedRect().intersected(imgBounds);
     if (aligned.isEmpty()) {
-        m_baseFbo->release();
-        return;
-    }
-
-    // When soft-proofing is enabled, KisTextureTiles contain the proofed LUT output
-    // (e.g. greyscale or CMYK), which corrupts color-analysis preview modes (HSV, 4-split,
-    // Lab, Wavelet, Histogram). Sample directly from the un-proofed KisImage projection instead.
-    if (textures->softProofingActive() && m_canvas->image() && m_canvas->image()->projection()) {
-        const KoColorProfile *profile = nullptr;
-        auto intent = KoColorConversionTransformation::internalRenderingIntent();
-        auto flags = KoColorConversionTransformation::internalConversionFlags();
-        if (m_canvas->displayColorConverter()) {
-            const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
-            profile = cfg.profile;
-            intent = cfg.intent;
-            flags = cfg.conversionFlags;
-        }
-        QImage qimg = m_canvas->image()->projection()->convertToQImage(
-            profile, aligned.x(), aligned.y(), aligned.width(), aligned.height(), intent, flags);
-        if (!qimg.isNull()) {
-            if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
-                qimg = qimg.convertToFormat(QImage::Format_ARGB32);
-            }
-            if (m_animTex == 0) {
-                glGenTextures(1, &m_animTex);
-            }
-            QMatrix4x4 ortho;
-            ortho.ortho(float(viewRect.left()), float(viewRect.right()),
-                        float(viewRect.bottom()), float(viewRect.top()),
-                        -1.0f, 1.0f);
-            QMatrix4x4 post;
-            if (m_rotationSteps != 0) {
-                post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
-            }
-            if (mirrored) {
-                post.scale(-1.0f, 1.0f, 1.0f);
-            }
-            const QMatrix4x4 mvp = post * ortho;
-
-            m_tileProgram->bind();
-            m_tileProgram->setUniformValue("uMvp", mvp);
-            m_tileProgram->setUniformValue("uTex", 0);
-
-            glActiveTexture(GL_TEXTURE0);
-            glBindSampler(0, m_tileSampler);
-            glBindTexture(GL_TEXTURE_2D, m_animTex);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qimg.width(), qimg.height(), 0,
-                         GL_BGRA, GL_UNSIGNED_BYTE, qimg.constBits());
-
-            m_vao.bind();
-            drawQuad(float(aligned.left()), float(aligned.top()),
-                     float(aligned.right() + 1), float(aligned.bottom() + 1),
-                     0.0f, 0.0f, 1.0f, 1.0f);
-            m_vao.release();
-
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glBindSampler(0, 0);
-            m_tileProgram->release();
-        }
         m_baseFbo->release();
         return;
     }
@@ -1137,99 +1585,6 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindSampler(0, 0);
     m_vao.release();
-    m_tileProgram->release();
-    m_baseFbo->release();
-}
-
-void GpuPreviewGLWidget::renderAnimFrameToBaseFbo(int frame, const QRectF &viewRect, bool mirrored,
-                                                  int fboW, int fboH)
-{
-    ensureFbo(m_baseFbo, fboW, fboH);
-    m_baseFbo->bind();
-    glViewport(0, 0, fboW, fboH);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    KisImageWSP img = m_canvas ? m_canvas->image() : KisImageWSP();
-    if (!img || !img->root()) {
-        m_baseFbo->release();
-        return;
-    }
-
-    const QRect aligned = viewRect.toAlignedRect().intersected(img->bounds());
-    if (aligned.isEmpty()) {
-        m_baseFbo->release();
-        return;
-    }
-
-    KisPaintDeviceSP composite = new KisPaintDevice(img->colorSpace());
-    compositeNodeAtTime(img->root(), composite, aligned, frame);
-
-    const KoColorProfile *profile = nullptr;
-    auto intent = KoColorConversionTransformation::internalRenderingIntent();
-    auto flags = KoColorConversionTransformation::internalConversionFlags();
-    if (m_canvas->displayColorConverter()) {
-        const KisDisplayConfig cfg = m_canvas->displayColorConverter()->displayConfig();
-        profile = cfg.profile;
-        intent = cfg.intent;
-        flags = cfg.conversionFlags;
-    }
-
-    QImage qimg = composite->convertToQImage(profile,
-                                             aligned.x(), aligned.y(),
-                                             aligned.width(), aligned.height(),
-                                             intent, flags);
-    if (qimg.isNull()) {
-        m_baseFbo->release();
-        return;
-    }
-    if (qimg.format() != QImage::Format_ARGB32 && qimg.format() != QImage::Format_RGB32) {
-        qimg = qimg.convertToFormat(QImage::Format_ARGB32);
-    }
-
-    if (m_animTex == 0) {
-        glGenTextures(1, &m_animTex);
-    }
-
-    QMatrix4x4 ortho;
-    ortho.ortho(float(viewRect.left()), float(viewRect.right()),
-                float(viewRect.bottom()), float(viewRect.top()),
-                -1.0f, 1.0f);
-
-    QMatrix4x4 post;
-    if (m_rotationSteps != 0) {
-        post.rotate(-90.0f * m_rotationSteps, 0.0f, 0.0f, 1.0f);
-    }
-    if (mirrored) {
-        post.scale(-1.0f, 1.0f, 1.0f);
-    }
-    const QMatrix4x4 mvp = post * ortho;
-
-    m_tileProgram->bind();
-    m_tileProgram->setUniformValue("uMvp", mvp);
-    m_tileProgram->setUniformValue("uTex", 0);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindSampler(0, m_tileSampler);
-    glBindTexture(GL_TEXTURE_2D, m_animTex);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, qimg.width(), qimg.height(), 0,
-                 GL_BGRA, GL_UNSIGNED_BYTE, qimg.constBits());
-
-    m_vao.bind();
-    drawQuad(float(aligned.left()), float(aligned.top()),
-             float(aligned.right() + 1), float(aligned.bottom() + 1),
-             0.0f, 0.0f, 1.0f, 1.0f);
-    m_vao.release();
-
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindSampler(0, 0);
     m_tileProgram->release();
     m_baseFbo->release();
 }
@@ -1299,16 +1654,28 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
     m_waveletProgram->release();
 }
 
-void GpuPreviewGLWidget::computeHistogramFromBaseFbo()
+void GpuPreviewGLWidget::startAsyncHistogramReadback()
 {
     if (!m_histogramEnabled || !m_baseFbo) {
         return;
     }
 
     constexpr int kHistSize = 64;
+    constexpr int kBufBytes = kHistSize * kHistSize * 4;
     ensureFbo(m_histFbo, kHistSize, kHistSize);
 
-    // Blit m_baseFbo -> 64x64 FBO on GPU, then read back only 16 KB
+    if (m_histPbo == 0) {
+        glGenBuffers(1, &m_histPbo);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, m_histPbo);
+        glBufferData(GL_PIXEL_PACK_BUFFER, kBufBytes, nullptr, GL_STREAM_READ);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    }
+    if (m_histFence != nullptr) {
+        glDeleteSync(m_histFence);
+        m_histFence = nullptr;
+    }
+
+    // Non-blocking GPU->PBO readback: never stalls the main canvas pipeline.
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m_baseFbo->handle());
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_histFbo->handle());
     glBlitFramebuffer(0, 0, m_baseFbo->width(), m_baseFbo->height(),
@@ -1316,57 +1683,91 @@ void GpuPreviewGLWidget::computeHistogramFromBaseFbo()
                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m_histFbo->handle());
-    quint8 pixels[kHistSize * kHistSize * 4];
-    glReadPixels(0, 0, kHistSize, kHistSize, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_histPbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glReadPixels(0, 0, kHistSize, kHistSize, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
 
-    GpuPreviewHistogramData data;
-    float maxV = 1.0f, maxS = 1.0f, maxH = 1.0f;
-    constexpr int N = kHistSize * kHistSize;
-    constexpr int B = GpuPreviewHistogramData::Bins;
+    m_histFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ++m_histGen;
+    if (!m_histPollTimer.isActive()) {
+        m_histPollTimer.start();
+    }
+}
 
-    for (int i = 0; i < N; ++i) {
-        const float r = pixels[i * 4 + 0] * (1.0f / 255.0f);
-        const float g = pixels[i * 4 + 1] * (1.0f / 255.0f);
-        const float b = pixels[i * 4 + 2] * (1.0f / 255.0f);
-        const float a = pixels[i * 4 + 3] * (1.0f / 255.0f);
-        if (a < 0.05f) continue;
+void GpuPreviewGLWidget::slotPollHistogramPbo()
+{
+    if (!m_glInitialized || m_histFence == nullptr || m_histPbo == 0) {
+        m_histPollTimer.stop();
+        return;
+    }
+    // Never touch GL context while drawing is active.
+    if (isCanvasBusy()) {
+        return;
+    }
+    if (!context()) {
+        m_histPollTimer.stop();
+        return;
+    }
 
-        const float maxv = std::max({r, g, b});
-        const float minv = std::min({r, g, b});
-        const float delta = maxv - minv;
-        const float s = (maxv > 1e-6f) ? (delta / maxv) : 0.0f;
+    makeCurrent();
+    const GLenum status = glClientWaitSync(m_histFence, 0, 0);
+    if (status == GL_TIMEOUT_EXPIRED) {
+        doneCurrent();
+        return;
+    }
+    glDeleteSync(m_histFence);
+    m_histFence = nullptr;
+    m_histPollTimer.stop();
 
-        int vb = std::clamp(int(maxv * (B - 1) + 0.5f), 0, B - 1);
-        int sb = std::clamp(int(s * (B - 1) + 0.5f), 0, B - 1);
-        data.v[vb] += 1.0f;
-        data.s[sb] += 1.0f;
-        maxV = std::max(maxV, data.v[vb]);
-        maxS = std::max(maxS, data.s[sb]);
-
-        if (s >= 0.05f && delta > 1e-6f) {
-            float h = 0.0f;
-            if (maxv == r) h = std::fmod((g - b) / delta, 6.0f);
-            else if (maxv == g) h = (b - r) / delta + 2.0f;
-            else h = (r - g) / delta + 4.0f;
-            if (h < 0.0f) h += 6.0f;
-            int hb = std::clamp(int((h / 6.0f) * B), 0, B - 1);
-            data.h[hb] += 1.0f;
-            maxH = std::max(maxH, data.h[hb]);
+    QByteArray pixels;
+    if (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) {
+        constexpr int kHistSize = 64;
+        constexpr int kBufBytes = kHistSize * kHistSize * 4;
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, m_histPbo);
+        const void *ptr = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kBufBytes, GL_MAP_READ_BIT);
+        if (ptr) {
+            pixels.resize(kBufBytes);
+            std::memcpy(pixels.data(), ptr, size_t(kBufBytes));
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
+    doneCurrent();
 
-    for (int i = 0; i < B; ++i) {
-        data.v[i] /= maxV;
-        data.s[i] /= maxS;
-        data.h[i] /= maxH;
+    if (!pixels.isEmpty()) {
+        QMetaObject::invokeMethod(
+            GpuPreviewWorker::instance(),
+            "computeHistogram",
+            Qt::QueuedConnection,
+            Q_ARG(quintptr, reinterpret_cast<quintptr>(this)),
+            Q_ARG(quint64, m_histGen),
+            Q_ARG(QByteArray, pixels),
+            Q_ARG(int, 64 * 64));
     }
-    data.valid = true;
-    Q_EMIT histogramUpdated(data);
+}
+
+void GpuPreviewGLWidget::blitCachedOutput(int vpW, int vpH)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    glViewport(0, 0, vpW, vpH);
+    glClearColor(0.14f, 0.14f, 0.14f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (m_cachedOutputFbo && m_cachedOutputFbo->isValid()) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_cachedOutputFbo->handle());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, defaultFramebufferObject());
+        glBlitFramebuffer(0, 0, m_cachedOutputFbo->width(), m_cachedOutputFbo->height(),
+                          0, 0, vpW, vpH,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    }
 }
 
 void GpuPreviewGLWidget::resizeGL(int /*w*/, int /*h*/)
 {
+    m_contentDirty = true;
 }
 
 void GpuPreviewGLWidget::paintGL()
@@ -1375,18 +1776,30 @@ void GpuPreviewGLWidget::paintGL()
     const int vpW = qMax(1, int(std::round(width() * dpr)));
     const int vpH = qMax(1, int(std::round(height() * dpr)));
 
-    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
-    glViewport(0, 0, vpW, vpH);
-    glClearColor(0.14f, 0.14f, 0.14f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
     if (!m_canvas || !m_canvas->image() || !m_tileProgram || !m_filterProgram) {
+        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+        glViewport(0, 0, vpW, vpH);
+        glClearColor(0.14f, 0.14f, 0.14f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
+
+    // Drawing priority: if the canvas is busy OR nothing changed since our
+    // cached preview render, just blit the cached FBO in <0.02 ms and bail!
+    const bool sizeMismatch = (!m_cachedOutputFbo || m_cachedOutputFbo->width() != vpW
+                               || m_cachedOutputFbo->height() != vpH);
+    if (isCanvasBusy() || (!m_contentDirty && !sizeMismatch)) {
+        blitCachedOutput(vpW, vpH);
+        if ((m_contentDirty || sizeMismatch) && !m_busyDeferTimer.isActive()) {
+            m_busyDeferTimer.start();
+        }
         return;
     }
 
     bool canvasMirrored = false;
     const QRectF viewRect = computeViewImageRect(canvasMirrored);
     if (viewRect.isEmpty()) {
+        blitCachedOutput(vpW, vpH);
         return;
     }
     const bool effectiveMirror = canvasMirrored ^ m_flipOverride;
@@ -1405,39 +1818,64 @@ void GpuPreviewGLWidget::paintGL()
     const int fboW = qMax(1, int(std::round(drawW * distScale)));
     const int fboH = qMax(1, int(std::round(drawH * distScale)));
 
-    // Pass 1: gather either live animation frame or shared KisTextureTiles -> m_baseFbo
-    if (m_animPlaying) {
-        renderAnimFrameToBaseFbo(m_animFrame, viewRect, effectiveMirror, fboW, fboH);
+    auto *glCanvas = dynamic_cast<KisOpenGLCanvas2 *>(m_canvas->canvasWidget());
+    KisOpenGLImageTexturesSP textures = glCanvas ? glCanvas->openGLImageTextures() : KisOpenGLImageTexturesSP();
+    const bool needSoftProofWorker = (!m_animPlaying && textures && textures->softProofingActive());
+    const bool needAsyncSource = m_animPlaying || needSoftProofWorker;
+
+    if (needAsyncSource) {
+        const QRect imgBounds = m_canvas->image()->bounds();
+        const QRect aligned = viewRect.toAlignedRect().intersected(imgBounds);
+        const bool frameStale = m_animPlaying && (m_asyncAnimFrame != m_animFrame);
+        if (m_asyncSourceDirty || m_asyncImage.isNull() || frameStale) {
+            // Dispatch heavy CPU capture/compositing to low-priority worker thread
+            // and immediately show our cached output with zero stall.
+            if (m_animPlaying) {
+                dispatchAnimFrameJob(m_animFrame, viewRect, aligned, effectiveMirror, fboW, fboH);
+            } else {
+                dispatchSoftProofJob(viewRect, aligned, effectiveMirror, fboW, fboH);
+            }
+            blitCachedOutput(vpW, vpH);
+            return;
+        }
+        uploadAsyncImageToBaseFbo(m_asyncImage, m_asyncViewRect, m_asyncAligned,
+                                  m_asyncMirrored, fboW, fboH);
     } else {
+        // Fast zero-copy path: gather shared KisTextureTiles -> m_baseFbo (only when idle!)
         renderTilesToBaseFbo(viewRect, effectiveMirror, fboW, fboH);
     }
 
-    // Optional wavelet passes on GPU
+    // Optional wavelet passes on GPU (only when idle!)
     if (filterNeedsWavelet()) {
         runWaveletPasses(fboW, fboH);
     }
 
-    // Optional lightweight 64x64 histogram
+    // Optional non-blocking async PBO histogram (CPU binning runs on worker thread)
     if (m_histogramEnabled) {
-        computeHistogramFromBaseFbo();
+        startAsyncHistogramReadback();
     }
 
-    // Pass 2: filter + composite to QOpenGLWidget default FBO
-    glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+    // Pass 2: render filtered output into m_cachedOutputFbo, then blit to screen
+    ensureFbo(m_cachedOutputFbo, vpW, vpH);
+    m_cachedOutputFbo->bind();
+    glViewport(0, 0, vpW, vpH);
+    glClearColor(0.14f, 0.14f, 0.14f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
 
+    const GLuint targetFboHandle = m_cachedOutputFbo->handle();
     auto blitFboToDefault = [&](QOpenGLFramebufferObject *src, int dstX, int dstY, int dstW, int dstH) {
         if (!src || !src->isValid()) return;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, src->handle());
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, defaultFramebufferObject());
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFboHandle);
         glBlitFramebuffer(0, 0, src->width(), src->height(),
                           dstX, dstY, dstX + dstW, dstY + dstH,
                           GL_COLOR_BUFFER_BIT, GL_LINEAR);
-        glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+        glBindFramebuffer(GL_FRAMEBUFFER, targetFboHandle);
     };
 
     m_filterProgram->bind();
@@ -1588,4 +2026,7 @@ void GpuPreviewGLWidget::paintGL()
         glBindTexture(GL_TEXTURE_2D, 0);
     }
     m_filterProgram->release();
+    m_cachedOutputFbo->release();
+    m_contentDirty = false;
+    blitCachedOutput(vpW, vpH);
 }

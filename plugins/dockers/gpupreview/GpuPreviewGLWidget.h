@@ -4,23 +4,32 @@
 #ifndef GPU_PREVIEW_GL_WIDGET_H
 #define GPU_PREVIEW_GL_WIDGET_H
 
-#include <QOpenGLWidget>
+#include <QByteArray>
+#include <QHash>
+#include <QImage>
+#include <QOpenGLBuffer>
 #include <QOpenGLExtraFunctions>
+#include <QOpenGLFramebufferObject>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
-#include <QOpenGLBuffer>
-#include <QOpenGLFramebufferObject>
+#include <QOpenGLWidget>
 #include <QPointer>
+#include <QRect>
 #include <QRectF>
-#include <QHash>
 #include <QTimer>
 #include <QVector>
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
+#include <KoColorConversionTransformation.h>
 #include <kis_canvas2.h>
+#include <kis_image.h>
 #include <kis_node.h>
 #include <kis_paint_device.h>
 #include <kis_signal_compressor.h>
+
+class KoColorProfile;
 
 enum class GpuPreviewFilter {
     Normal = 0,
@@ -64,11 +73,78 @@ struct GpuPreviewLockState {
     bool mirrored = false;
 };
 
+/**
+ * Low-priority background worker running on a dedicated QThread.
+ * Offloads all CPU/readback-heavy preview tasks (un-proofed soft-proofing
+ * capture, animation frame compositing, and V/S/H histogram binning) off the
+ * main canvas/GUI thread and yields immediately whenever drawing is active.
+ */
+class GpuPreviewWorker : public QObject
+{
+    Q_OBJECT
+public:
+    explicit GpuPreviewWorker(QObject *parent = nullptr);
+    static GpuPreviewWorker *instance();
+
+public Q_SLOTS:
+    void captureSoftProof(quintptr widgetId,
+                          quint64 generation,
+                          KisImageWSP image,
+                          QRectF viewRect,
+                          QRect aligned,
+                          bool mirrored,
+                          int targetW,
+                          int targetH,
+                          const KoColorProfile *profile,
+                          int intent,
+                          int conversionFlags);
+
+    void renderAnimFrame(quintptr widgetId,
+                         quint64 generation,
+                         KisImageWSP image,
+                         int frame,
+                         QRectF viewRect,
+                         QRect aligned,
+                         bool mirrored,
+                         int targetW,
+                         int targetH,
+                         const KoColorProfile *profile,
+                         int intent,
+                         int conversionFlags);
+
+    void computeHistogram(quintptr widgetId,
+                          quint64 generation,
+                          QByteArray rgbaPixels,
+                          int pixelCount);
+
+Q_SIGNALS:
+    void softProofReady(quintptr widgetId,
+                        quint64 generation,
+                        QImage image,
+                        QRectF viewRect,
+                        QRect aligned,
+                        bool mirrored);
+
+    void animFrameReady(quintptr widgetId,
+                        quint64 generation,
+                        int frame,
+                        QImage image,
+                        QRectF viewRect,
+                        QRect aligned,
+                        bool mirrored);
+
+    void jobDeferred(quintptr widgetId, quint64 generation);
+
+    void histogramReady(quintptr widgetId,
+                        quint64 generation,
+                        GpuPreviewHistogramData data);
+};
+
 class GpuPreviewGLWidget : public QOpenGLWidget, protected QOpenGLExtraFunctions
 {
     Q_OBJECT
 public:
-    explicit GpuPreviewGLWidget(QWidget *parent = nullptr);
+    explicit GpuPreviewGLWidget(QWidget *parent = nullptr, int slot = 1);
     ~GpuPreviewGLWidget() override;
 
     void setCanvas(KisCanvas2 *canvas);
@@ -123,30 +199,57 @@ private Q_SLOTS:
     void slotImageUpdated(const QRect &rc);
     void slotCanvasStateChanged();
     void slotTriggerUpdate();
+    void slotBusyRetry();
     void slotAnimTick();
+    void slotPollHistogramPbo();
+    void slotSoftProofReady(quintptr widgetId,
+                            quint64 generation,
+                            QImage image,
+                            QRectF viewRect,
+                            QRect aligned,
+                            bool mirrored);
+    void slotAnimFrameReady(quintptr widgetId,
+                            quint64 generation,
+                            int frame,
+                            QImage image,
+                            QRectF viewRect,
+                            QRect aligned,
+                            bool mirrored);
+    void slotWorkerJobDeferred(quintptr widgetId, quint64 generation);
+    void slotHistogramReady(quintptr widgetId,
+                            quint64 generation,
+                            GpuPreviewHistogramData data);
 
 private:
+    bool isCanvasBusy() const;
+    void markDirtyAndSchedule(bool asyncSourceDirty);
+    void dispatchSoftProofJob(const QRectF &viewRect, const QRect &aligned, bool mirrored, int fboW, int fboH);
+    void dispatchAnimFrameJob(int frame, const QRectF &viewRect, const QRect &aligned, bool mirrored, int fboW, int fboH);
+    void uploadAsyncImageToBaseFbo(const QImage &qimg, const QRectF &viewRect, const QRect &aligned,
+                                   bool mirrored, int fboW, int fboH);
+    void blitCachedOutput(int vpW, int vpH);
+
     QString currentDocumentKey() const;
     QRectF computeViewImageRect(bool &outMirrored) const;
     float distanceScaleForFilter() const;
     bool filterNeedsWavelet() const;
     bool animFrameRange(int &outStart, int &outEnd) const;
     void updatePlayableState();
-    void compositeNodeAtTime(KisNodeSP node, KisPaintDeviceSP dst, const QRect &rect, int time);
 
     void ensureFbo(std::unique_ptr<QOpenGLFramebufferObject> &fbo, int w, int h,
                    GLenum internalFormat = GL_RGBA8);
     void buildShaders();
     void renderTilesToBaseFbo(const QRectF &viewRect, bool mirrored, int fboW, int fboH);
-    void renderAnimFrameToBaseFbo(int frame, const QRectF &viewRect, bool mirrored, int fboW, int fboH);
     void runWaveletPasses(int fboW, int fboH);
-    void computeHistogramFromBaseFbo();
+    void startAsyncHistogramReadback();
     void drawQuad(float x0, float y0, float x1, float y1,
                   float u0, float v0, float u1, float v1);
 
+    int m_slot = 1;
     QPointer<KisCanvas2> m_canvas;
     KisSignalCompressor m_updateCompressor;
     KisSignalCompressor m_viewChangeCompressor;
+    QTimer m_busyDeferTimer;
 
     GpuPreviewFilter m_filter = GpuPreviewFilter::Normal;
     bool m_greyscale = false;
@@ -157,8 +260,25 @@ private:
     QHash<QString, GpuPreviewLockState> m_lockedViews;
 
     bool m_glInitialized = false;
+    bool m_contentDirty = true;
+    bool m_asyncSourceDirty = true;
+    quint64 m_sourceGen = 0;
+    quint64 m_inFlightGen = 0;
+    quint64 m_histGen = 0;
+
+    // Off-thread rendered image (soft-proofing un-proofed capture or animation frame)
+    QImage m_asyncImage;
+    QRectF m_asyncViewRect;
+    QRect m_asyncAligned;
+    bool m_asyncMirrored = false;
+    int m_asyncAnimFrame = -1;
+
     GLuint m_tileSampler = 0;
     GLuint m_animTex = 0;
+    GLuint m_histPbo = 0;
+    GLsync m_histFence = nullptr;
+    QTimer m_histPollTimer;
+
     QTimer m_animTimer;
     int m_animFrame = 0;
     bool m_animPlaying = false;
@@ -171,10 +291,13 @@ private:
     std::unique_ptr<QOpenGLShaderProgram> m_waveletProgram;
 
     std::unique_ptr<QOpenGLFramebufferObject> m_baseFbo;
+    std::unique_ptr<QOpenGLFramebufferObject> m_cachedOutputFbo;
     std::unique_ptr<QOpenGLFramebufferObject> m_wavSrcFbo;
     std::unique_ptr<QOpenGLFramebufferObject> m_wavTmpFbo;
     std::unique_ptr<QOpenGLFramebufferObject> m_wavFbo[4]; // cur_1..cur_4
     std::unique_ptr<QOpenGLFramebufferObject> m_histFbo;   // 64x64 downsampled
 };
+
+Q_DECLARE_METATYPE(GpuPreviewHistogramData)
 
 #endif // GPU_PREVIEW_GL_WIDGET_H

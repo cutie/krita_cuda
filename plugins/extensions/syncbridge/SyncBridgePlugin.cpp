@@ -31,6 +31,7 @@
 #include <KoColorConversionTransformation.h>
 #include <KoColorSpaceRegistry.h>
 #include <KisDocument.h>
+#include <KisGpuMergeHook.h>
 #include <KisPart.h>
 #include <kis_group_layer.h>
 #include <kis_image.h>
@@ -422,6 +423,7 @@ QString NativeSyncExporter::startExport(const QString &specJson)
 
     // Fast CoW snapshot on UI thread (never mutates the live document!)
     if (needsProjSnap && origImg->projection()) {
+        KisGpuMergeHook::flushImageBarrier(origImg.data(), /*invalidateGpu=*/false);
         batch->projSnap = new KisPaintDevice(*origImg->projection(), KritaUtils::CopySnapshot, nullptr);
     }
     if (needsClone) {

@@ -459,7 +459,7 @@ KisOpenGLUpdateInfoSP KisAnimationFrameCache::fetchFrameData(int time, KisImageS
 #ifdef HAVE_KRITA_CUDA_CANVAS
     // Ensure any pending async GPU projection flush completes before caching frame data into OpenGL tiles.
     if (image) {
-        KisGpuMergeHook::flushImageBarrier(image.data());
+        KisGpuMergeHook::flushImageBarrier(image.data(), /*invalidateGpu=*/false);
     }
 #endif
 

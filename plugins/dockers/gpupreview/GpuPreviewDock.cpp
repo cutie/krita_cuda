@@ -106,7 +106,7 @@ GpuPreviewDock::GpuPreviewDock(int slot)
     vbox->setContentsMargins(2, 2, 2, 2);
     vbox->setSpacing(2);
 
-    m_glWidget = new GpuPreviewGLWidget(root);
+    m_glWidget = new GpuPreviewGLWidget(root, slot);
     vbox->addWidget(m_glWidget, 1);
 
     m_histBar = new GpuPreviewHistogramBar(root);

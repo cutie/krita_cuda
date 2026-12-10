@@ -18,8 +18,9 @@ class KisConvolutionKernel;
 
 struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
     bool (*tryFastMerge)(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod) = nullptr;
-    void (*flushImageBarrier)(KisImage *image) = nullptr;
+    void (*flushImageBarrier)(KisImage *image, bool invalidateGpu) = nullptr;
     void (*notifyImageDestroyed)(KisImage *image) = nullptr;
+    bool (*isGpuStrokeActive)() = nullptr;
     bool (*isGpuTargetDevice)(const KisPaintDevice *targetDevice) = nullptr;
     bool (*tryStampDab)(KisPaintDevice *targetDevice,
                         const KoColorSpace *srcColorSpace,
@@ -130,8 +131,9 @@ namespace KisGpuMergeHook
 {
 KRITAIMAGE_EXPORT void registerCallbacks(const KisGpuMergeCallbacks &callbacks);
 KRITAIMAGE_EXPORT bool tryFastMerge(KisImage *image, KisNode *startNode, const QRect &changeRect, int lod);
-KRITAIMAGE_EXPORT void flushImageBarrier(KisImage *image);
+KRITAIMAGE_EXPORT void flushImageBarrier(KisImage *image, bool invalidateGpu = true);
 KRITAIMAGE_EXPORT void notifyImageDestroyed(KisImage *image);
+KRITAIMAGE_EXPORT bool isGpuStrokeActive();
 KRITAIMAGE_EXPORT bool isGpuTargetDevice(const KisPaintDevice *targetDevice);
 KRITAIMAGE_EXPORT bool tryStampDab(KisPaintDevice *targetDevice,
                                    const KoColorSpace *srcColorSpace,

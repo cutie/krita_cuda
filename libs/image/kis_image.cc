@@ -762,7 +762,7 @@ void KisImage::barrierLock(bool readOnly)
         requestStrokeEnd();
         KisBusyWaitBroker::instance()->notifyWaitOnImageStarted(this);
         m_d->scheduler.barrierLock();
-        KisGpuMergeHook::flushImageBarrier(this);
+        KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/!readOnly);
         KisBusyWaitBroker::instance()->notifyWaitOnImageEnded(this);
         m_d->lockedForReadOnly = readOnly;
     } else {
@@ -782,7 +782,7 @@ bool KisImage::tryBarrierLock(bool readOnly)
     }
 
     if (result) {
-        KisGpuMergeHook::flushImageBarrier(this);
+        KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/!readOnly);
         m_d->lockCount++;
         m_d->lockedForReadOnly &= readOnly;
     }
@@ -1753,7 +1753,7 @@ QImage KisImage::convertToQImage(qint32 x,
                                  qint32 h,
                                  const KoColorProfile * profile)
 {
-    KisGpuMergeHook::flushImageBarrier(this);
+    KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/false);
     KisPaintDeviceSP dev = projection();
     if (!dev) return QImage();
     QImage image = dev->convertToQImage(const_cast<KoColorProfile*>(profile), x, y, w, h,
@@ -1961,7 +1961,7 @@ void KisImage::waitForDone()
     requestStrokeEnd();
     KisBusyWaitBroker::instance()->notifyWaitOnImageStarted(this);
     m_d->scheduler.waitForDone();
-    KisGpuMergeHook::flushImageBarrier(this);
+    KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/false);
     KisBusyWaitBroker::instance()->notifyWaitOnImageEnded(this);
 }
 
@@ -1978,7 +1978,7 @@ KisStrokeId KisImage::startStroke(KisStrokeStrategy *strokeStrategy)
         requestStrokeEnd();
     }
 
-    KisGpuMergeHook::flushImageBarrier(this);
+    KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/false);
     return m_d->scheduler.startStroke(strokeStrategy);
 }
 
@@ -2482,7 +2482,7 @@ void KisImage::requestProjectionUpdate(KisNode *node, const QVector<QRect> &rect
                 return;
             }
         }
-        KisGpuMergeHook::flushImageBarrier(this);
+        KisGpuMergeHook::flushImageBarrier(this, /*invalidateGpu=*/true);
         m_d->requestProjectionUpdateImpl(node, rects, bounds(), flags);
     }
 

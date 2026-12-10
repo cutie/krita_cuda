@@ -43,7 +43,9 @@
 #include "kis_image.h"
 #include "kis_paint_device.h"
 
+#include <atomic>
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuMergeHook.h>
 #include <KisGpuStrokeSession.h>
 #endif
 
@@ -116,7 +118,7 @@ public:
     QColor gridColor;
     QColor cursorColor;
 
-    bool lodSwitchInProgress = false;
+    std::atomic<bool> lodSwitchInProgress{false};
 
     CanvasBridge *canvasBridge;
     QSizeF pixelAlignedWidgetSize;
@@ -588,7 +590,7 @@ void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &p
 
 void KisOpenGLCanvasRenderer::setLodResetInProgress(bool value)
 {
-    d->lodSwitchInProgress = value;
+    d->lodSwitchInProgress.store(value, std::memory_order_release);
 }
 
 void KisOpenGLCanvasRenderer::drawBackground(const QRect &updateRect)
@@ -959,7 +961,7 @@ void KisOpenGLCanvasRenderer::drawImageTiles(int firstCol, int lastCol, int firs
 
             // switching uniform is a rather expensive operation on macOS, so we change it only
             // when it is really needed
-            const int currentLodPlane = tile->bindToActiveTexture(d->lodSwitchInProgress);
+            const int currentLodPlane = tile->bindToActiveTexture(d->lodSwitchInProgress.load(std::memory_order_acquire));
             if (d->displayShader->location(Uniform::FixedLodLevel) >= 0 &&
                 (lastTileLodPlane < 0 || lastTileLodPlane != currentLodPlane)) {
 
@@ -1142,7 +1144,8 @@ KisUpdateInfoSP KisOpenGLCanvasRenderer::startUpdateCanvasProjection(const QRect
         canvas()->setProofingConfigUpdated(false);
     }
 #ifdef HAVE_KRITA_CUDA_CANVAS
-    if (!d->lodSwitchInProgress && d->openGLImageTextures->isGpuPresentActive()) {
+    const bool lodSwitching = d->lodSwitchInProgress.load(std::memory_order_acquire);
+    if (!lodSwitching && d->openGLImageTextures->isGpuPresentActive()) {
         KisImageSP img = d->openGLImageTextures->image();
         if (img && KisGpuStrokeSession::validProjectionMirror(img, rc) != nullptr) {
             return new KisGpuCanvasUpdateInfo(rc);
@@ -1152,6 +1155,12 @@ KisUpdateInfoSP KisOpenGLCanvasRenderer::startUpdateCanvasProjection(const QRect
         if (img && d->openGLImageTextures->softProofingActive()) {
             return new KisGpuCanvasUpdateInfo(rc);
         }
+    }
+    // Any CPU updateCache() fallback reads image->projection() directly:
+    // ensure any VRAM-resident projection (e.g. from STACK_MERGE_GPU) is flushed
+    // to CPU first so stale pixels never overwrite the canvas.
+    if (KisImageSP img = d->openGLImageTextures->image()) {
+        KisGpuMergeHook::flushImageBarrier(img.data(), /*invalidateGpu=*/false);
     }
 #endif
     return d->openGLImageTextures->updateCache(rc, d->openGLImageTextures->image());
@@ -1186,8 +1195,9 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
                                     d->openGLImageTextures->isGpuPresentActive() ? 1 : 0);
             }
             if (img) {
+                KisGpuMergeHook::flushImageBarrier(img.data(), /*invalidateGpu=*/false);
                 KisOpenGLUpdateInfoSP fallback = d->openGLImageTextures->updateCache(rc, img);
-                d->openGLImageTextures->recalculateCache(fallback, d->lodSwitchInProgress);
+                d->openGLImageTextures->recalculateCache(fallback, d->lodSwitchInProgress.load(std::memory_order_acquire));
             }
         }
         return kisGrowRect(coordinatesConverter()->imageToWidget(rc).toAlignedRect(), 2);
@@ -1197,14 +1207,15 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
     // See KisQPainterCanvas::updateCanvasProjection for more info
     bool isOpenGLUpdateInfo = dynamic_cast<KisOpenGLUpdateInfo*>(info.data());
     if (isOpenGLUpdateInfo) {
-        d->openGLImageTextures->recalculateCache(info, d->lodSwitchInProgress);
+        const bool lodSwitching = d->lodSwitchInProgress.load(std::memory_order_acquire);
+        d->openGLImageTextures->recalculateCache(info, lodSwitching);
 #ifdef HAVE_KRITA_CUDA_CANVAS
         if (prof) {
             const QRect rc = info->dirtyImageRect();
             if (rc.width() >= 256 || rc.height() >= 256) {
                 KisGpuProfiler::log("CANVAS_UPDATE_CPU rect=%dx%d ms=%.2fms lodSwitch=%d",
                                     rc.width(), rc.height(), tUp.nsecsElapsed() * 1e-6,
-                                    d->lodSwitchInProgress ? 1 : 0);
+                                    lodSwitching ? 1 : 0);
             }
         }
 #endif

@@ -29,11 +29,11 @@ bool tryFastMerge(KisImage *image, KisNode *startNode, const QRect &changeRect, 
     return cb->tryFastMerge(image, startNode, changeRect, lod);
 }
 
-void flushImageBarrier(KisImage *image)
+void flushImageBarrier(KisImage *image, bool invalidateGpu)
 {
     const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
     if (cb && cb->flushImageBarrier && image) {
-        cb->flushImageBarrier(image);
+        cb->flushImageBarrier(image, invalidateGpu);
     }
 }
 
@@ -43,6 +43,12 @@ void notifyImageDestroyed(KisImage *image)
     if (cb && cb->notifyImageDestroyed && image) {
         cb->notifyImageDestroyed(image);
     }
+}
+
+bool isGpuStrokeActive()
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    return cb && cb->isGpuStrokeActive && cb->isGpuStrokeActive();
 }
 
 bool isGpuTargetDevice(const KisPaintDevice *targetDevice)

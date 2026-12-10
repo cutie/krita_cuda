@@ -7,6 +7,7 @@
 #include "kis_idle_watcher.h"
 
 #include <QTimer>
+#include "KisGpuMergeHook.h"
 #include "kis_image.h"
 #include "kis_signal_auto_connection.h"
 #include "kis_signal_compressor.h"
@@ -54,6 +55,10 @@ KisIdleWatcher::~KisIdleWatcher()
 
 bool KisIdleWatcher::isIdle() const
 {
+    if (KisGpuMergeHook::isGpuStrokeActive()) {
+        return false;
+    }
+
     bool idle = true;
 
     Q_FOREACH (KisImageSP image, m_d->trackedImages) {
