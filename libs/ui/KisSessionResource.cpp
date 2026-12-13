@@ -107,7 +107,9 @@ void KisSessionResource::restore()
     }
 
     Q_FOREACH(QPointer<KisView> view, oldViews) {
-        view->closeView();
+        if (view) {
+            view->closeView();
+        }
     }
 
 }

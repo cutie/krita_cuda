@@ -13,6 +13,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QScreen>
+#include <QSinglePointEvent>
 #include <QWidget>
 #include <QLineEdit>
 #include <QTextEdit>
@@ -347,7 +348,7 @@ HoverPanPlugin::HoverPanPlugin(QObject *parent, const QVariantList &)
         connect(m_action, &KisAction::triggered, this, &HoverPanPlugin::startPanning);
     }
 
-    m_panTimer.setInterval(8); // ~125 Hz smooth hover tracking
+    m_panTimer.setInterval(16); // fallback watchdog only when cursor leaves Krita window
     connect(&m_panTimer, &QTimer::timeout, this, &HoverPanPlugin::slotPanTick);
 
     m_releaseDebounce.setSingleShot(true);
@@ -502,6 +503,14 @@ bool HoverPanPlugin::isTextInputFocused() const
     return false;
 }
 
+void HoverPanPlugin::resetPanAnchor(const QPointF &globalPos)
+{
+    m_panStartPos = globalPos;
+    if (viewManager() && viewManager()->canvasBase() && viewManager()->canvasBase()->canvasController()) {
+        m_panStartCenter = viewManager()->canvasBase()->canvasController()->preferredCenter();
+    }
+}
+
 void HoverPanPlugin::startPanning()
 {
     if (m_panning) return;
@@ -512,10 +521,13 @@ void HoverPanPlugin::startPanning()
 
     m_panning = true;
     m_zooming = false;
+    m_sawMoveSinceTick = false;
     const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
     m_ctrlHeld = bool(mods & Qt::ControlModifier);
     m_shiftHeld = bool(mods & Qt::ShiftModifier);
-    m_lastPos = QCursor::pos();
+    const QPointF cur(QCursor::pos());
+    m_lastPosF = cur;
+    resetPanAnchor(cur);
     m_panTimer.start();
 }
 
@@ -527,23 +539,17 @@ void HoverPanPlugin::slotStopPanning()
     m_zooming = false;
     m_ctrlHeld = false;
     m_shiftHeld = false;
+    m_sawMoveSinceTick = false;
     m_panTimer.stop();
 }
 
-void HoverPanPlugin::slotPanTick()
+void HoverPanPlugin::handlePanMove(const QPointF &cur)
 {
     if (!m_panning || !viewManager() || !viewManager()->canvasBase()) {
         slotStopPanning();
         return;
     }
     KisCanvas2 *canvas = viewManager()->canvasBase();
-    const QPoint cur = QCursor::pos();
-
-    // Query live hardware modifier state directly so X11 auto-repeat KeyRelease/KeyPress
-    // pairs on Ctrl/Shift never cause zoom/rotate to flicker back into panning.
-    const Qt::KeyboardModifiers liveMods = QApplication::queryKeyboardModifiers();
-    m_ctrlHeld = bool(liveMods & Qt::ControlModifier);
-    m_shiftHeld = bool(liveMods & Qt::ShiftModifier);
 
     if (m_ctrlHeld) {
         if (!m_zooming) {
@@ -551,34 +557,35 @@ void HoverPanPlugin::slotPanTick()
             m_zooming = true;
             m_zoomStartY = cur.y();
             m_zoomStartLevel = canvas->imageView()->viewConverter()->zoom();
-            m_lastPos = cur;
+            m_lastPosF = cur;
             return;
         }
-        if (cur.y() != m_lastPos.y() && canvas->imageView()) {
-            const int totalDelta = m_zoomStartY - cur.y();
+        if (std::abs(cur.y() - m_lastPosF.y()) > 0.01 && canvas->imageView()) {
+            const qreal totalDelta = m_zoomStartY - cur.y();
             const qreal newZoom = std::clamp(
                 m_zoomStartLevel * std::pow(2.0, totalDelta * 0.007),
                 0.01, 64.0);
             canvas->imageView()->canvasController()->setZoom(KoZoomMode::ZOOM_CONSTANT, newZoom);
         }
-        m_lastPos = cur;
+        m_lastPosF = cur;
         return;
     }
 
     if (m_zooming) {
         m_zooming = false;
+        resetPanAnchor(cur);
     }
 
     if (m_shiftHeld) {
         if (auto *kcc = dynamic_cast<KisCanvasController *>(canvas->canvasController())) {
-            const QPoint delta = cur - m_lastPos;
-            if (!delta.isNull()) {
+            const QPointF delta = cur - m_lastPosF;
+            if (delta.manhattanLength() > 0.01) {
                 QWidget *cw = canvas->canvasWidget();
                 qreal deltaDeg = 0.0;
                 if (cw) {
-                    const QPoint center = cw->mapToGlobal(cw->rect().center());
-                    const QPointF v0(m_lastPos - center);
-                    const QPointF v1(cur - center);
+                    const QPointF center(cw->mapToGlobal(cw->rect().center()));
+                    const QPointF v0 = m_lastPosF - center;
+                    const QPointF v1 = cur - center;
                     if (std::hypot(v0.x(), v0.y()) > 12.0 && std::hypot(v1.x(), v1.y()) > 12.0) {
                         const double a0 = std::atan2(v0.y(), v0.x());
                         const double a1 = std::atan2(v1.y(), v1.x());
@@ -597,17 +604,38 @@ void HoverPanPlugin::slotPanTick()
                 }
             }
         }
-        m_lastPos = cur;
+        m_lastPosF = cur;
+        resetPanAnchor(cur);
         return;
     }
 
-    const QPoint delta = m_lastPos - cur;
-    m_lastPos = cur;
-    if (delta.isNull()) return;
+    if ((cur - m_lastPosF).manhattanLength() < 0.01) {
+        return;
+    }
+    m_lastPosF = cur;
 
     KoCanvasController *cc = canvas->canvasController();
     if (cc) {
-        cc->pan(delta);
+        // Single atomic floating-point pan matching KisPanAction (avoids double scrollbar signals)
+        cc->setPreferredCenter(m_panStartCenter + (m_panStartPos - cur));
+    }
+}
+
+void HoverPanPlugin::slotPanTick()
+{
+    if (!m_panning || !viewManager() || !viewManager()->canvasBase()) {
+        slotStopPanning();
+        return;
+    }
+    // Event-driven MouseMove/TabletMove already handles hovering inside Krita with 0 X11 round-trips;
+    // only query X11 cursor position if no move event arrived (e.g. cursor left Krita's window).
+    if (m_sawMoveSinceTick) {
+        m_sawMoveSinceTick = false;
+        return;
+    }
+    const QPointF cur(QCursor::pos());
+    if ((cur - m_lastPosF).manhattanLength() >= 0.5) {
+        handlePanMove(cur);
     }
 }
 
@@ -1144,6 +1172,12 @@ bool HoverPanPlugin::eventFilter(QObject *obj, QEvent *event)
     }
 
     const QEvent::Type t = event->type();
+    if (m_panning && (t == QEvent::MouseMove || t == QEvent::TabletMove)) {
+        auto *spe = static_cast<QSinglePointEvent *>(event);
+        m_sawMoveSinceTick = true;
+        handlePanMove(spe->globalPosition());
+        return false;
+    }
     if (t == QEvent::Shortcut) {
         // Any completed shortcut (e.g. V,Q / V,W / V,S where Qt fires Shortcut directly
         // without sending ShortcutOverride for the 2nd key) cancels pending V/G/F tap state
@@ -1383,10 +1417,19 @@ bool HoverPanPlugin::eventFilter(QObject *obj, QEvent *event)
     // --- HoverPan (D) ---
     // Pressing Ctrl/Shift while panning hands X11 auto-repeat over to the modifier key,
     // so cancel any pending D release-debounce from the previous D auto-repeat cycle.
+    // Track modifier state from non-autorepeat events so we never need X11 round-trips.
     // Always return false so KisInputManager never misses modifier events.
     if (m_panning && (ke->key() == Qt::Key_Control || ke->key() == Qt::Key_Shift)) {
         if (t == QEvent::KeyPress || t == QEvent::ShortcutOverride) {
             m_releaseDebounce.stop();
+            if (!ke->isAutoRepeat()) {
+                if (ke->key() == Qt::Key_Control) m_ctrlHeld = true;
+                if (ke->key() == Qt::Key_Shift) m_shiftHeld = true;
+            }
+        } else if (t == QEvent::KeyRelease && !ke->isAutoRepeat()) {
+            if (ke->key() == Qt::Key_Control) m_ctrlHeld = false;
+            if (ke->key() == Qt::Key_Shift) m_shiftHeld = false;
+            resetPanAnchor(m_lastPosF);
         }
         return false;
     }

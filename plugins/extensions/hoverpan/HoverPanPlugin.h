@@ -6,6 +6,7 @@
 
 #include <QElapsedTimer>
 #include <QPoint>
+#include <QPointF>
 #include <QPointer>
 #include <QTimer>
 #include <KisActionPlugin.h>
@@ -58,6 +59,8 @@ private:
     bool cursorOverIgnoredWidget() const;
     bool isTextInputFocused() const;
     void startPanning();
+    void resetPanAnchor(const QPointF &globalPos);
+    void handlePanMove(const QPointF &globalPos);
 
     void startVHold();
     void cancelVHoldForChord();
@@ -80,9 +83,12 @@ private:
     bool m_ctrlHeld = false;
     bool m_shiftHeld = false;
     bool m_zooming = false;
-    int m_zoomStartY = 0;
+    qreal m_zoomStartY = 0.0;
     qreal m_zoomStartLevel = 1.0;
-    QPoint m_lastPos;
+    QPointF m_lastPosF;
+    QPointF m_panStartPos;
+    QPointF m_panStartCenter;
+    bool m_sawMoveSinceTick = false;
     QTimer m_panTimer;
     QTimer m_releaseDebounce;
 

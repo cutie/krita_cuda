@@ -351,8 +351,19 @@ void KoCanvasControllerWidget::setScrollBarValue(const QPoint &value)
     QScrollBar * hBar = horizontalScrollBar();
     QScrollBar * vBar = verticalScrollBar();
 
-    hBar->setValue(value.x());
-    vBar->setValue(value.y());
+    const int oldX = hBar->value();
+    const int oldY = vBar->value();
+    if (oldX == value.x() && oldY == value.y()) {
+        return;
+    }
+
+    {
+        QSignalBlocker hb(hBar);
+        QSignalBlocker vb(vBar);
+        hBar->setValue(value.x());
+        vBar->setValue(value.y());
+    }
+    scrollContentsBy(oldX - hBar->value(), oldY - vBar->value());
 }
 
 KoCanvasControllerWidget::Private *KoCanvasControllerWidget::priv()
