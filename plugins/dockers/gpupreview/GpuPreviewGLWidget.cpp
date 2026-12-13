@@ -1591,14 +1591,26 @@ void GpuPreviewGLWidget::renderTilesToBaseFbo(const QRectF &viewRect, bool mirro
 
 void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
 {
-    // Run 7 continuous B3-spline à-trous octaves (d = 1, 2, 4, 8, 16, 32, 64)
-    // at full preview resolution in GL_RGBA16F and capture every 2nd octave
-    // (0, 2, 4, 6 -> cumulative sigma ~1, 4.6, 18.5, 74 px) into m_wavFbo[0..3].
-    // This spans 64x in scale with zero à-trous ringing so all 4 ladder rungs
-    // are clearly distinct from fine detail to full base squint.
+    // Scale-invariant perceptual viewing-distance ladder:
+    // Stepping back physically from a painting loses detail in proportion to
+    // the painting's size (angular resolution), not a fixed preview pixel radius.
+    // Each rung steps back by ~2.1x in viewing distance (1 perceptual octave):
+    //   m_wavFbo[0] (fine   / 1 step back):         sigma = 0.35% of refDim
+    //   m_wavFbo[1] (mid    / across the studio):   sigma = 0.75% of refDim
+    //   m_wavFbo[2] (coarse / across the room):     sigma = 1.60% of refDim
+    //   m_wavFbo[3] (base   / far gallery / thumb): sigma = 3.20% of refDim
+    // On a ~360-400 px preview this lands at ~1.3, 2.8, 6.0, 12.0 px (aligned
+    // with the original `@wavelet 5` 1.0/2.2/4.6/9.2 px ladder, instead of the
+    // 74 px over-blur that wiped out major compositional shapes).
+    //
+    // Each separable 5-tap B3-spline pass (1, 4, 6, 4, 1)/16 at step d adds
+    // variance d^2. Using GL_LINEAR and capping d <= max(1, 1.5 * curSigma)
+    // (starting at d <= 1.0 on the sharp base) guarantees zero à-trous ringing
+    // at every preview docker size.
     const int wavW = fboW;
     const int wavH = fboH;
-    constexpr int kTotalScales = 7;
+    const float refDim = std::max(64.0f, std::sqrt(float(wavW) * float(wavH)));
+    static constexpr float kRungFrac[4] = { 0.0035f, 0.0075f, 0.0160f, 0.0320f };
 
     ensureFbo(m_wavSrcFbo, wavW, wavH, GL_RGBA16F);
     ensureFbo(m_wavTmpFbo, wavW, wavH, GL_RGBA16F);
@@ -1619,16 +1631,14 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
     glDisable(GL_BLEND);
 
     GLuint srcTex = m_baseFbo->texture();
-    for (int scale = 0; scale < kTotalScales; ++scale) {
-        const float d = float(1 << scale);
-        QOpenGLFramebufferObject *dstFbo =
-            ((scale % 2) == 0) ? m_wavFbo[scale / 2].get() : m_wavSrcFbo.get();
+    float curVar = 0.0f;
 
+    auto runSeparablePass = [&](float d, QOpenGLFramebufferObject *dstFbo) {
         // X pass -> m_wavTmpFbo
         m_wavTmpFbo->bind();
         glBindTexture(GL_TEXTURE_2D, srcTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         m_waveletProgram->setUniformValue("uStep", QVector2D(d / float(wavW), 0.0f));
@@ -1638,8 +1648,8 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
         // Y pass -> dstFbo
         dstFbo->bind();
         glBindTexture(GL_TEXTURE_2D, m_wavTmpFbo->texture());
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         m_waveletProgram->setUniformValue("uStep", QVector2D(0.0f, d / float(wavH)));
@@ -1647,6 +1657,28 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
         dstFbo->release();
 
         srcTex = dstFbo->texture();
+        curVar += d * d;
+    };
+
+    for (int rung = 0; rung < 4; ++rung) {
+        const float targetSigma = std::max(0.5f, refDim * kRungFrac[rung]);
+        const float targetVar = targetSigma * targetSigma;
+
+        int guard = 0;
+        bool written = false;
+        while ((!written || curVar < targetVar - 1e-3f) && guard < 16) {
+            ++guard;
+            const float remVar = std::max(0.0f, targetVar - curVar);
+            const float needD = std::sqrt(remVar);
+            const float maxSafeD = (curVar <= 1e-6f)
+                                       ? 1.0f
+                                       : std::max(1.0f, 1.5f * std::sqrt(curVar));
+            const bool isFinal = (needD <= maxSafeD + 1e-4f) || (guard == 16);
+            const float d = isFinal ? needD : maxSafeD;
+            QOpenGLFramebufferObject *dstFbo = isFinal ? m_wavFbo[rung].get() : m_wavSrcFbo.get();
+            runSeparablePass(d, dstFbo);
+            written = isFinal;
+        }
     }
 
     glBindTexture(GL_TEXTURE_2D, 0);

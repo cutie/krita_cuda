@@ -11,14 +11,17 @@
 #include <QKeySequence>
 #include <QList>
 #include <QPointer>
+#include <QRect>
 #include <QTimer>
 #include <QWidget>
+#include <memory>
 
 class QLabel;
 class KisViewManager;
 class OkColorWheel;
 class OkColorSliders;
 class OkValuesTooltip;
+class OkShopStrokeSession;
 
 class OkCanvasColorOverlay : public QWidget
 {
@@ -68,7 +71,7 @@ public:
     explicit OkColorPickerPopup(KisViewManager *vm, QWidget *parent = nullptr);
     ~OkColorPickerPopup() override;
 
-    void showAtCursor();
+    void showAtCursor(const QRect &avoidScreenRect = QRect(), int gap = 64);
     void toggleRingMode();
     void toggleCanvasOverlay();
     void shopLastStroke();
@@ -105,8 +108,7 @@ private:
     void cycleColorSpace(bool reverse);
     void showModeToast(const QString &text);
     void fillSelection();
-    void hideShopAnts();
-    void restoreShopAnts();
+    QRect docRectToGlobal(const QRect &docRect) const;
     bool matchesSpawnShortcut(QKeyEvent *event) const;
     QVector<CycleEntry> parseCycleOrder() const;
     QStringList currentReadoutLines() const;
@@ -134,8 +136,8 @@ private:
     bool m_updating = false;
     bool m_dragging = false;
     bool m_applyPending = false;
-    bool m_shopMode = false;
-    bool m_antsHiddenByShop = false;
+    std::shared_ptr<OkShopStrokeSession> m_shopSession;
+    std::shared_ptr<OkShopStrokeSession> m_lastShopSession;
 
     QElapsedTimer m_lastSTap;
     QElapsedTimer m_lastFill;

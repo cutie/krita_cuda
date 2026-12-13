@@ -53,6 +53,8 @@ private:
     };
 
     bool matchesShortcutKey(int key) const;
+    bool isSecondKeyOfVChord(int key, Qt::KeyboardModifiers mods) const;
+    bool recoverSwallowedKey(QWidget *focusWidget, int key, Qt::KeyboardModifiers mods);
     bool cursorOverIgnoredWidget() const;
     bool isTextInputFocused() const;
     void startPanning();
@@ -89,6 +91,9 @@ private:
     VAxis m_vAxis = VAxis::None;
     bool m_vChordCleared = false;
     bool m_vStaleChord = false;
+    bool m_maybePartialChord = false;
+    bool m_seenBackPress = false;
+    bool m_recoveringKey = false;
     QPoint m_vStartPos;
     int m_vStartOpacityPct = 100;
     int m_vLastOpacityPct = -1;

@@ -403,7 +403,7 @@ QTransform KisSelection::thumbnailImageTransform() const
 
 bool KisSelection::hasNonEmptyPixelSelection() const
 {
-    return m_d->pixelSelection && !m_d->pixelSelection->isEmpty();
+    return m_d->pixelSelection && !m_d->pixelSelection->isNonLodEmpty();
 }
 
 bool KisSelection::hasNonEmptyShapeSelection() const

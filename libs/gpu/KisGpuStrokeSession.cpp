@@ -10,6 +10,7 @@
 #include <QImage>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRegion>
 #include <QSet>
 
 #include <KoAlphaDarkenParamsWrapper.h>
@@ -301,15 +302,36 @@ private:
 };
 
 // Persistent per-KisImage VRAM state (keeps layer mirrors hot in VRAM across strokes!)
-struct GpuImageResidency {
+static std::atomic<uint64_t> s_gpuMirrorLruClock{0};
+
+struct GpuImageResidency;
+
+static QMutex &gpuDeviceIndexMutex()
+{
+    static QMutex s_m;
+    return s_m;
+}
+
+static QHash<const KisPaintDevice *, QVector<std::weak_ptr<GpuImageResidency>>> &gpuDeviceToImages()
+{
+    static QHash<const KisPaintDevice *, QVector<std::weak_ptr<GpuImageResidency>>> s_map;
+    return s_map;
+}
+
+struct GpuImageResidency : public std::enable_shared_from_this<GpuImageResidency> {
     QMutex mutex;
     const KoColorSpace *colorSpace = nullptr;
     std::unique_ptr<KisGpuLayerMirror> projectionMirror;
     QHash<const KisPaintDevice *, std::shared_ptr<KisGpuLayerMirror>> deviceMirrors;
     std::weak_ptr<KisGpuStrokeSession> activeSession;
-    QRect validGpuProjectionRect;
-    QRect dirtyGpuToCpuRect;
+    QRegion validGpuProjectionRegion;
+    QRegion dirtyGpuToCpuRegion;
     std::future<void> pendingProjFlush;
+
+    static bool regionContainsRect(const QRegion &region, const QRect &rect)
+    {
+        return !rect.isEmpty() && !region.isEmpty() && (QRegion(rect) - region).isEmpty();
+    }
 
     void waitPendingProjFlush()
     {
@@ -338,7 +360,24 @@ struct GpuImageResidency {
             auto m = std::make_shared<KisGpuLayerMirror>(dev->colorSpace());
             if (!m->isSupported()) return nullptr;
             it = deviceMirrors.insert(dev.data(), m);
+            dev->markGpuTracked();
+            std::weak_ptr<GpuImageResidency> self = weak_from_this();
+            if (!self.expired()) {
+                QMutexLocker dl(&gpuDeviceIndexMutex());
+                auto &vec = gpuDeviceToImages()[dev.data()];
+                bool already = false;
+                for (const auto &w : vec) {
+                    if (!w.owner_before(self) && !self.owner_before(w)) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) {
+                    vec.append(std::move(self));
+                }
+            }
         }
+        (*it)->touch(s_gpuMirrorLruClock.fetch_add(1, std::memory_order_relaxed) + 1);
         (*it)->syncSequenceNumber(dev);
         return *it;
     }
@@ -358,7 +397,9 @@ public:
         KisGpuMergeCallbacks cb;
         cb.tryFastMerge = &GpuSessionRegistry::hookTryFastMerge;
         cb.flushImageBarrier = &GpuSessionRegistry::hookFlushBarrier;
+        cb.invalidateProjectionRect = &GpuSessionRegistry::hookInvalidateProjectionRect;
         cb.notifyImageDestroyed = &GpuSessionRegistry::hookImageDestroyed;
+        cb.notifyDeviceDestroyed = &GpuSessionRegistry::hookDeviceDestroyed;
         cb.isGpuStrokeActive = &GpuSessionRegistry::hookIsGpuStrokeActive;
         cb.isGpuTargetDevice = &GpuSessionRegistry::hookIsGpuTargetDevice;
         cb.tryStampDab = &GpuSessionRegistry::hookTryStampDab;
@@ -398,8 +439,8 @@ public:
             (*it)->colorSpace = image->colorSpace();
             (*it)->projectionMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
             (*it)->deviceMirrors.clear();
-            (*it)->validGpuProjectionRect = QRect();
-            (*it)->dirtyGpuToCpuRect = QRect();
+            (*it)->validGpuProjectionRegion = QRegion();
+            (*it)->dirtyGpuToCpuRegion = QRegion();
         }
         return *it;
     }
@@ -495,6 +536,8 @@ public:
             return true;
         };
 
+        QMutexLocker rl(&imgRes->mutex);
+
         for (KisNodeSP node = root->firstChild(); node; node = node->nextSibling()) {
             if (KisLayer *layer = qobject_cast<KisLayer *>(node.data())) {
                 if (!addLayer(layer)) return false;
@@ -507,7 +550,6 @@ public:
         QElapsedTimer tMerge;
         if (prof) tMerge.start();
 
-        QMutexLocker rl(&imgRes->mutex);
         KisCudaContext *ctx = KisCudaContext::instance();
         cudaSetDevice(ctx->primaryDevice());
         cudaStream_t st = ctx->computeStream();
@@ -523,6 +565,15 @@ public:
                                r0 * KisCuda::MACRO_TILE_DIM,
                                cols * KisCuda::MACRO_TILE_DIM,
                                rows * KisCuda::MACRO_TILE_DIM);
+
+        // Validate and upload all source layers BEFORE clearing projectionMirror so
+        // an upload failure leaves existing projection state untouched.
+        for (StackItem &item : stack) {
+            if (!item.mirror->ensureGpuValid(item.device, macroUnion, st)) return false;
+            if (item.transMaskDev && item.transMaskMirror) {
+                if (!item.transMaskMirror->ensureGpuValid(item.transMaskDev, macroUnion, st)) return false;
+            }
+        }
 
         imgRes->projectionMirror->ensureAllocated(macroUnion, nullptr, st);
         std::vector<uint8_t *> projGrid(static_cast<size_t>(gridCount), nullptr);
@@ -540,10 +591,8 @@ public:
         std::vector<uint8_t *> tmGrid(static_cast<size_t>(gridCount), nullptr);
 
         for (StackItem &item : stack) {
-            if (!item.mirror->ensureGpuValid(item.device, macroUnion, st)) return false;
             item.mirror->fillTilePtrGrid(c0, r0, cols, rows, srcGrid.data());
             if (item.transMaskDev && item.transMaskMirror) {
-                if (!item.transMaskMirror->ensureGpuValid(item.transMaskDev, macroUnion, st)) return false;
                 item.transMaskMirror->fillTilePtrGrid(c0, r0, cols, rows, tmGrid.data());
             }
             jobs.clear();
@@ -581,8 +630,8 @@ public:
         }
 
         imgRes->projectionMirror->markGpuDirty(clipped);
-        imgRes->validGpuProjectionRect |= clipped;
-        imgRes->dirtyGpuToCpuRect |= clipped;
+        imgRes->validGpuProjectionRegion += clipped;
+        imgRes->dirtyGpuToCpuRegion += clipped;
 
         // Keep projection resident in VRAM: presentFromGpuProjection displays directly
         // from projectionMirror, and any CPU consumer flushes on demand via flushImageBarrier().
@@ -592,6 +641,8 @@ public:
                                 stack.size(), clipped.width(), clipped.height(),
                                 tMerge.nsecsElapsed() * 1e-6);
         }
+        rl.unlock();
+        reg->enforceVramBudget();
         return true;
     }
 
@@ -634,13 +685,39 @@ public:
         if (!res) return;
         res->waitPendingProjFlush();
         QMutexLocker rl(&res->mutex);
-        if (!res->dirtyGpuToCpuRect.isEmpty() && res->projectionMirror) {
-            res->projectionMirror->flushToCpu(image->projection(), res->dirtyGpuToCpuRect & image->bounds());
-            res->dirtyGpuToCpuRect = QRect();
+        if (!res->dirtyGpuToCpuRegion.isEmpty() && res->projectionMirror) {
+            const QRect bounds = image->bounds();
+            for (const QRect &r : res->dirtyGpuToCpuRegion) {
+                const QRect clipped = r & bounds;
+                if (!clipped.isEmpty()) {
+                    res->projectionMirror->flushToCpu(image->projection(), clipped);
+                }
+            }
+            res->dirtyGpuToCpuRegion = QRegion();
         }
         if (invalidateGpu) {
-            res->validGpuProjectionRect = QRect();
+            res->validGpuProjectionRegion = QRegion();
         }
+    }
+
+    static void hookInvalidateProjectionRect(KisImage *image, const QRect &rect)
+    {
+        GpuSessionRegistry *reg = instance();
+        std::shared_ptr<GpuImageResidency> res;
+        {
+            QMutexLocker l(&reg->mutex);
+            auto it = reg->images.find(image);
+            if (it != reg->images.end()) {
+                res = *it;
+            }
+        }
+        if (!res) return;
+        const QRect clipped = rect & image->bounds();
+        if (clipped.isEmpty()) return;
+        res->waitPendingProjFlush();
+        QMutexLocker rl(&res->mutex);
+        res->validGpuProjectionRegion -= clipped;
+        res->dirtyGpuToCpuRegion -= clipped;
     }
 
     static void hookImageDestroyed(KisImage *image)
@@ -653,7 +730,121 @@ public:
         }
         if (res) {
             res->waitPendingProjFlush();
+            QVector<const KisPaintDevice *> devs;
+            {
+                QMutexLocker rl(&res->mutex);
+                devs.reserve(res->deviceMirrors.size());
+                for (auto it = res->deviceMirrors.constBegin(); it != res->deviceMirrors.constEnd(); ++it) {
+                    devs.append(it.key());
+                }
+            }
+            if (!devs.isEmpty()) {
+                QMutexLocker dl(&gpuDeviceIndexMutex());
+                auto &idxMap = gpuDeviceToImages();
+                for (const KisPaintDevice *dev : devs) {
+                    auto it = idxMap.find(dev);
+                    if (it != idxMap.end()) {
+                        auto &vec = it.value();
+                        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                                 [&](const std::weak_ptr<GpuImageResidency> &w) {
+                                                     auto sp = w.lock();
+                                                     return !sp || sp.get() == res.get();
+                                                 }),
+                                  vec.end());
+                        if (vec.isEmpty()) {
+                            idxMap.erase(it);
+                        }
+                    }
+                }
+            }
+            res.reset();
+            KisGpuSlabPool::instance()->trimUnusedSlabs();
         }
+    }
+
+    static void hookDeviceDestroyed(const KisPaintDevice *device)
+    {
+        if (!device) return;
+        QVector<std::weak_ptr<GpuImageResidency>> refs;
+        {
+            QMutexLocker dl(&gpuDeviceIndexMutex());
+            refs = gpuDeviceToImages().take(device);
+        }
+        QVector<std::shared_ptr<KisGpuLayerMirror>> dropped;
+        dropped.reserve(refs.size());
+        for (const auto &w : refs) {
+            if (auto res = w.lock()) {
+                QMutexLocker rl(&res->mutex);
+                auto m = res->deviceMirrors.take(device);
+                if (m) {
+                    dropped.append(std::move(m));
+                }
+            }
+        }
+        dropped.clear(); // frees tiles outside res->mutex
+        KisGpuImageOps::notifyDeviceDestroyed(device);
+    }
+
+    void enforceVramBudget()
+    {
+        if (activeCount.load(std::memory_order_acquire) > 0) return;
+        KisCudaContext *ctx = KisCudaContext::instance();
+        if (!ctx->isAvailable() || ctx->devices().isEmpty()) return;
+
+        const size_t primaryTotal = ctx->devices().first().totalVramBytes;
+        const size_t softBudget = std::min<size_t>(
+            primaryTotal / 2,
+            primaryTotal > (8ull << 30) ? (primaryTotal - (8ull << 30)) : (primaryTotal / 2));
+        KisGpuSlabPool *pool = KisGpuSlabPool::instance();
+        const size_t poolAlloc = pool->allocatedBytes();
+
+        bool underPressure = (poolAlloc > softBudget);
+        if (!underPressure && poolAlloc > (2ull << 30)) {
+            static std::atomic<uint32_t> s_checkTick{0};
+            if ((s_checkTick.fetch_add(1, std::memory_order_relaxed) & 15u) == 0u) {
+                cudaSetDevice(ctx->primaryDevice());
+                size_t freeMem = 0, totalMem = 0;
+                if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem < (4ull << 30)) {
+                    underPressure = true;
+                }
+            }
+        }
+        if (!underPressure) return;
+
+        QVector<std::shared_ptr<GpuImageResidency>> allRes;
+        {
+            QMutexLocker l(&mutex);
+            allRes.reserve(images.size());
+            for (auto it = images.constBegin(); it != images.constEnd(); ++it) {
+                allRes.append(it.value());
+            }
+        }
+
+        struct Candidate {
+            uint64_t stamp;
+            std::shared_ptr<KisGpuLayerMirror> mirror;
+        };
+        QVector<Candidate> candidates;
+        for (const auto &res : allRes) {
+            QMutexLocker rl(&res->mutex);
+            if (!res->activeSession.expired()) continue;
+            for (auto it = res->deviceMirrors.constBegin(); it != res->deviceMirrors.constEnd(); ++it) {
+                if (it.value() && it.value()->residentTileCount() > 0) {
+                    candidates.append({it.value()->lastUsedStamp(), it.value()});
+                }
+            }
+        }
+
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Candidate &a, const Candidate &b) { return a.stamp < b.stamp; });
+
+        const size_t targetBytes = (softBudget * 3) / 4;
+        for (const Candidate &c : candidates) {
+            if (activeCount.load(std::memory_order_acquire) > 0) break;
+            if (pool->allocatedBytes() <= targetBytes) break;
+            c.mirror->releaseCleanTiles();
+        }
+        pool->trimUnusedSlabs();
     }
 
     static bool hookIsGpuTargetDevice(const KisPaintDevice *targetDevice)
@@ -1318,8 +1509,8 @@ struct KisGpuStrokeSession::Private {
         imgRes->projectionMirror->markGpuDirty(clipped);
         {
             QMutexLocker rl(&imgRes->mutex);
-            imgRes->validGpuProjectionRect |= clipped;
-            imgRes->dirtyGpuToCpuRect |= clipped;
+            imgRes->validGpuProjectionRegion += clipped;
+            imgRes->dirtyGpuToCpuRegion += clipped;
         }
         if (prof) {
             const double launchMs = tStage.nsecsElapsed() * 1e-6;
@@ -1575,7 +1766,7 @@ const KisGpuLayerMirror *KisGpuStrokeSession::validProjectionMirror(KisImageSP i
 
     {
         QMutexLocker rl(&res->mutex);
-        if (res->validGpuProjectionRect.contains(clipped)) {
+        if (GpuImageResidency::regionContainsRect(res->validGpuProjectionRegion, clipped)) {
             return res->projectionMirror.get();
         }
     }
@@ -1583,12 +1774,48 @@ const KisGpuLayerMirror *KisGpuStrokeSession::validProjectionMirror(KisImageSP i
     if (activeSession && activeSession->isActive()) {
         if (activeSession->ensureProjectionComposited(clipped)) {
             QMutexLocker rl(&res->mutex);
-            if (res->validGpuProjectionRect.contains(clipped)) {
+            if (GpuImageResidency::regionContainsRect(res->validGpuProjectionRegion, clipped)) {
                 return res->projectionMirror.get();
             }
         }
     }
     return nullptr;
+}
+
+bool KisGpuStrokeSession::withValidProjectionMirror(KisImageSP image,
+                                                    const QRect &rect,
+                                                    const std::function<bool(const KisGpuLayerMirror &)> &fn)
+{
+    if (!image || rect.isEmpty() || !fn) return false;
+    GpuSessionRegistry *reg = GpuSessionRegistry::instance();
+    std::shared_ptr<GpuImageResidency> res;
+    std::shared_ptr<KisGpuStrokeSession> activeSession;
+    {
+        QMutexLocker l(&reg->mutex);
+        auto it = reg->images.find(image.data());
+        if (it == reg->images.end()) return false;
+        res = *it;
+        activeSession = res->activeSession.lock();
+    }
+    const QRect clipped = rect & image->bounds();
+    if (clipped.isEmpty()) return false;
+
+    {
+        QMutexLocker rl(&res->mutex);
+        if (res->projectionMirror && GpuImageResidency::regionContainsRect(res->validGpuProjectionRegion, clipped)) {
+            return fn(*res->projectionMirror);
+        }
+    }
+
+    if (activeSession && activeSession->isActive()) {
+        if (activeSession->ensureProjectionComposited(clipped)) {
+            QMutexLocker rl(&res->mutex);
+            if (res->projectionMirror && GpuImageResidency::regionContainsRect(res->validGpuProjectionRegion, clipped)) {
+                return fn(*res->projectionMirror);
+            }
+        }
+    }
+    return false;
 }
 
 KisCuda::GpuBlendMode KisGpuStrokeSession::mapBlendMode(const QString &id)
@@ -2637,8 +2864,8 @@ bool KisGpuStrokeSession::ensureProjectionComposited(const QRect &rect)
     }
     if (allComposited) {
         QMutexLocker rl(&m_d->imgRes->mutex);
-        m_d->imgRes->validGpuProjectionRect |= clipped;
-        m_d->imgRes->dirtyGpuToCpuRect |= clipped;
+        m_d->imgRes->validGpuProjectionRegion += clipped;
+        m_d->imgRes->dirtyGpuToCpuRegion += clipped;
         return true;
     }
 
@@ -2738,17 +2965,19 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
             layerTrans = std::make_unique<KisTransaction>(KUndo2MagicString(), m_d->paintLayer->paintDevice());
         }
         m_d->activeMirror->flushToCpu(m_d->paintLayer->paintDevice(), dirty);
+        // Release indirect target before layerTrans->endAndTake() (which kicks KisTileDataPooler)
+        // so dropping temporaryTarget never contends with a freshly-woken pooler write lock.
+        m_d->indirectMirror->releaseAllTiles();
+        if (m_d->maskingBrushMirror) {
+            m_d->maskingBrushMirror->releaseAllTiles();
+        }
+        releaseIndirectOnLayer();
         if (layerTrans && parentCommand) {
             KisCommandUtils::CompositeCommand *wrapper = new KisCommandUtils::CompositeCommand(parentCommand);
             wrapper->addCommand(layerTrans->endAndTake());
         }
         // Record post-transaction sequenceNumber so the next stroke keeps activeMirror hot in VRAM (zero re-upload!)
         m_d->activeMirror->recordSequenceNumber(m_d->paintLayer->paintDevice());
-        m_d->indirectMirror->releaseAllTiles();
-        if (m_d->maskingBrushMirror) {
-            m_d->maskingBrushMirror->releaseAllTiles();
-        }
-        releaseIndirectOnLayer();
         if (m_d->activeTransMaskDev || (m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
             m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
         }
@@ -2779,8 +3008,8 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         unregisterSession();
         {
             QMutexLocker rl(&m_d->imgRes->mutex);
-            m_d->imgRes->validGpuProjectionRect = QRect();
-            m_d->imgRes->dirtyGpuToCpuRect = QRect();
+            m_d->imgRes->validGpuProjectionRegion = QRegion();
+            m_d->imgRes->dirtyGpuToCpuRegion = QRegion();
         }
         const QRect styleDirty = m_d->paintLayer->projectionPlane()->changeRect(dirty, KisNode::N_FILTHY) & m_d->imageBounds;
         m_d->paintLayer->setDirty(styleDirty);
@@ -2805,11 +3034,15 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     m_d->active = false;
     unregisterSession();
 
+    // Keep validGpuProjectionRegion intact after pen-up: projectionMirror already holds
+    // the exact composited pixels while pendingProjFlush finishes asynchronously, and any
+    // subsequent CPU merge/barrier invalidates it via invalidateProjectionRect / flushImageBarrier.
     {
         QMutexLocker rl(&m_d->imgRes->mutex);
-        m_d->imgRes->validGpuProjectionRect = QRect();
-        m_d->imgRes->dirtyGpuToCpuRect = QRect();
+        m_d->imgRes->dirtyGpuToCpuRegion -= dirty;
     }
+
+    GpuSessionRegistry::instance()->enforceVramBudget();
 }
 
 void KisGpuStrokeSession::cancelStroke()
@@ -2845,7 +3078,7 @@ void KisGpuStrokeSession::cancelStroke()
     }
     if (m_d->imgRes) {
         QMutexLocker rl(&m_d->imgRes->mutex);
-        m_d->imgRes->validGpuProjectionRect = QRect();
-        m_d->imgRes->dirtyGpuToCpuRect = QRect();
+        m_d->imgRes->validGpuProjectionRegion = QRegion();
+        m_d->imgRes->dirtyGpuToCpuRegion = QRegion();
     }
 }

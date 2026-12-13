@@ -24,6 +24,13 @@
 #include "kis_mask.h"
 #include "kis_image.h"
 #include "kis_transparency_mask.h"
+#include "kis_paint_layer.h"
+#include "kis_selection_mask.h"
+#include "kis_undo_stores.h"
+#include "kis_undo_adapter.h"
+#include "commands/kis_selection_commands.h"
+#include "commands/KisDeselectActiveSelectionCommand.h"
+#include "commands/kis_reselect_global_selection_command.h"
 #include <testutil.h>
 #include "testimage.h"
 #include <KoColorModelStandardIds.h>
@@ -324,6 +331,95 @@ void KisSelectionTest::testOutlineGeneration()
 
     bool isClosed = closedSubPath == calculatedOutline;
     QVERIFY(isClosed);
+}
+
+void KisSelectionTest::testHasNonEmptyPixelSelectionDuringLodN()
+{
+    struct SwitchableLodBounds : public KisDefaultBoundsBase {
+        int lod = 0;
+        QRect bounds() const override { return QRect(0, 0, 512, 512); }
+        bool wrapAroundMode() const override { return false; }
+        WrapAroundAxis wrapAroundModeAxis() const override { return WRAPAROUND_BOTH; }
+        int currentLevelOfDetail() const override { return lod; }
+        int currentTime() const override { return 0; }
+        bool externalFrameActive() const override { return false; }
+        void *sourceCookie() const override { return nullptr; }
+    };
+
+    KisSharedPtr<SwitchableLodBounds> bounds(new SwitchableLodBounds());
+    KisSelectionSP sel = new KisSelection(bounds, toQShared(new KisImageResolutionProxy(nullptr)));
+    QVERIFY(!sel->hasNonEmptyPixelSelection());
+
+    sel->pixelSelection()->select(QRect(50, 50, 100, 100), MAX_SELECTED);
+    QVERIFY(sel->hasNonEmptyPixelSelection());
+    QVERIFY(!sel->pixelSelection()->nonLodExtent().isEmpty());
+
+    // Simulate Instant Preview switching to LoD 2 before m_lodData has been synced.
+    bounds->lod = 2;
+    QVERIFY(sel->hasNonEmptyPixelSelection());
+    QVERIFY(!sel->pixelSelection()->isNonLodEmpty());
+    QVERIFY(!sel->pixelSelection()->nonLodExtent().isEmpty());
+
+    // Inverted selection (non-transparent default pixel, no allocated tiles) must also stay non-empty.
+    bounds->lod = 0;
+    sel->pixelSelection()->clear();
+    QVERIFY(!sel->hasNonEmptyPixelSelection());
+    sel->pixelSelection()->invert();
+    bounds->lod = 2;
+    QVERIFY(sel->hasNonEmptyPixelSelection());
+    QVERIFY(!sel->pixelSelection()->isNonLodEmpty());
+}
+
+void KisSelectionTest::testDeselectActiveSelectionCommandRaces()
+{
+    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+    KisSurrogateUndoStore *undoStore = new KisSurrogateUndoStore();
+    KisImageSP image = new KisImage(undoStore, 256, 256, cs, "deselect_race_test");
+    KisPaintLayerSP layer = new KisPaintLayer(image, "paint", OPACITY_OPAQUE_U8);
+    image->addNode(layer);
+
+    // 1) Node-based deselect created BEFORE a queued selection creation runs
+    // must still resolve and deselect the newly created global selection.
+    KisDeselectActiveSelectionCommand *lazyDeselect =
+        new KisDeselectActiveSelectionCommand(KisNodeSP(layer), image);
+
+    KisSelectionSP sel1 = new KisSelection(new KisDefaultBounds(image),
+                                           toQShared(new KisImageResolutionProxy(image)));
+    sel1->pixelSelection()->select(QRect(10, 10, 60, 60), MAX_SELECTED);
+    image->undoAdapter()->addCommand(new KisSetGlobalSelectionCommand(image, sel1));
+    QVERIFY(image->globalSelection());
+
+    image->undoAdapter()->addCommand(lazyDeselect);
+    QVERIFY(!image->globalSelection());
+
+    // Undo / redo symmetry
+    undoStore->undo();
+    QVERIFY(image->globalSelection());
+    undoStore->redo();
+    QVERIFY(!image->globalSelection());
+
+    // 2) Double-deselect capturing the same KisSelectionSP twice must NOT
+    // deactivate the detached deselectedGlobalSelectionMask (which would break Reselect).
+    KisSelectionSP sel2 = new KisSelection(new KisDefaultBounds(image),
+                                           toQShared(new KisImageResolutionProxy(image)));
+    sel2->pixelSelection()->select(QRect(20, 20, 40, 40), MAX_SELECTED);
+    image->undoAdapter()->addCommand(new KisSetGlobalSelectionCommand(image, sel2));
+    KisSelectionSP captured = image->globalSelection();
+    QVERIFY(captured);
+
+    KisDeselectActiveSelectionCommand *firstDeselect =
+        new KisDeselectActiveSelectionCommand(captured, image);
+    KisDeselectActiveSelectionCommand *dupDeselect =
+        new KisDeselectActiveSelectionCommand(captured, image);
+
+    image->undoAdapter()->addCommand(firstDeselect);
+    QVERIFY(!image->globalSelection());
+    image->undoAdapter()->addCommand(dupDeselect);
+    QVERIFY(!image->globalSelection());
+
+    image->undoAdapter()->addCommand(new KisReselectGlobalSelectionCommand(image));
+    QVERIFY(image->globalSelection());
+    QVERIFY(image->globalSelection()->hasNonEmptyPixelSelection());
 }
 
 KISTEST_MAIN(KisSelectionTest)

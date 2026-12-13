@@ -13,6 +13,7 @@ class KRITAIMAGE_EXPORT KisDeselectActiveSelectionCommand : public KisDeselectGl
 {
 public:
     KisDeselectActiveSelectionCommand(KisSelectionSP activeSelection, KisImageWSP image, KUndo2Command * parent = 0);
+    KisDeselectActiveSelectionCommand(KisNodeSP activeNode, KisImageWSP image, KUndo2Command * parent = 0);
     ~KisDeselectActiveSelectionCommand() override;
 
     void redo() override;
@@ -20,7 +21,11 @@ public:
 
 private:
     KisSelectionSP m_activeSelection;
+    KisNodeWSP m_activeNode;
     KisSelectionMaskSP m_deselectedMask;
+    bool m_resolveFromNode = false;
+    bool m_firstRedo = true;
+    bool m_deselectedGlobal = false;
 };
 
 #endif // KISDESELECTACTIVESELECTIONCOMMAND_H

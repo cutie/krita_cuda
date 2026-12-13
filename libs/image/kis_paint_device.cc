@@ -59,7 +59,9 @@
 #include "kis_transform_worker.h"
 #include "kis_filter_strategy.h"
 #include "krita_utils.h"
+#include "KisGpuMergeHook.h"
 #include <KisStaticInitializer.h>
+#include <atomic>
 
 KIS_DECLARE_STATIC_INITIALIZER {
     qRegisterMetaType<KisPaintDeviceSP>("KisPaintDeviceSP");
@@ -95,6 +97,7 @@ public:
     QScopedPointer<KisPaintDeviceFramesInterface> framesInterface;
     bool isProjectionDevice;
     bool supportsWrapAroundMode;
+    mutable std::atomic<bool> gpuTracked{false};
 
     KisPaintDeviceStrategy* currentStrategy();
 
@@ -138,6 +141,31 @@ public:
     inline KisPaintDeviceCache* cache()
     {
         return currentData()->cache();
+    }
+
+    QRect nonLodExtent() const
+    {
+        const Data *data = currentNonLodData();
+        qint32 x, y, w, h;
+        data->dataManager()->extent(x, y, w, h);
+        x += data->x();
+        y += data->y();
+        QRect rc(x, y, w, h);
+
+        if (data->colorSpace()->opacityU8(data->dataManager()->defaultPixel()) != OPACITY_TRANSPARENT_U8) {
+            rc |= defaultBounds->bounds();
+        }
+
+        return rc;
+    }
+
+    bool isNonLodEmpty() const
+    {
+        const Data *data = currentNonLodData();
+        if (data->colorSpace()->opacityU8(data->dataManager()->defaultPixel()) != OPACITY_TRANSPARENT_U8) {
+            return false;
+        }
+        return data->dataManager()->extent().isEmpty();
     }
 
     inline KisIteratorCompleteListener* cacheInvalidator() {
@@ -1273,7 +1301,15 @@ void KisPaintDevice::makeFullCopyFrom(const KisPaintDevice &rhs, KritaUtils::Dev
 
 KisPaintDevice::~KisPaintDevice()
 {
+    if (m_d->gpuTracked.load(std::memory_order_acquire)) {
+        KisGpuMergeHook::notifyDeviceDestroyed(this);
+    }
     delete m_d;
+}
+
+void KisPaintDevice::markGpuTracked() const
+{
+    m_d->gpuTracked.store(true, std::memory_order_release);
 }
 
 void KisPaintDevice::setProjectionDevice(bool value)
@@ -1424,6 +1460,16 @@ void KisPaintDevice::extent(qint32 &x, qint32 &y, qint32 &w, qint32 &h) const
 QRect KisPaintDevice::extent() const
 {
     return m_d->currentStrategy()->extent();
+}
+
+QRect KisPaintDevice::nonLodExtent() const
+{
+    return m_d->nonLodExtent();
+}
+
+bool KisPaintDevice::isNonLodEmpty() const
+{
+    return m_d->isNonLodEmpty();
 }
 
 KisRegion KisPaintDevice::region() const

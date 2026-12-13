@@ -30,6 +30,7 @@
 #include <kis_image.h>
 #include <kis_layer_utils.h>
 #include <kis_selection.h>
+#include <kis_pixel_selection.h>
 #include <kis_paint_device.h>
 #include <kis_selection_manager.h>
 #include <kis_signal_compressor.h>
@@ -420,7 +421,10 @@ void KisStatusBar::updateSelectionToolTip()
     if (selection) {
         m_selectionStatus->setEnabled(true);
 
-        QRect r = selection->selectedExactRect();
+        KisPixelSelectionSP pixelSelection = selection->pixelSelection();
+        QRect r = (pixelSelection && pixelSelection->defaultBounds()->currentLevelOfDetail() > 0)
+            ? pixelSelection->nonLodExtent()
+            : selection->selectedExactRect();
 
         QString displayMode =
                 !m_viewManager->selectionManager()->displaySelection() ?

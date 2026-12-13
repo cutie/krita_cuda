@@ -252,7 +252,8 @@ void KisSelectionManager::clipboardDataChanged()
 bool KisSelectionManager::havePixelsSelected()
 {
     KisSelectionSP activeSelection = m_view->selection();
-    return activeSelection && !activeSelection->selectedRect().isEmpty();
+    return activeSelection &&
+        (activeSelection->hasNonEmptyPixelSelection() || activeSelection->hasNonEmptyShapeSelection());
 }
 
 bool KisSelectionManager::havePixelsInClipboard()

@@ -16,6 +16,8 @@
 #include <KoColorSpace.h>
 #include <kis_paint_device.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -70,40 +72,123 @@ int kisGpuBytesPerPixel(KisGpuPixelFormat fmt)
 
 struct KisGpuSlabPool::Private {
     static constexpr size_t SLAB_BYTES = 64ull * 1024 * 1024; // 64 MiB slabs
-    QMutex mutex;
-    QVector<uint8_t *> slabs;
-    QHash<int, QVector<uint8_t *>> freeListsByTileBytes;
-    size_t totalAllocated = 0;
+    struct Slab {
+        uint8_t *base = nullptr;
+        int deviceId = 0;
+        int tileBytes = 0;
+        int totalTiles = 0;
+        QVector<uint8_t *> freeTiles;
+    };
+    struct FreedSlab {
+        uint8_t *base = nullptr;
+        int deviceId = 0;
+    };
 
-    uint8_t *allocSlab()
+    mutable QMutex mutex;
+    QVector<Slab> slabs; // kept sorted by base address for O(log N) freeTile lookup
+    size_t totalAllocated = 0;
+    size_t totalUsed = 0;
+
+    int findSlabIndexLocked(uint8_t *ptr) const
+    {
+        auto it = std::upper_bound(slabs.constBegin(), slabs.constEnd(), ptr,
+                                   [](uint8_t *p, const Slab &s) { return p < s.base; });
+        if (it == slabs.constBegin()) return -1;
+        --it;
+        if (ptr >= it->base && ptr < it->base + SLAB_BYTES) {
+            return int(it - slabs.constBegin());
+        }
+        return -1;
+    }
+
+    uint8_t *allocSlabAndTakeFirstLocked(int tileBytes)
     {
         KisCudaContext *ctx = KisCudaContext::instance();
         if (!ctx->isAvailable()) {
             return nullptr;
         }
-        cudaSetDevice(ctx->primaryDevice());
+        const int primaryDev = ctx->primaryDevice();
+        cudaSetDevice(primaryDev);
         size_t freeMem = 0, totalMem = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
 
         uint8_t *ptr = nullptr;
+        int devId = primaryDev;
         // Spill seamlessly to GPU1 over NVLink when GPU0 drops below 2 GiB free
         if (freeMem < (2ull * 1024 * 1024 * 1024) && ctx->hasNvLinkPeerAccess() && ctx->deviceCount() >= 2) {
             cudaSetDevice(1);
             if (cudaMalloc(reinterpret_cast<void **>(&ptr), SLAB_BYTES) == cudaSuccess) {
-                cudaSetDevice(ctx->primaryDevice());
-                slabs.append(ptr);
-                totalAllocated += SLAB_BYTES;
-                return ptr;
+                devId = 1;
             }
-            cudaSetDevice(ctx->primaryDevice());
+            cudaSetDevice(primaryDev);
         }
 
-        if (cudaMalloc(reinterpret_cast<void **>(&ptr), SLAB_BYTES) == cudaSuccess) {
-            slabs.append(ptr);
-            totalAllocated += SLAB_BYTES;
-            return ptr;
+        if (!ptr) {
+            if (cudaMalloc(reinterpret_cast<void **>(&ptr), SLAB_BYTES) != cudaSuccess) {
+                return nullptr;
+            }
+            devId = primaryDev;
         }
-        return nullptr;
+
+        const size_t count = SLAB_BYTES / size_t(tileBytes);
+        Slab s;
+        s.base = ptr;
+        s.deviceId = devId;
+        s.tileBytes = tileBytes;
+        s.totalTiles = int(count);
+        s.freeTiles.reserve(int(count));
+        for (size_t i = 1; i < count; ++i) {
+            s.freeTiles.append(ptr + i * size_t(tileBytes));
+        }
+
+        auto pos = std::lower_bound(slabs.begin(), slabs.end(), ptr,
+                                    [](const Slab &a, uint8_t *p) { return a.base < p; });
+        slabs.insert(pos, std::move(s));
+        totalAllocated += SLAB_BYTES;
+        totalUsed += size_t(tileBytes);
+        return ptr;
+    }
+
+    void collectReclaimableSlabsLocked(int keepWarmPerTileSize, QVector<FreedSlab> &outToFree)
+    {
+        const int primaryDev = KisCudaContext::instance()->primaryDevice();
+        QHash<int, int> warmKeptByTileBytes;
+        for (int i = slabs.size() - 1; i >= 0; --i) {
+            const Slab &s = slabs[i];
+            if (s.freeTiles.size() != s.totalTiles) {
+                continue;
+            }
+            // Always immediately reclaim spilled GPU1 slabs; keep at most keepWarmPerTileSize
+            // warm slabs on the primary GPU per tile size so stroke indirect buffers stay O(1).
+            bool keep = false;
+            if (s.deviceId == primaryDev && keepWarmPerTileSize > 0) {
+                int &kept = warmKeptByTileBytes[s.tileBytes];
+                if (kept < keepWarmPerTileSize) {
+                    ++kept;
+                    keep = true;
+                }
+            }
+            if (!keep) {
+                outToFree.append({s.base, s.deviceId});
+                totalAllocated -= SLAB_BYTES;
+                slabs.removeAt(i);
+            }
+        }
+    }
+
+    static void releaseCudaSlabs(const QVector<FreedSlab> &toFree)
+    {
+        if (toFree.isEmpty()) return;
+        KisCudaContext *ctx = KisCudaContext::instance();
+        if (!ctx->isAvailable()) return;
+        // Wait for any in-flight GPU work before returning backing slabs to CUDA
+        ctx->synchronizeCompute();
+        const int primaryDev = ctx->primaryDevice();
+        for (const FreedSlab &fs : toFree) {
+            cudaSetDevice(fs.deviceId);
+            cudaFree(fs.base);
+        }
+        cudaSetDevice(primaryDev);
     }
 };
 
@@ -121,9 +206,12 @@ KisGpuSlabPool::KisGpuSlabPool()
 KisGpuSlabPool::~KisGpuSlabPool()
 {
     if (KisCudaContext::instance()->isAvailable()) {
-        for (uint8_t *slab : m_d->slabs) {
-            cudaFree(slab);
+        const int primaryDev = KisCudaContext::instance()->primaryDevice();
+        for (const Private::Slab &slab : m_d->slabs) {
+            cudaSetDevice(slab.deviceId);
+            cudaFree(slab.base);
         }
+        cudaSetDevice(primaryDev);
     }
     delete m_d;
 }
@@ -134,21 +222,33 @@ uint8_t *KisGpuSlabPool::allocateTile(int bytesPerPixel)
         return nullptr;
     }
     const int tileBytes = KisCuda::MACRO_TILE_PIXELS * bytesPerPixel;
+    const int primaryDev = KisCudaContext::instance()->primaryDevice();
     QMutexLocker lock(&m_d->mutex);
-    QVector<uint8_t *> &freeList = m_d->freeListsByTileBytes[tileBytes];
-    if (!freeList.isEmpty()) {
-        return freeList.takeLast();
+
+    // Best-fit selection: prefer primary GPU and the fullest partially-used slab so
+    // less-used slabs naturally empty out and get reclaimed back to CUDA.
+    int bestIdx = -1;
+    int bestFreeCount = INT_MAX;
+    bool bestIsPrimary = false;
+    for (int i = 0; i < m_d->slabs.size(); ++i) {
+        const Private::Slab &s = m_d->slabs[i];
+        if (s.tileBytes != tileBytes || s.freeTiles.isEmpty()) {
+            continue;
+        }
+        const bool isPrimary = (s.deviceId == primaryDev);
+        const int fc = s.freeTiles.size();
+        if (bestIdx < 0 || (isPrimary && !bestIsPrimary) ||
+            (isPrimary == bestIsPrimary && fc < bestFreeCount)) {
+            bestIdx = i;
+            bestFreeCount = fc;
+            bestIsPrimary = isPrimary;
+        }
     }
-    uint8_t *slab = m_d->allocSlab();
-    if (!slab) {
-        return nullptr;
+    if (bestIdx >= 0) {
+        m_d->totalUsed += size_t(tileBytes);
+        return m_d->slabs[bestIdx].freeTiles.takeLast();
     }
-    const size_t count = Private::SLAB_BYTES / size_t(tileBytes);
-    freeList.reserve(freeList.size() + int(count) - 1);
-    for (size_t i = 1; i < count; ++i) {
-        freeList.append(slab + i * size_t(tileBytes));
-    }
-    return slab;
+    return m_d->allocSlabAndTakeFirstLocked(tileBytes);
 }
 
 void KisGpuSlabPool::freeTile(uint8_t *ptr, int bytesPerPixel)
@@ -157,13 +257,76 @@ void KisGpuSlabPool::freeTile(uint8_t *ptr, int bytesPerPixel)
         return;
     }
     const int tileBytes = KisCuda::MACRO_TILE_PIXELS * bytesPerPixel;
-    QMutexLocker lock(&m_d->mutex);
-    m_d->freeListsByTileBytes[tileBytes].append(ptr);
+    QVector<Private::FreedSlab> toFree;
+    {
+        QMutexLocker lock(&m_d->mutex);
+        const int idx = m_d->findSlabIndexLocked(ptr);
+        if (idx >= 0) {
+            Private::Slab &s = m_d->slabs[idx];
+            s.freeTiles.append(ptr);
+            if (m_d->totalUsed >= size_t(tileBytes)) {
+                m_d->totalUsed -= size_t(tileBytes);
+            }
+            if (s.freeTiles.size() == s.totalTiles) {
+                m_d->collectReclaimableSlabsLocked(/*keepWarmPerTileSize=*/1, toFree);
+            }
+        }
+    }
+    Private::releaseCudaSlabs(toFree);
+}
+
+void KisGpuSlabPool::freeTiles(const QVector<uint8_t *> &ptrs, int bytesPerPixel)
+{
+    if (ptrs.isEmpty() || bytesPerPixel <= 0) {
+        return;
+    }
+    const int tileBytes = KisCuda::MACRO_TILE_PIXELS * bytesPerPixel;
+    QVector<Private::FreedSlab> toFree;
+    {
+        QMutexLocker lock(&m_d->mutex);
+        bool anyEmptied = false;
+        for (uint8_t *ptr : ptrs) {
+            if (!ptr) continue;
+            const int idx = m_d->findSlabIndexLocked(ptr);
+            if (idx >= 0) {
+                Private::Slab &s = m_d->slabs[idx];
+                s.freeTiles.append(ptr);
+                if (m_d->totalUsed >= size_t(tileBytes)) {
+                    m_d->totalUsed -= size_t(tileBytes);
+                }
+                if (s.freeTiles.size() == s.totalTiles) {
+                    anyEmptied = true;
+                }
+            }
+        }
+        if (anyEmptied) {
+            m_d->collectReclaimableSlabsLocked(/*keepWarmPerTileSize=*/1, toFree);
+        }
+    }
+    Private::releaseCudaSlabs(toFree);
+}
+
+size_t KisGpuSlabPool::trimUnusedSlabs()
+{
+    QVector<Private::FreedSlab> toFree;
+    {
+        QMutexLocker lock(&m_d->mutex);
+        m_d->collectReclaimableSlabsLocked(/*keepWarmPerTileSize=*/0, toFree);
+    }
+    Private::releaseCudaSlabs(toFree);
+    return size_t(toFree.size()) * Private::SLAB_BYTES;
 }
 
 size_t KisGpuSlabPool::allocatedBytes() const
 {
+    QMutexLocker lock(&m_d->mutex);
     return m_d->totalAllocated;
+}
+
+size_t KisGpuSlabPool::usedBytes() const
+{
+    QMutexLocker lock(&m_d->mutex);
+    return m_d->totalUsed;
 }
 
 // -- KisGpuLayerMirror -------------------------------------------------------
@@ -186,6 +349,7 @@ struct KisGpuLayerMirror::Private {
     int bpp = 0;
     int syncedSeqNo = -1;
     bool hasSyncedSeqNo = false;
+    std::atomic<uint64_t> lastUsed{0};
     QHash<uint64_t, MacroTileRecord> tiles;
 };
 
@@ -198,11 +362,15 @@ KisGpuLayerMirror::KisGpuLayerMirror(const KoColorSpace *colorSpace)
 
 KisGpuLayerMirror::~KisGpuLayerMirror()
 {
-    if (m_d->bpp > 0) {
-        KisGpuSlabPool *pool = KisGpuSlabPool::instance();
-        for (auto it = m_d->tiles.begin(); it != m_d->tiles.end(); ++it) {
-            pool->freeTile(it.value().d_ptr, m_d->bpp);
+    if (m_d->bpp > 0 && !m_d->tiles.isEmpty()) {
+        QVector<uint8_t *> ptrs;
+        ptrs.reserve(m_d->tiles.size());
+        for (auto it = m_d->tiles.constBegin(); it != m_d->tiles.constEnd(); ++it) {
+            if (it.value().d_ptr) {
+                ptrs.append(it.value().d_ptr);
+            }
         }
+        KisGpuSlabPool::instance()->freeTiles(ptrs, m_d->bpp);
     }
     delete m_d;
 }
@@ -447,15 +615,67 @@ void KisGpuLayerMirror::invalidateAllFromCpu()
 
 void KisGpuLayerMirror::releaseAllTiles()
 {
-    QWriteLocker l(&m_d->rwLock);
-    if (m_d->bpp > 0 && !m_d->tiles.isEmpty()) {
-        KisGpuSlabPool *pool = KisGpuSlabPool::instance();
-        for (auto it = m_d->tiles.begin(); it != m_d->tiles.end(); ++it) {
-            pool->freeTile(it.value().d_ptr, m_d->bpp);
+    QVector<uint8_t *> ptrs;
+    int bpp = 0;
+    {
+        QWriteLocker l(&m_d->rwLock);
+        bpp = m_d->bpp;
+        if (bpp > 0 && !m_d->tiles.isEmpty()) {
+            ptrs.reserve(m_d->tiles.size());
+            for (auto it = m_d->tiles.constBegin(); it != m_d->tiles.constEnd(); ++it) {
+                if (it.value().d_ptr) {
+                    ptrs.append(it.value().d_ptr);
+                }
+            }
+        }
+        m_d->tiles.clear();
+        m_d->hasSyncedSeqNo = false;
+    }
+    if (!ptrs.isEmpty()) {
+        KisGpuSlabPool::instance()->freeTiles(ptrs, bpp);
+    }
+}
+
+size_t KisGpuLayerMirror::releaseCleanTiles()
+{
+    QVector<uint8_t *> ptrs;
+    int bpp = 0;
+    {
+        QWriteLocker l(&m_d->rwLock);
+        bpp = m_d->bpp;
+        if (bpp > 0 && !m_d->tiles.isEmpty()) {
+            for (auto it = m_d->tiles.begin(); it != m_d->tiles.end();) {
+                if (it.value().state != KisGpuTileState::GpuValid) {
+                    if (it.value().d_ptr) {
+                        ptrs.append(it.value().d_ptr);
+                    }
+                    it = m_d->tiles.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
     }
-    m_d->tiles.clear();
-    m_d->hasSyncedSeqNo = false;
+    if (!ptrs.isEmpty()) {
+        KisGpuSlabPool::instance()->freeTiles(ptrs, bpp);
+    }
+    return size_t(ptrs.size()) * size_t(KisCuda::MACRO_TILE_PIXELS) * size_t(bpp);
+}
+
+size_t KisGpuLayerMirror::residentBytes() const
+{
+    QReadLocker l(&m_d->rwLock);
+    return size_t(m_d->tiles.size()) * size_t(KisCuda::MACRO_TILE_PIXELS) * size_t(m_d->bpp);
+}
+
+void KisGpuLayerMirror::touch(uint64_t stamp)
+{
+    m_d->lastUsed.store(stamp, std::memory_order_relaxed);
+}
+
+uint64_t KisGpuLayerMirror::lastUsedStamp() const
+{
+    return m_d->lastUsed.load(std::memory_order_relaxed);
 }
 
 void KisGpuLayerMirror::syncSequenceNumber(KisPaintDeviceSP dev)

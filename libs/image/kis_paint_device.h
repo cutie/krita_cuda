@@ -215,6 +215,27 @@ public:
     QRect exactBounds() const;
 
     /**
+     * Returns the extent of the full-resolution (LoD 0) data without
+     * switching to or lazily allocating m_lodData when
+     * defaultBounds()->currentLevelOfDetail() > 0. Safe to query from
+     * the GUI thread concurrently with Instant Preview LoD cache sync.
+     */
+    QRect nonLodExtent() const;
+
+    /**
+     * Returns true iff the full-resolution (LoD 0) data has a fully
+     * transparent default pixel and no allocated tiles, without touching
+     * or allocating m_lodData.
+     */
+    bool isNonLodEmpty() const;
+
+    /**
+     * Marks this paint device as having resident GPU mirrors/caches so its
+     * destructor notifies the GPU cache to reclaim VRAM immediately.
+     */
+    void markGpuTracked() const;
+
+    /**
      * Relaxed version of the exactBounds() that can be used in tight
      * loops.  If the exact bounds value is present in the paint
      * device cache, returns this value.  If the cache is invalidated,

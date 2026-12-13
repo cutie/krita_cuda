@@ -37,11 +37,27 @@ void flushImageBarrier(KisImage *image, bool invalidateGpu)
     }
 }
 
+void invalidateProjectionRect(KisImage *image, const QRect &rect)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (cb && cb->invalidateProjectionRect && image && !rect.isEmpty()) {
+        cb->invalidateProjectionRect(image, rect);
+    }
+}
+
 void notifyImageDestroyed(KisImage *image)
 {
     const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
     if (cb && cb->notifyImageDestroyed && image) {
         cb->notifyImageDestroyed(image);
+    }
+}
+
+void notifyDeviceDestroyed(const KisPaintDevice *device)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (cb && cb->notifyDeviceDestroyed && device) {
+        cb->notifyDeviceDestroyed(device);
     }
 }
 

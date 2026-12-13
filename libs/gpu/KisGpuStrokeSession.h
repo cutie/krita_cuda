@@ -13,6 +13,7 @@
 #include <QRect>
 #include <QString>
 #include <QVector>
+#include <functional>
 #include <memory>
 
 #include <kis_types.h>
@@ -53,6 +54,12 @@ public:
 
     /// Returns the VRAM projection mirror if @p image currently has an authoritative GPU projection covering @p rect.
     static const KisGpuLayerMirror *validProjectionMirror(KisImageSP image, const QRect &rect);
+
+    /// Run @p fn while holding the image residency mutex if @p image currently has an authoritative GPU projection covering @p rect.
+    /// Prevents concurrent worker-thread GPU stack merges from clearing/modifying the projection mid-present.
+    static bool withValidProjectionMirror(KisImageSP image,
+                                          const QRect &rect,
+                                          const std::function<bool(const KisGpuLayerMirror &)> &fn);
 
     /// Map a Krita KoCompositeOp ID string to KisCuda::GpuBlendMode (or BlendUnsupported).
     static KisCuda::GpuBlendMode mapBlendMode(const QString &compositeOpId);

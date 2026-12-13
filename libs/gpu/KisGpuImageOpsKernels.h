@@ -36,6 +36,11 @@ void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
                                const ProjectiveTransformParams &params,
                                cudaStream_t stream);
 
+void launchProjectiveTransformRaw(const uint8_t *d_srcRaw,
+                                  uint8_t *d_dst,
+                                  const ProjectiveTransformParams &params,
+                                  cudaStream_t stream);
+
 void launchGaussianBlurPass(const float4 *d_srcPremul,
                             float4 *d_dstPremul,
                             int srcW,

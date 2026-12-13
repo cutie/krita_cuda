@@ -22,6 +22,7 @@
 #include <cmath>
 
 #include <kpluginfactory.h>
+#include <kactioncollection.h>
 
 #include <KoCanvasController.h>
 #include <KoColorSpace.h>
@@ -399,6 +400,70 @@ bool HoverPanPlugin::matchesShortcutKey(int key) const
     for (const QKeySequence &seq : seqs) {
         if (seq.count() == 1 && seq[0].key() == key) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool HoverPanPlugin::isSecondKeyOfVChord(int key, Qt::KeyboardModifiers mods) const
+{
+    if (!viewManager() || !viewManager()->actionCollection()) return false;
+    const Qt::KeyboardModifiers cleanMods =
+        mods & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    const QKeyCombination wantSecond(cleanMods, Qt::Key(key));
+    const QList<QAction *> actions = viewManager()->actionCollection()->actions();
+    for (QAction *act : actions) {
+        if (!act || !act->isEnabled()) continue;
+        for (const QKeySequence &seq : act->shortcuts()) {
+            if (seq.count() >= 2 && seq[0].key() == Qt::Key_V && seq[1] == wantSecond) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool HoverPanPlugin::recoverSwallowedKey(QWidget *focusWidget, int key, Qt::KeyboardModifiers mods)
+{
+    if (m_recoveringKey || !viewManager() || !viewManager()->actionCollection()) return false;
+    QWidget *mainWin = viewManager()->mainWindowAsQWidget();
+    if (!mainWin || !mainWin->isActiveWindow()) return false;
+    if (QApplication::activePopupWidget() || QApplication::activeModalWidget()) return false;
+    if (isTextInputFocused()) return false;
+
+    QWidget *target = focusWidget ? focusWidget : QApplication::focusWidget();
+    if (!target || (target != mainWin && !mainWin->isAncestorOf(target))) {
+        return false;
+    }
+
+    const Qt::KeyboardModifiers cleanMods =
+        mods & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+
+    m_recoveringKey = true;
+    struct Guard {
+        bool &flag;
+        ~Guard() { flag = false; }
+    } guard{m_recoveringKey};
+
+    // Respect focused widgets that explicitly override this key (e.g. Brush Browser Back navigation)
+    QKeyEvent overrideEv(QEvent::ShortcutOverride, key, cleanMods);
+    overrideEv.ignore();
+    QApplication::sendEvent(target, &overrideEv);
+    if (overrideEv.isAccepted()) {
+        QKeyEvent pressEv(QEvent::KeyPress, key, cleanMods);
+        QApplication::sendEvent(target, &pressEv);
+        return true;
+    }
+
+    const QKeySequence want(QKeyCombination(cleanMods, Qt::Key(key)));
+    const QList<QAction *> actions = viewManager()->actionCollection()->actions();
+    for (QAction *act : actions) {
+        if (!act || !act->isEnabled()) continue;
+        for (const QKeySequence &seq : act->shortcuts()) {
+            if (seq.count() == 1 && seq.matches(want) == QKeySequence::ExactMatch) {
+                act->trigger();
+                return true;
+            }
         }
     }
     return false;
@@ -1072,45 +1137,90 @@ void HoverPanPlugin::slotFTick()
 // Global event filter
 // ---------------------------------------------------------------------------
 
-bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
+bool HoverPanPlugin::eventFilter(QObject *obj, QEvent *event)
 {
+    if (m_recoveringKey) {
+        return false;
+    }
+
     const QEvent::Type t = event->type();
     if (t == QEvent::Shortcut) {
         // Any completed shortcut (e.g. V,Q / V,W / V,S where Qt fires Shortcut directly
-        // without sending ShortcutOverride for the 2nd key) cancels pending V/G/F tap state.
+        // without sending ShortcutOverride for the 2nd key) cancels pending V/G/F tap state
+        // and clears QShortcutMap's PartialMatch state.
         m_vLastTapTimer.invalidate();
         m_gLastTapTimer.invalidate();
         m_fLastTapTimer.invalidate();
+        m_maybePartialChord = false;
+        m_vStaleChord = false;
         if (m_vHeld && m_vAxis == VAxis::None) {
             cancelVHoldForChord();
         }
         return false;
     }
     if (t != QEvent::KeyPress && t != QEvent::KeyRelease && t != QEvent::ShortcutOverride
-        && t != QEvent::WindowDeactivate && t != QEvent::FocusOut) {
+        && t != QEvent::WindowDeactivate && t != QEvent::WindowActivate && t != QEvent::FocusOut) {
         return false;
     }
     if (qApp && qApp->property("gumdrops_anim_scrubbing").toBool()) {
         return false;
     }
 
-    if (t == QEvent::WindowDeactivate || t == QEvent::FocusOut) {
-        if (m_panning) slotStopPanning();
-        if (m_vHeld) cancelVHoldForChord();
-        if (m_gHeld) slotStopGGesture();
-        if (m_fHeld) slotStopFGesture();
+    if (t == QEvent::WindowDeactivate || t == QEvent::WindowActivate || t == QEvent::FocusOut) {
+        if (t != QEvent::WindowActivate) {
+            if (m_panning) slotStopPanning();
+            if (m_vHeld) cancelVHoldForChord();
+            if (m_gHeld) slotStopGGesture();
+            if (m_fHeld) slotStopFGesture();
+        }
         m_vStaleChord = false;
+        if (t == QEvent::WindowDeactivate || t == QEvent::WindowActivate) {
+            m_maybePartialChord = false;
+            m_seenBackPress = false;
+        }
         return false;
     }
 
     auto *ke = static_cast<QKeyEvent *>(event);
+    const bool isModKey = (ke->key() == Qt::Key_Shift || ke->key() == Qt::Key_Control
+                           || ke->key() == Qt::Key_Alt || ke->key() == Qt::Key_Meta);
+
+    // Track partial-chord swallowing of XF86Back (Qt::Key_Back -> mirror_canvas).
+    // When Qt's QShortcutMap is in PartialMatch (e.g. mid-chord during rapid V,Q
+    // layer-visibility toggling, or after a stray V/Q prefix), pressing XF86Back
+    // fails the 2-key chord inside QShortcutMap and Qt drops KeyPress/ShortcutOverride
+    // completely — only an orphaned spontaneous KeyRelease ever reaches the widget.
+    if (ke->key() == Qt::Key_Back) {
+        if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress) {
+            m_seenBackPress = true;
+            m_maybePartialChord = false;
+            m_vStaleChord = false;
+        } else if (t == QEvent::KeyRelease && !ke->isAutoRepeat()
+                   && obj && obj->isWidgetType() && event->spontaneous()) {
+            const bool wasSwallowed = (!m_seenBackPress && m_maybePartialChord);
+            m_seenBackPress = false;
+            m_maybePartialChord = false;
+            m_vStaleChord = false;
+            if (wasSwallowed) {
+                if (m_vHeld) {
+                    cancelVHoldForChord();
+                }
+                recoverSwallowedKey(qobject_cast<QWidget *>(obj), ke->key(), ke->modifiers());
+            }
+        }
+    } else if (t == QEvent::ShortcutOverride && !isModKey) {
+        m_maybePartialChord = true;
+    }
 
     // If a fast V scrub ended before auto-repeat cleared QShortcutMap's PartialMatch("V"),
-    // accept the next ShortcutOverride to clear that stale V prefix so V,<key> never misfires.
+    // only absorb the next ShortcutOverride if it would actually misfire a V,<key> chord —
+    // never swallow unrelated single-key shortcuts like XF86Back (mirror_canvas).
     if (m_vStaleChord && t == QEvent::ShortcutOverride) {
         m_vStaleChord = false;
-        event->accept();
-        return true;
+        if (isSecondKeyOfVChord(ke->key(), ke->modifiers())) {
+            event->accept();
+            return true;
+        }
     }
 
     // --- V Layer Gesture ---
@@ -1118,13 +1228,17 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
         if (t == QEvent::ShortcutOverride) {
             m_gLastTapTimer.invalidate();
             m_fLastTapTimer.invalidate();
-            // Absorb auto-repeat or debounce-window V while held (prevents V,V from firing while holding).
-            // Do NOT absorb the initial ShortcutOverride as it bubbles up the widget tree!
-            if (m_vHeld && (ke->isAutoRepeat() || m_vReleaseDebounce.isActive())) {
+            // Absorb auto-repeat V while held (prevents V,V from firing while holding).
+            // During release-debounce, only absorb if auto-repeat or actively scrubbing so
+            // fast manual V,Q re-taps are never eaten.
+            if (m_vHeld && (ke->isAutoRepeat() || (m_vReleaseDebounce.isActive() && m_vAxis != VAxis::None))) {
                 m_vReleaseDebounce.stop();
                 m_vChordCleared = true;
                 event->accept();
                 return true;
+            }
+            if (m_vHeld && m_vReleaseDebounce.isActive()) {
+                slotStopVGesture();
             }
             if (m_vHeld) {
                 return false;
@@ -1146,7 +1260,7 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
             return false;
         }
         if (t == QEvent::KeyPress) {
-            if (m_vHeld && (ke->isAutoRepeat() || m_vReleaseDebounce.isActive())) {
+            if (m_vHeld && (ke->isAutoRepeat() || (m_vReleaseDebounce.isActive() && m_vAxis != VAxis::None))) {
                 m_vReleaseDebounce.stop();
                 return true;
             }
@@ -1160,8 +1274,6 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
         }
     } else if (t == QEvent::ShortcutOverride || t == QEvent::KeyPress || t == QEvent::KeyRelease) {
         // Any non-modifier key pressed/released while V is held (before scrubbing) means user completed V,<key>
-        const bool isModKey = (ke->key() == Qt::Key_Shift || ke->key() == Qt::Key_Control
-                               || ke->key() == Qt::Key_Alt || ke->key() == Qt::Key_Meta);
         if (!isModKey) {
             m_vLastTapTimer.invalidate();
             if (ke->key() != Qt::Key_G) {
@@ -1171,7 +1283,13 @@ bool HoverPanPlugin::eventFilter(QObject * /*obj*/, QEvent *event)
                 m_fLastTapTimer.invalidate();
             }
             if (m_vHeld) {
-                if (m_vAxis == VAxis::None) {
+                if (m_vReleaseDebounce.isActive()) {
+                    // V was already physically released; end gesture cleanly and never eat this key.
+                    slotStopVGesture();
+                    if (!isSecondKeyOfVChord(ke->key(), ke->modifiers())) {
+                        m_vStaleChord = false;
+                    }
+                } else if (m_vAxis == VAxis::None || ke->key() == Qt::Key_Back) {
                     cancelVHoldForChord();
                 } else if (t != QEvent::KeyRelease) {
                     // Actively scrubbing: swallow stray key presses

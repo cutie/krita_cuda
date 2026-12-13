@@ -1180,17 +1180,30 @@ QRect KisOpenGLCanvasRenderer::updateCanvasProjection(KisUpdateInfoSP info)
     if (const KisGpuCanvasUpdateInfo *gpuInfo = dynamic_cast<const KisGpuCanvasUpdateInfo *>(info.data())) {
         KisImageSP img = d->openGLImageTextures->image();
         const QRect rc = gpuInfo->dirtyImageRect();
-        const KisGpuLayerMirror *mirror = img ? KisGpuStrokeSession::validProjectionMirror(img, rc) : nullptr;
         const KoColor defColor = (img && img->projection()) ? img->projection()->defaultPixel() : KoColor();
         const quint8 *defPx = (img && img->projection()) ? defColor.data() : nullptr;
         const bool needMips = (coordinatesConverter()->effectiveZoom() < 0.999);
-        const bool presented = mirror
-            ? d->openGLImageTextures->presentFromGpuProjection(*mirror, rc, defPx, needMips)
-            : d->openGLImageTextures->presentFromCpuProjection(rc, needMips);
+        bool hadMirror = false;
+        bool presented = false;
+        if (img) {
+            presented = KisGpuStrokeSession::withValidProjectionMirror(
+                img, rc, [&](const KisGpuLayerMirror &mirror) {
+                    hadMirror = true;
+                    return d->openGLImageTextures->presentFromGpuProjection(mirror, rc, defPx, needMips);
+                });
+        }
+        if (!presented) {
+            // CPU projection fallback (soft-proofing, partial GPU/CPU batch, or invalid mirror):
+            // flush any VRAM-resident tiles to image->projection() BEFORE reading CPU pixels!
+            if (img) {
+                KisGpuMergeHook::flushImageBarrier(img.data(), /*invalidateGpu=*/false);
+            }
+            presented = d->openGLImageTextures->presentFromCpuProjection(rc, needMips);
+        }
         if (!presented) {
             if (prof) {
                 KisGpuProfiler::log("CANVAS_UPDATE_FALLBACK reason=%s rect=%dx%d gpuActive=%d",
-                                    !mirror ? "no_valid_mirror" : "present_failed",
+                                    !hadMirror ? "no_valid_mirror" : "present_failed",
                                     rc.width(), rc.height(),
                                     d->openGLImageTextures->isGpuPresentActive() ? 1 : 0);
             }

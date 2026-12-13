@@ -140,6 +140,71 @@ __global__ void projectiveTransformKernel(cudaTextureObject_t srcPremulTex,
 }
 
 template<int FMT>
+__device__ __forceinline__ float4 loadPremulBorder(const uint8_t *src, int x, int y, int w, int h)
+{
+    if (x < 0 || y < 0 || x >= w || y >= h) {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const float4 c = loadRawPx<FMT>(src, y * w + x);
+    const float a = clamp01f(c.w);
+    return make_float4(c.x * a, c.y * a, c.z * a, a);
+}
+
+template<int FMT>
+__global__ void projectiveTransformRawKernel(const uint8_t *srcRaw,
+                                             uint8_t *dst,
+                                             ProjectiveTransformParams p)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= p.dstW || ly >= p.dstH) return;
+
+    const float dx = float(p.dstOriginX + lx) + 0.5f;
+    const float dy = float(p.dstOriginY + ly) + 0.5f;
+
+    const float w = p.invM[6] * dx + p.invM[7] * dy + p.invM[8];
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (fabsf(w) > 1e-7f) {
+        const float invW = 1.0f / w;
+        const float sx = (p.invM[0] * dx + p.invM[1] * dy + p.invM[2]) * invW - float(p.srcOriginX);
+        const float sy = (p.invM[3] * dx + p.invM[4] * dy + p.invM[5]) * invW - float(p.srcOriginY);
+        if (sx >= 0.0f && sy >= 0.0f && sx < float(p.srcW) && sy < float(p.srcH)) {
+            if (p.nearestNeighbor) {
+                const int ix = int(floorf(sx));
+                const int iy = int(floorf(sy));
+                out = loadRawPx<FMT>(srcRaw, iy * p.srcW + ix);
+            } else {
+                const float fx = sx - 0.5f;
+                const float fy = sy - 0.5f;
+                const int x0 = int(floorf(fx));
+                const int y0 = int(floorf(fy));
+                const float tx = fx - float(x0);
+                const float ty = fy - float(y0);
+                const float4 c00 = loadPremulBorder<FMT>(srcRaw, x0,     y0,     p.srcW, p.srcH);
+                const float4 c10 = loadPremulBorder<FMT>(srcRaw, x0 + 1, y0,     p.srcW, p.srcH);
+                const float4 c01 = loadPremulBorder<FMT>(srcRaw, x0,     y0 + 1, p.srcW, p.srcH);
+                const float4 c11 = loadPremulBorder<FMT>(srcRaw, x0 + 1, y0 + 1, p.srcW, p.srcH);
+                const float w00 = (1.0f - tx) * (1.0f - ty);
+                const float w10 = tx * (1.0f - ty);
+                const float w01 = (1.0f - tx) * ty;
+                const float w11 = tx * ty;
+                const float4 pm = make_float4(
+                    c00.x * w00 + c10.x * w10 + c01.x * w01 + c11.x * w11,
+                    c00.y * w00 + c10.y * w10 + c01.y * w01 + c11.y * w11,
+                    c00.z * w00 + c10.z * w10 + c01.z * w01 + c11.z * w11,
+                    c00.w * w00 + c10.w * w10 + c01.w * w01 + c11.w * w11);
+                if (pm.w > 1e-6f) {
+                    const float invA = 1.0f / pm.w;
+                    out = make_float4(pm.x * invA, pm.y * invA, pm.z * invA, pm.w);
+                }
+            }
+        }
+    }
+    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+}
+
+template<int FMT>
 __global__ void unpackToPremulKernel(const uint8_t *src, float4 *dstPremul, int count)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1563,6 +1628,24 @@ void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
     case FmtRGBA16F: projectiveTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtRGBA32F: projectiveTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
     case FmtAlpha8Op: projectiveTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    default: break;
+    }
+}
+
+void launchProjectiveTransformRaw(const uint8_t *d_srcRaw,
+                                  uint8_t *d_dst,
+                                  const ProjectiveTransformParams &params,
+                                  cudaStream_t stream)
+{
+    if (params.dstW <= 0 || params.dstH <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
+    switch (params.colorFmt) {
+    case FmtBGRA8:    projectiveTransformRawKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_srcRaw, d_dst, params); break;
+    case FmtBGRA16:   projectiveTransformRawKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_srcRaw, d_dst, params); break;
+    case FmtRGBA16F:  projectiveTransformRawKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_srcRaw, d_dst, params); break;
+    case FmtRGBA32F:  projectiveTransformRawKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_srcRaw, d_dst, params); break;
+    case FmtAlpha8Op: projectiveTransformRawKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(d_srcRaw, d_dst, params); break;
     default: break;
     }
 }

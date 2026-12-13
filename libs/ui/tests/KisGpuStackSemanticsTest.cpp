@@ -693,6 +693,74 @@ private Q_SLOTS:
         CHECK_CASE(runCase("fast merge: masked layer", b, fill), "fast merge mask");
     }
 
+    void testRapidVisibilityToggle()
+    {
+        const QSize big(1400, 1400);
+        // 1. Plain paint layer: rapid hide->show without waiting between toggles
+        {
+            Build b = [big] {
+                Scene s;
+                s.image = newImage(nullptr, big);
+                s.image->barrierLock();
+                layer(s, "bg", nullptr, QRect(QPoint(), big), 101u);
+                layer(s, "mid", nullptr, QRect(QPoint(), big), 202u);
+                s.active = layer(s, "top", nullptr, QRect(QPoint(), big), 303u);
+                s.image->unlock();
+                s.image->initialRefreshGraph();
+                return s;
+            };
+            Act rapidToggle = [](Scene &s) {
+                for (int i = 0; i < 6; ++i) {
+                    s.active->setVisible(false);
+                    s.active->setDirty(s.image->bounds());
+                    s.active->setVisible(true);
+                    s.active->setDirty(s.image->bounds());
+                }
+                s.image->waitForDone();
+            };
+            CHECK_CASE(runCase("rapid hide/show: paint layer", b, rapidToggle), "rapid hide/show paint");
+        }
+
+        // 2. Masked layer: hide hits GPU fast-merge (skips invisible layer), show falls back
+        // to CPU merge -> stale GPU mirror must NOT shadow the newly shown layer!
+        {
+            Build b = [big] {
+                Scene s;
+                s.image = newImage(nullptr, big);
+                s.image->barrierLock();
+                layer(s, "bg", nullptr, QRect(QPoint(), big), 101u);
+                layer(s, "mid", nullptr, QRect(QPoint(), big), 202u);
+                s.active = layer(s, "masked_top", nullptr, QRect(QPoint(), big), 303u);
+                KisTransparencyMaskSP tm = new KisTransparencyMask(s.image, "tmask");
+                KisSelectionSP sel = new KisSelection(s.active->paintDevice()->defaultBounds(),
+                                                      toQShared(new KisImageResolutionProxy(s.image)));
+                sel->pixelSelection()->select(QRect(QPoint(), big), 200);
+                sel->updateProjection();
+                tm->setSelection(sel);
+                s.image->addNode(tm, s.active);
+                s.image->unlock();
+                s.image->initialRefreshGraph();
+                return s;
+            };
+            Act hideThenShow = [big](Scene &s) {
+                s.active->setVisible(false);
+                s.active->setDirty(QRect(QPoint(), big));
+                s.image->waitForDone();
+
+                s.active->setVisible(true);
+                s.active->setDirty(QRect(QPoint(), big));
+                s.image->waitForDone();
+
+                // After CPU fallback on show, validProjectionMirror must NOT still claim
+                // the old hidden VRAM projection is authoritative for the image bounds!
+                if (!KisGpuStrokeSession::isForceDisabledForTesting()) {
+                    QVERIFY(KisGpuStrokeSession::validProjectionMirror(s.image, QRect(QPoint(), big)) == nullptr);
+                }
+            };
+            CHECK_CASE(runCase("hide(GPU)->show(CPU): masked layer", b, hideThenShow), "hide GPU show CPU");
+        }
+    }
+
     // ---- flood fill ------------------------------------------------------
 
     void testFloodFillAlphaLocked()

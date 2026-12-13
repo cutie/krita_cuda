@@ -49,6 +49,7 @@
 #include "KisProofingConfiguration.h"
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisCudaContext.h>
 #include <KisGpuCanvasPresenter.h>
 #include <KisGpuTileCache.h>
 #endif
@@ -997,7 +998,7 @@ bool KisOpenGLImageTextures::presentFromCpuProjection(const QRect &rect, bool ge
         m_cpuProjectionUpload.reset(new KisGpuLayerMirror(projection->colorSpace()));
     }
     m_cpuProjectionUpload->invalidateFromCpu(rc);       // always re-read: the CPU projection may have changed
-    if (!m_cpuProjectionUpload->ensureGpuValid(projection, rc)) return false;
+    if (!m_cpuProjectionUpload->ensureGpuValid(projection, rc, KisCudaContext::instance()->computeStream())) return false;
     return presentFromGpuProjection(*m_cpuProjectionUpload, rc, projection->defaultPixel().data(), generateMips);
 #else
     Q_UNUSED(rect);

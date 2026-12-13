@@ -27,6 +27,8 @@ private Q_SLOTS:
     void testSetParentNodeBeforeCreation();
 
     void testOutlineGeneration();
+    void testHasNonEmptyPixelSelectionDuringLodN();
+    void testDeselectActiveSelectionCommandRaces();
 };
 
 #endif

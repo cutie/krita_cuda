@@ -183,6 +183,11 @@ public:
                           QRect *outFillExtent,
                           int channelMask = 0x0F,
                           const quint8 *refPixel = nullptr);
+
+    /**
+     * Evict any cached GPU textures / scratch references belonging to a destroyed KisPaintDevice.
+     */
+    static void notifyDeviceDestroyed(const KisPaintDevice *device);
 };
 
 #endif // KIS_GPU_IMAGE_OPS_H

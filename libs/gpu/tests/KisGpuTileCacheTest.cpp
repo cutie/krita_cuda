@@ -21,6 +21,7 @@ private Q_SLOTS:
     void testContextAndNvLink();
     void testTileCoherencyRoundTripU8AndU16();
     void testZeroCopyOpenGLTextureInterop();
+    void testSlabPoolReclamation();
 };
 
 void KisGpuTileCacheTest::testContextAndNvLink()
@@ -138,6 +139,36 @@ void KisGpuTileCacheTest::testZeroCopyOpenGLTextureInterop()
 
     interop.unregister();
     f->glDeleteTextures(1, &tex);
+}
+
+void KisGpuTileCacheTest::testSlabPoolReclamation()
+{
+    KisGpuSlabPool *pool = KisGpuSlabPool::instance();
+    pool->trimUnusedSlabs();
+    const size_t baseAlloc = pool->allocatedBytes();
+    const size_t baseUsed = pool->usedBytes();
+
+    const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+    {
+        // Allocate ~192 MiB across 3+ slabs (64 MiB each; 256x256x4 = 256 KiB per tile -> 256 tiles/slab)
+        KisGpuLayerMirror bigMirror(cs);
+        QVERIFY(bigMirror.ensureAllocated(QRect(0, 0, 8192, 6144))); // 32x24 = 768 tiles = 192 MiB
+        QVERIFY(pool->usedBytes() >= baseUsed + 192ull * 1024 * 1024);
+        QVERIFY(pool->allocatedBytes() >= baseAlloc + 192ull * 1024 * 1024);
+
+        // releaseCleanTiles() frees all Synced tiles and automatically reclaims excess empty slabs
+        // (keeping at most 1 warm 64 MiB slab)
+        const size_t freed = bigMirror.releaseCleanTiles();
+        QCOMPARE(freed, 192ull * 1024 * 1024);
+        QCOMPARE(bigMirror.residentTileCount(), 0);
+        QCOMPARE(pool->usedBytes(), baseUsed);
+        QVERIFY(pool->allocatedBytes() <= baseAlloc + 64ull * 1024 * 1024);
+    }
+
+    // Explicit trim releases even the warm slab
+    pool->trimUnusedSlabs();
+    QCOMPARE(pool->usedBytes(), baseUsed);
+    QCOMPARE(pool->allocatedBytes(), baseAlloc);
 }
 
 QTEST_MAIN(KisGpuTileCacheTest)

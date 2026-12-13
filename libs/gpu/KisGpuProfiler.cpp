@@ -26,11 +26,13 @@ void KisGpuProfiler::log(const char *fmt, ...)
 
     static QMutex s_mutex;
     static QElapsedTimer s_clock;
+    static QElapsedTimer s_flushClock;
     static FILE *s_file = nullptr;
 
     QMutexLocker lock(&s_mutex);
     if (!s_clock.isValid()) {
         s_clock.start();
+        s_flushClock.start();
     }
     if (!s_file) {
         const char *path = std::getenv("KRITA_GPU_PROFILE_LOG");
@@ -39,7 +41,15 @@ void KisGpuProfiler::log(const char *fmt, ...)
         }
         s_file = std::fopen(path, "a");
         if (s_file) {
+            // Buffer writes (64 KiB) instead of calling fflush() on every dab/present syscall.
+            std::setvbuf(s_file, nullptr, _IOFBF, 65536);
+            std::atexit([]() {
+                if (s_file) {
+                    std::fflush(s_file);
+                }
+            });
             std::fprintf(s_file, "\n=== KRITA_GPU_PROFILE session start ===\n");
+            std::fflush(s_file);
         }
     }
     if (!s_file) return;
@@ -51,5 +61,8 @@ void KisGpuProfiler::log(const char *fmt, ...)
     std::vfprintf(s_file, fmt, ap);
     va_end(ap);
     std::fputc('\n', s_file);
-    std::fflush(s_file);
+    if (s_flushClock.elapsed() >= 500) {
+        std::fflush(s_file);
+        s_flushClock.restart();
+    }
 }

@@ -21,8 +21,10 @@
 #include <kis_convolution_kernel.h>
 #include <kis_cubic_curve.h>
 #include <kis_paint_device.h>
+#include <kis_random_accessor_ng.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -139,8 +141,29 @@ struct GpuScratchPool {
         const size_t allocBytes = std::max<size_t>(needBytes, 4096);
         if (cudaMalloc(reinterpret_cast<void **>(&ptr), allocBytes) == cudaSuccess) {
             cap = allocBytes;
+            return ptr;
+        }
+        cudaGetLastError();
+        // Low-VRAM recovery: reclaim unused slab pool VRAM and retry once
+        KisGpuSlabPool::instance()->trimUnusedSlabs();
+        if (cudaMalloc(reinterpret_cast<void **>(&ptr), allocBytes) == cudaSuccess) {
+            cap = allocBytes;
+        } else {
+            cudaGetLastError();
+            ptr = nullptr;
         }
         return ptr;
+    }
+
+    void releaseDeviceScratch()
+    {
+        if (opsStream) cudaStreamSynchronize(opsStream);
+        if (bufA) { cudaFree(bufA); bufA = nullptr; capA = 0; }
+        if (bufB) { cudaFree(bufB); bufB = nullptr; capB = 0; }
+        if (bufOrig) { cudaFree(bufOrig); bufOrig = nullptr; capOrig = 0; }
+        if (devRaw) { cudaFree(devRaw); devRaw = nullptr; capRaw = 0; }
+        if (wH) { cudaFree(wH); wH = nullptr; capWH = 0; }
+        if (wV) { cudaFree(wV); wV = nullptr; capWV = 0; }
     }
 
     uint8_t *ensureHost(size_t needBytes)
@@ -212,15 +235,48 @@ struct CachedTransformTex {
     QRect bounds;
     int seqNo = -1;
     const KoColorSpace *cs = nullptr;
+    size_t bytes = 0;
+    uint64_t lastUsed = 0;
 };
 
 class TransformSourceTexCache
 {
 public:
+    static constexpr int MAX_ENTRIES = 4;
+    static constexpr size_t MAX_BYTES = 512ull * 1024 * 1024; // 512 MiB cap
+
     static TransformSourceTexCache *instance()
     {
         static TransformSourceTexCache s_cache;
         return &s_cache;
+    }
+
+    void clearAll()
+    {
+        if (m_entryCount.load(std::memory_order_relaxed) == 0) return;
+        QMutexLocker lock(&m_mutex);
+        for (auto &e : m_entries) {
+            if (e.texObj) cudaDestroyTextureObject(e.texObj);
+            if (e.array) cudaFreeArray(e.array);
+        }
+        m_entries.clear();
+        m_totalBytes = 0;
+        m_entryCount.store(0, std::memory_order_relaxed);
+    }
+
+    void evictDevice(const KisPaintDevice *dev)
+    {
+        if (!dev || m_entryCount.load(std::memory_order_relaxed) == 0) return;
+        QMutexLocker lock(&m_mutex);
+        const quintptr key = reinterpret_cast<quintptr>(dev);
+        auto it = m_entries.find(key);
+        if (it != m_entries.end()) {
+            if (it->texObj) cudaDestroyTextureObject(it->texObj);
+            if (it->array) cudaFreeArray(it->array);
+            if (m_totalBytes >= it->bytes) m_totalBytes -= it->bytes;
+            m_entries.erase(it);
+            m_entryCount.store(m_entries.size(), std::memory_order_relaxed);
+        }
     }
 
     cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt,
@@ -232,19 +288,15 @@ public:
         const int seq = srcDevice->sequenceNumber();
         auto it = m_entries.find(key);
         if (allowCache && it != m_entries.end() && it->seqNo == seq && it->bounds == srcBounds && it->cs == srcDevice->colorSpace()) {
+            it->lastUsed = ++m_clock;
             return it->texObj;
         }
         if (it != m_entries.end()) {
             if (it->texObj) cudaDestroyTextureObject(it->texObj);
             if (it->array) cudaFreeArray(it->array);
+            if (m_totalBytes >= it->bytes) m_totalBytes -= it->bytes;
             m_entries.erase(it);
-        }
-        if (allowCache && m_entries.size() >= 8) {
-            for (auto &e : m_entries) {
-                if (e.texObj) cudaDestroyTextureObject(e.texObj);
-                if (e.array) cudaFreeArray(e.array);
-            }
-            m_entries.clear();
+            m_entryCount.store(m_entries.size(), std::memory_order_relaxed);
         }
 
         const int w = srcBounds.width();
@@ -252,6 +304,23 @@ public:
         const int bpp = int(srcDevice->colorSpace()->pixelSize());
         const size_t rawBytes = size_t(w) * size_t(h) * size_t(bpp);
         const size_t f4Bytes = size_t(w) * size_t(h) * sizeof(float4);
+
+        // True LRU eviction to keep cache within MAX_ENTRIES and MAX_BYTES
+        if (allowCache) {
+            while (!m_entries.isEmpty() && (m_entries.size() >= MAX_ENTRIES || m_totalBytes + f4Bytes > MAX_BYTES)) {
+                auto oldest = m_entries.begin();
+                for (auto e = m_entries.begin(); e != m_entries.end(); ++e) {
+                    if (e->lastUsed < oldest->lastUsed) {
+                        oldest = e;
+                    }
+                }
+                if (oldest->texObj) cudaDestroyTextureObject(oldest->texObj);
+                if (oldest->array) cudaFreeArray(oldest->array);
+                if (m_totalBytes >= oldest->bytes) m_totalBytes -= oldest->bytes;
+                m_entries.erase(oldest);
+            }
+            m_entryCount.store(m_entries.size(), std::memory_order_relaxed);
+        }
 
         KisCudaContext *ctx = KisCudaContext::instance();
         cudaSetDevice(ctx->primaryDevice());
@@ -294,13 +363,18 @@ public:
         }
 
         if (allowCache) {
+            srcDevice->markGpuTracked();
             CachedTransformTex e;
             e.array = arr;
             e.texObj = texObj;
             e.bounds = srcBounds;
             e.seqNo = seq;
             e.cs = srcDevice->colorSpace();
+            e.bytes = f4Bytes;
+            e.lastUsed = ++m_clock;
             m_entries.insert(key, e);
+            m_totalBytes += f4Bytes;
+            m_entryCount.store(m_entries.size(), std::memory_order_relaxed);
         } else if (outUncachedArray) {
             *outUncachedArray = arr;
         }
@@ -320,7 +394,159 @@ public:
 private:
     QMutex m_mutex;
     QHash<quintptr, CachedTransformTex> m_entries;
+    size_t m_totalBytes = 0;
+    uint64_t m_clock = 0;
+    std::atomic<int> m_entryCount{0};
 };
+
+inline void decodeCpuPixel(int cudaFmt, const quint8 *px, float out[4])
+{
+    switch (cudaFmt) {
+    case KisCuda::FmtBGRA8:
+        out[0] = px[2] * (1.0f / 255.0f);
+        out[1] = px[1] * (1.0f / 255.0f);
+        out[2] = px[0] * (1.0f / 255.0f);
+        out[3] = px[3] * (1.0f / 255.0f);
+        break;
+    case KisCuda::FmtBGRA16: {
+        const uint16_t *p = reinterpret_cast<const uint16_t *>(px);
+        out[0] = p[2] * (1.0f / 65535.0f);
+        out[1] = p[1] * (1.0f / 65535.0f);
+        out[2] = p[0] * (1.0f / 65535.0f);
+        out[3] = p[3] * (1.0f / 65535.0f);
+        break;
+    }
+    case KisCuda::FmtRGBA32F:
+        std::memcpy(out, px, 4 * sizeof(float));
+        break;
+    case KisCuda::FmtAlpha8Op:
+        out[0] = out[1] = out[2] = 0.0f;
+        out[3] = px[0] * (1.0f / 255.0f);
+        break;
+    default:
+        out[0] = out[1] = out[2] = out[3] = 0.0f;
+        break;
+    }
+}
+
+inline void encodeCpuPixel(int cudaFmt, const float c[4], quint8 *dst)
+{
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    switch (cudaFmt) {
+    case KisCuda::FmtBGRA8:
+        dst[0] = uint8_t(std::lround(clamp01(c[2]) * 255.0f));
+        dst[1] = uint8_t(std::lround(clamp01(c[1]) * 255.0f));
+        dst[2] = uint8_t(std::lround(clamp01(c[0]) * 255.0f));
+        dst[3] = uint8_t(std::lround(clamp01(c[3]) * 255.0f));
+        break;
+    case KisCuda::FmtBGRA16: {
+        uint16_t *p = reinterpret_cast<uint16_t *>(dst);
+        p[0] = uint16_t(std::lround(clamp01(c[2]) * 65535.0f));
+        p[1] = uint16_t(std::lround(clamp01(c[1]) * 65535.0f));
+        p[2] = uint16_t(std::lround(clamp01(c[0]) * 65535.0f));
+        p[3] = uint16_t(std::lround(clamp01(c[3]) * 65535.0f));
+        break;
+    }
+    case KisCuda::FmtRGBA32F:
+        std::memcpy(dst, c, 4 * sizeof(float));
+        break;
+    case KisCuda::FmtAlpha8Op:
+        dst[0] = uint8_t(std::lround(clamp01(c[3]) * 255.0f));
+        break;
+    default:
+        break;
+    }
+}
+
+bool fastCpuSparseDownscaleTransform(KisPaintDeviceSP srcDevice,
+                                     KisPaintDeviceSP dstDevice,
+                                     const QRect &dstBounds,
+                                     const KisCuda::ProjectiveTransformParams &p,
+                                     int bpp)
+{
+    const int dstW = dstBounds.width();
+    const int dstH = dstBounds.height();
+    std::vector<uint8_t> dstBuf(size_t(dstW) * size_t(dstH) * size_t(bpp), 0);
+
+    const int stripH = std::max(16, (dstH + 15) / 16);
+    QVector<int> stripStarts;
+    for (int y = 0; y < dstH; y += stripH) stripStarts.append(y);
+
+    auto runStrip = [&](int yStart) {
+        const int yEnd = std::min(dstH, yStart + stripH);
+        KisRandomConstAccessorSP acc = srcDevice->createRandomConstAccessorNG();
+        auto samplePremul = [&](int sx, int sy, float pm[4]) {
+            if (sx < 0 || sy < 0 || sx >= p.srcW || sy >= p.srcH) {
+                pm[0] = pm[1] = pm[2] = pm[3] = 0.0f;
+                return;
+            }
+            acc->moveTo(p.srcOriginX + sx, p.srcOriginY + sy);
+            float c[4];
+            decodeCpuPixel(p.colorFmt, acc->oldRawData(), c);
+            const float a = std::clamp(c[3], 0.0f, 1.0f);
+            pm[0] = c[0] * a;
+            pm[1] = c[1] * a;
+            pm[2] = c[2] * a;
+            pm[3] = a;
+        };
+
+        for (int ly = yStart; ly < yEnd; ++ly) {
+            const float dy = float(p.dstOriginY + ly) + 0.5f;
+            uint8_t *dstRow = dstBuf.data() + size_t(ly) * size_t(dstW) * size_t(bpp);
+            for (int lx = 0; lx < dstW; ++lx) {
+                const float dx = float(p.dstOriginX + lx) + 0.5f;
+                const float w = p.invM[6] * dx + p.invM[7] * dy + p.invM[8];
+                float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (std::fabs(w) > 1e-7f) {
+                    const float invW = 1.0f / w;
+                    const float sx = (p.invM[0] * dx + p.invM[1] * dy + p.invM[2]) * invW - float(p.srcOriginX);
+                    const float sy = (p.invM[3] * dx + p.invM[4] * dy + p.invM[5]) * invW - float(p.srcOriginY);
+                    if (sx >= 0.0f && sy >= 0.0f && sx < float(p.srcW) && sy < float(p.srcH)) {
+                        if (p.nearestNeighbor) {
+                            acc->moveTo(p.srcOriginX + int(std::floor(sx)), p.srcOriginY + int(std::floor(sy)));
+                            decodeCpuPixel(p.colorFmt, acc->oldRawData(), out);
+                        } else {
+                            const float fx = sx - 0.5f;
+                            const float fy = sy - 0.5f;
+                            const int x0 = int(std::floor(fx));
+                            const int y0 = int(std::floor(fy));
+                            const float tx = fx - float(x0);
+                            const float ty = fy - float(y0);
+                            float c00[4], c10[4], c01[4], c11[4];
+                            samplePremul(x0,     y0,     c00);
+                            samplePremul(x0 + 1, y0,     c10);
+                            samplePremul(x0,     y0 + 1, c01);
+                            samplePremul(x0 + 1, y0 + 1, c11);
+                            const float w00 = (1.0f - tx) * (1.0f - ty);
+                            const float w10 = tx * (1.0f - ty);
+                            const float w01 = (1.0f - tx) * ty;
+                            const float w11 = tx * ty;
+                            const float pmA = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+                            if (pmA > 1e-6f) {
+                                const float invA = 1.0f / pmA;
+                                out[0] = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * invA;
+                                out[1] = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * invA;
+                                out[2] = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * invA;
+                                out[3] = pmA;
+                            }
+                        }
+                    }
+                }
+                encodeCpuPixel(p.colorFmt, out, dstRow + size_t(lx) * size_t(bpp));
+            }
+        }
+    };
+
+    if (stripStarts.size() > 1) {
+        QtConcurrent::blockingMap(stripStarts, runStrip);
+    } else if (!stripStarts.isEmpty()) {
+        runStrip(stripStarts[0]);
+    }
+
+    dstDevice->clear();
+    parallelWriteBytes(dstDevice, dstBuf.data(), dstBounds, bpp);
+    return true;
+}
 
 } // namespace
 
@@ -363,31 +589,7 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     QElapsedTimer tOp;
     if (prof) tOp.start();
 
-    QMutexLocker opsLock(&s_opsMutex);
-
-    const bool allowCache = (srcDevice.data() != dstDevice.data());
-    cudaArray_t uncachedArr = nullptr;
-    cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(
-        srcDevice, srcBounds, cudaFmt, allowCache, &uncachedArr);
-    if (!srcTex) return false;
-
-    KisCudaContext *ctx = KisCudaContext::instance();
-    cudaSetDevice(ctx->primaryDevice());
-    GpuScratchPool *pool = GpuScratchPool::instance();
-    cudaStream_t st = pool->stream();
-
     const int bpp = kisGpuBytesPerPixel(fmt);
-    const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
-    void *d_dst = pool->ensureRaw(dstBytes);
-    uint8_t *h_dst = pool->ensureHost(dstBytes);
-    if (!d_dst || !h_dst) {
-        if (!allowCache) {
-            cudaDestroyTextureObject(srcTex);
-            if (uncachedArr) cudaFreeArray(uncachedArr);
-        }
-        return false;
-    }
-
     KisCuda::ProjectiveTransformParams p{};
     p.colorFmt = cudaFmt;
     p.srcOriginX = srcBounds.x();
@@ -404,16 +606,66 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     p.invM[3] = float(inv.m12()); p.invM[4] = float(inv.m22()); p.invM[5] = float(inv.m32());
     p.invM[6] = float(inv.m13()); p.invM[7] = float(inv.m23()); p.invM[8] = float(inv.m33());
 
-    KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st);
-    cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
-    if (!allowCache) {
-        cudaDestroyTextureObject(srcTex);
-        if (uncachedArr) cudaFreeArray(uncachedArr);
+    const bool allowCache = (srcDevice.data() != dstDevice.data());
+    const int64_t srcPixels = int64_t(srcBounds.width()) * int64_t(srcBounds.height());
+    const int64_t dstPixels = int64_t(dstBounds.width()) * int64_t(dstBounds.height());
+
+    // Fast path for heavy thumbnail downscales (e.g. 4399x4730 -> 240x258):
+    // sample only the few needed source pixels directly in parallel on CPU without
+    // acquiring s_opsMutex, reading 167 MB, or allocating 333-670 MB of GPU cudaArray VRAM!
+    if (!allowCache && dstPixels <= 262144 && srcPixels >= dstPixels * 8 && cudaFmt != KisCuda::FmtRGBA16F) {
+        fastCpuSparseDownscaleTransform(srcDevice, dstDevice, dstBounds, p, bpp);
+        if (prof) {
+            KisGpuProfiler::log("TRANSFORM_CPU_THUMB src=%dx%d dst=%dx%d ms=%.2fms",
+                                srcBounds.width(), srcBounds.height(),
+                                dstBounds.width(), dstBounds.height(),
+                                tOp.nsecsElapsed() * 1e-6);
+        }
+        return true;
     }
 
-    dstDevice->clear();
-    parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
+    QMutexLocker opsLock(&s_opsMutex);
+
+    KisCudaContext *ctx = KisCudaContext::instance();
+    cudaSetDevice(ctx->primaryDevice());
+    GpuScratchPool *pool = GpuScratchPool::instance();
+    cudaStream_t st = pool->stream();
+
+    const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
+
+    if (!allowCache) {
+        // One-shot in-place GPU transform: sample directly from linear d_srcRaw
+        // (avoids 4x float4 unpack, cudaMallocArray, D2D copy, and cudaFreeArray).
+        const size_t srcBytes = size_t(srcPixels) * size_t(bpp);
+        uint8_t *h_buf = pool->ensureHost(std::max(srcBytes, dstBytes));
+        uint8_t *d_src = reinterpret_cast<uint8_t *>(pool->ensureRaw(srcBytes));
+        uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufB, pool->capB, dstBytes));
+        if (!h_buf || !d_src || !d_dst) return false;
+
+        parallelReadBytes(srcDevice, h_buf, srcBounds, bpp);
+        cudaMemcpyAsync(d_src, h_buf, srcBytes, cudaMemcpyHostToDevice, st);
+        KisCuda::launchProjectiveTransformRaw(d_src, d_dst, p, st);
+        cudaMemcpyAsync(h_buf, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+
+        dstDevice->clear();
+        parallelWriteBytes(dstDevice, h_buf, dstBounds, bpp);
+    } else {
+        cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(
+            srcDevice, srcBounds, cudaFmt, /*allowCache=*/true, nullptr);
+        if (!srcTex) return false;
+
+        void *d_dst = pool->ensureRaw(dstBytes);
+        uint8_t *h_dst = pool->ensureHost(dstBytes);
+        if (!d_dst || !h_dst) return false;
+
+        KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st);
+        cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+
+        dstDevice->clear();
+        parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
+    }
 
     if (prof) {
         KisGpuProfiler::log("TRANSFORM_GPU src=%dx%d dst=%dx%d ms=%.2fms",
@@ -1598,6 +1850,7 @@ namespace
 // The flood fill's source in stock's terms, kept on the GPU between clicks.
 struct FloodSourceCache {
     KisPaintDeviceWSP device;
+    const KisPaintDevice *devicePtr = nullptr;
     int seqNo = -1;
     QRect rect;
     const KoColorSpace *cs = nullptr;
@@ -1625,14 +1878,27 @@ struct FloodSourceCache {
         seqNo = -1;                              // contents about to change
         if (pixels <= capPixels && ps <= capPixelSize) return true;
         release();
-        if (cudaMalloc(&d_raw, pixels * size_t(ps)) != cudaSuccess ||
-            cudaMalloc(&d_lab, pixels * 4 * sizeof(uint16_t)) != cudaSuccess ||
-            cudaMalloc(&d_opacity, pixels) != cudaSuccess ||
-            cudaMallocHost(&h_raw, pixels * size_t(ps)) != cudaSuccess ||
-            cudaMallocHost(&h_lab, pixels * 4 * sizeof(uint16_t)) != cudaSuccess ||
-            cudaMallocHost(&h_opacity, pixels) != cudaSuccess) {
-            release();
-            return false;
+        auto tryAlloc = [&]() -> bool {
+            if (cudaMalloc(&d_raw, pixels * size_t(ps)) != cudaSuccess ||
+                cudaMalloc(&d_lab, pixels * 4 * sizeof(uint16_t)) != cudaSuccess ||
+                cudaMalloc(&d_opacity, pixels) != cudaSuccess ||
+                cudaMallocHost(&h_raw, pixels * size_t(ps)) != cudaSuccess ||
+                cudaMallocHost(&h_lab, pixels * 4 * sizeof(uint16_t)) != cudaSuccess ||
+                cudaMallocHost(&h_opacity, pixels) != cudaSuccess) {
+                cudaGetLastError();
+                release();
+                return false;
+            }
+            return true;
+        };
+        if (!tryAlloc()) {
+            // Low-VRAM recovery: shed cached transform textures, scratch buffers, and empty slabs, then retry
+            TransformSourceTexCache::instance()->clearAll();
+            GpuScratchPool::instance()->releaseDeviceScratch();
+            KisGpuSlabPool::instance()->trimUnusedSlabs();
+            if (!tryAlloc()) {
+                return false;
+            }
         }
         capPixels = pixels;
         capPixelSize = ps;
@@ -1641,7 +1907,9 @@ struct FloodSourceCache {
 
     void remember(KisPaintDeviceSP dev, const QRect &rc, int ps)
     {
+        dev->markGpuTracked();
         device = dev;
+        devicePtr = dev.data();
         seqNo = dev->sequenceNumber();
         rect = rc;
         cs = dev->colorSpace();
@@ -1662,6 +1930,8 @@ struct FloodSourceCache {
         h_raw = nullptr;
         h_lab = nullptr;
         h_opacity = nullptr;
+        device = KisPaintDeviceWSP();
+        devicePtr = nullptr;
         capPixels = 0;
         capPixelSize = 0;
         seqNo = -1;
@@ -1883,4 +2153,15 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
                             dstFillDevice ? 1 : 0, convertMs, propagateMs, tOp.nsecsElapsed() * 1e-6);
     }
     return true;
+}
+
+void KisGpuImageOps::notifyDeviceDestroyed(const KisPaintDevice *device)
+{
+    if (!device) return;
+    TransformSourceTexCache::instance()->evictDevice(device);
+    QMutexLocker opsLock(&s_opsMutex);
+    FloodSourceCache &fc = floodSourceCache();
+    if (fc.devicePtr == device) {
+        fc.release();
+    }
 }

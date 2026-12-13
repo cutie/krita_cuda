@@ -4,6 +4,7 @@
 #include "OkColorPickerPopup.h"
 #include "OkColorSliders.h"
 #include "OkColorWheel.h"
+#include "OkShopStroke.h"
 
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -27,10 +28,9 @@
 #include <kis_action_manager.h>
 #include <kis_canvas2.h>
 #include <kis_canvas_resource_provider.h>
+#include <kis_coordinates_converter.h>
 #include <kis_image.h>
 #include <kis_selection.h>
-#include <kis_selection_decoration.h>
-#include <kis_selection_manager.h>
 
 // ---------------------------------------------------------------------------
 // OkCanvasColorOverlay
@@ -296,7 +296,10 @@ OkColorPickerPopup::OkColorPickerPopup(KisViewManager *vm, QWidget *parent)
 
 OkColorPickerPopup::~OkColorPickerPopup()
 {
-    restoreShopAnts();
+    if (m_shopSession) {
+        m_shopSession->finish();
+        m_shopSession.reset();
+    }
     delete m_tooltip;
     delete m_canvasOverlay;
 }
@@ -326,14 +329,48 @@ void OkColorPickerPopup::loadSettings()
     adjustSize();
 }
 
-void OkColorPickerPopup::showAtCursor()
+QRect OkColorPickerPopup::docRectToGlobal(const QRect &docRect) const
+{
+    if (docRect.isEmpty() || !m_vm || !m_vm->canvasBase()) {
+        return QRect();
+    }
+    QWidget *cw = m_vm->canvasBase()->canvasWidget();
+    const KisCoordinatesConverter *conv = m_vm->canvasBase()->coordinatesConverter();
+    if (!cw || !conv) {
+        return QRect();
+    }
+
+    const QPointF corners[4] = {
+        QPointF(docRect.left(), docRect.top()),
+        QPointF(docRect.right() + 1, docRect.top()),
+        QPointF(docRect.right() + 1, docRect.bottom() + 1),
+        QPointF(docRect.left(), docRect.bottom() + 1),
+    };
+
+    int minX = 0, minY = 0, maxX = 0, maxY = 0;
+    for (int i = 0; i < 4; ++i) {
+        const QPointF wp = conv->imageToWidget(corners[i]);
+        const QPoint gp = cw->mapToGlobal(QPoint(int(std::floor(wp.x())), int(std::floor(wp.y()))));
+        if (i == 0) {
+            minX = maxX = gp.x();
+            minY = maxY = gp.y();
+        } else {
+            minX = std::min(minX, gp.x());
+            minY = std::min(minY, gp.y());
+            maxX = std::max(maxX, gp.x());
+            maxY = std::max(maxY, gp.y());
+        }
+    }
+    return QRect(minX, minY, maxX - minX + 1, maxY - minY + 1);
+}
+
+void OkColorPickerPopup::showAtCursor(const QRect &avoidScreenRect, int gap)
 {
     if (isVisible()) {
         close();
         return;
     }
 
-    m_shopMode = false;
     loadSettings();
     loadKritaColor();
 
@@ -351,10 +388,42 @@ void OkColorPickerPopup::showAtCursor()
     int x = cur.x() - width() / 2;
     int y = cur.y() - m_wheel->height() / 2 - 6;
 
-    if (QScreen *scr = QGuiApplication::screenAt(cur)) {
+    QScreen *scr = QGuiApplication::screenAt(cur);
+    if (!scr) scr = QGuiApplication::primaryScreen();
+    if (scr) {
         const QRect g = scr->availableGeometry();
         x = std::clamp(x, g.left(), std::max(g.left(), g.right() - width()));
         y = std::clamp(y, g.top(), std::max(g.top(), g.bottom() - height()));
+
+        if (!avoidScreenRect.isEmpty()) {
+            const int margin = std::clamp(gap, 0, 400);
+            const QRect avoid = avoidScreenRect.adjusted(-margin, -margin, margin, margin);
+            if (QRect(x, y, width(), height()).intersects(avoid)) {
+                const QPoint sides[4] = {
+                    QPoint(avoid.right() + 1, y),
+                    QPoint(avoid.left() - width(), y),
+                    QPoint(x, avoid.bottom() + 1),
+                    QPoint(x, avoid.top() - height()),
+                };
+                bool found = false;
+                int bestDist = 0;
+                QPoint bestPt(x, y);
+                for (const QPoint &pt : sides) {
+                    if (g.contains(QRect(pt.x(), pt.y(), width(), height()))) {
+                        const int dist = std::abs(pt.x() - x) + std::abs(pt.y() - y);
+                        if (!found || dist < bestDist) {
+                            found = true;
+                            bestDist = dist;
+                            bestPt = pt;
+                        }
+                    }
+                }
+                if (found) {
+                    x = bestPt.x();
+                    y = bestPt.y();
+                }
+            }
+        }
     }
 
     move(x, y);
@@ -365,39 +434,30 @@ void OkColorPickerPopup::showAtCursor()
 
 void OkColorPickerPopup::shopLastStroke()
 {
-    hideShopAnts();
-    showAtCursor();
-    m_shopMode = true;
-    showModeToast(QStringLiteral("Shop Stroke (middle-click / drag to refill)"));
-}
+    if (isVisible()) {
+        close();
+    }
+    if (m_shopSession) {
+        auto prev = std::move(m_shopSession);
+        prev->finish();
+        m_lastShopSession = prev->canResume() ? prev : nullptr;
+    }
 
-void OkColorPickerPopup::hideShopAnts()
-{
-    if (m_antsHiddenByShop) return;
-    if (OkColor::readSetting(QStringLiteral("shop_hide_ants"), QStringLiteral("1")) == QLatin1String("0")) {
+    auto session = std::make_shared<OkShopStrokeSession>(m_vm);
+    if (!session->start(m_lastShopSession)) {
         return;
     }
-    if (!m_vm || !m_vm->canvasBase() || !m_vm->selectionManager()) return;
-    KisSelectionDecoration *deco = qobject_cast<KisSelectionDecoration *>(
-        m_vm->canvasBase()->decoration(QStringLiteral("selection")).data());
-    if (deco && deco->selectionVisible()) {
-        m_vm->selectionManager()->toggleDisplaySelection();
-        m_vm->canvasBase()->updateCanvas();
-        m_antsHiddenByShop = true;
-    }
-}
 
-void OkColorPickerPopup::restoreShopAnts()
-{
-    if (!m_antsHiddenByShop) return;
-    m_antsHiddenByShop = false;
-    if (!m_vm || !m_vm->canvasBase() || !m_vm->selectionManager()) return;
-    KisSelectionDecoration *deco = qobject_cast<KisSelectionDecoration *>(
-        m_vm->canvasBase()->decoration(QStringLiteral("selection")).data());
-    if (deco && !deco->selectionVisible()) {
-        m_vm->selectionManager()->toggleDisplaySelection();
-        m_vm->canvasBase()->updateCanvas();
+    QRect avoid;
+    if (OkColor::readSetting(QStringLiteral("shop_avoid"), QStringLiteral("1")) != QLatin1String("0")) {
+        avoid = docRectToGlobal(session->targetRect());
     }
+    bool ok = false;
+    const int gapVal = OkColor::readSetting(QStringLiteral("shop_gap"), QStringLiteral("64")).toInt(&ok);
+    const int gap = ok ? std::clamp(gapVal, 0, 400) : 64;
+
+    m_shopSession = std::move(session);
+    showAtCursor(avoid, gap);
 }
 
 void OkColorPickerPopup::toggleRingMode()
@@ -570,8 +630,8 @@ void OkColorPickerPopup::applyNow()
     if (m_canvasOverlay->isOverlayVisible()) {
         m_canvasOverlay->setColor(qc);
     }
-    if (m_shopMode) {
-        fillSelection();
+    if (m_shopSession && m_shopSession->isReady()) {
+        m_shopSession->recolor(kc);
     }
 }
 
@@ -659,6 +719,7 @@ void OkColorPickerPopup::showModeToast(const QString &text)
 
 void OkColorPickerPopup::fillSelection()
 {
+    if (m_shopSession && m_shopSession->isReady()) return;
     if (!m_vm || !m_vm->image() || !m_vm->image()->globalSelection()) return;
     if (m_lastFill.isValid() && m_lastFill.elapsed() < m_fillDebounceMs) return;
     m_lastFill.start();
@@ -768,9 +829,16 @@ void OkColorPickerPopup::checkFocus()
 void OkColorPickerPopup::hideEvent(QHideEvent *event)
 {
     m_applyTimer.stop();
+    if (m_applyPending) {
+        m_applyPending = false;
+        applyNow();
+    }
     m_tooltipTimer.stop();
     m_tooltip->hide();
-    m_shopMode = false;
-    restoreShopAnts();
+    if (m_shopSession) {
+        auto s = std::move(m_shopSession);
+        s->finish();
+        m_lastShopSession = s->canResume() ? s : nullptr;
+    }
     QWidget::hideEvent(event);
 }

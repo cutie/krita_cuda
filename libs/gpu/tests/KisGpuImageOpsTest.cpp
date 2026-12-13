@@ -115,6 +115,43 @@ private Q_SLOTS:
         qInfo() << "[GPU Transform 5000x5000]"
                 << "firstCall(incl upload)=" << firstMs << "ms"
                 << "cachedInteractiveAvg=" << (sumMs / iters) << "ms";
+
+        // 4. In-place heavy thumbnail downscale (4096x4096 -> 256x256): hits fast sparse CPU path
+        // without allocating a 256 MiB float4 cudaArray or blocking s_opsMutex.
+        KisPaintDeviceSP thumbDev = new KisPaintDevice(cs);
+        thumbDev->fill(0, 0, 4096, 4096, KoColor(QColor(40, 120, 220, 255), cs).data());
+        thumbDev->fill(2048, 0, 2048, 4096, KoColor(QColor(220, 60, 80, 255), cs).data());
+        QTransform downscale = QTransform::fromScale(256.0 / 4096.0, 256.0 / 4096.0);
+        t.restart();
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(thumbDev, thumbDev, downscale, QRect(), false));
+        const double thumbMs = t.nsecsElapsed() * 1e-6;
+        qInfo() << "[Fast Thumbnail Downscale 4096x4096 -> 256x256]" << thumbMs << "ms";
+        QVERIFY(thumbMs < 50.0);
+        QColor leftPx, rightPx;
+        thumbDev->pixel(32, 128, &leftPx);
+        thumbDev->pixel(220, 128, &rightPx);
+        QVERIFY(std::abs(leftPx.red() - 40) <= 2 && std::abs(leftPx.blue() - 220) <= 2);
+        QVERIFY(std::abs(rightPx.red() - 220) <= 2 && std::abs(rightPx.blue() - 80) <= 2);
+
+        // 5. In-place one-shot GPU raw transform (512x512 rotate/scale without cudaArray)
+        KisPaintDeviceSP inPlace = new KisPaintDevice(cs);
+        inPlace->convertFromQImage(img, nullptr);
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(inPlace, inPlace, rotScale, QRect(0, 0, 512, 512), false));
+        QImage inPlaceOut = inPlace->convertToQImage(nullptr, 0, 0, 512, 512);
+        QImage cachedOut = dst->convertToQImage(nullptr, 0, 0, 512, 512);
+        int maxRawDiff = 0;
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const QRgb a = inPlaceOut.pixel(x, y);
+                const QRgb b = cachedOut.pixel(x, y);
+                maxRawDiff = std::max({maxRawDiff,
+                                       std::abs(qRed(a) - qRed(b)),
+                                       std::abs(qGreen(a) - qGreen(b)),
+                                       std::abs(qBlue(a) - qBlue(b)),
+                                       std::abs(qAlpha(a) - qAlpha(b))});
+            }
+        }
+        QVERIFY2(maxRawDiff <= 2, qPrintable(QStringLiteral("Raw vs Tex transform maxDiff=%1").arg(maxRawDiff)));
     }
 
     void testGaussianBlurAccuracyAndSpeed()

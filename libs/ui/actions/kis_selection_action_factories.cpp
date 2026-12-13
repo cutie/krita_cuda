@@ -196,7 +196,7 @@ void KisDeselectActionFactory::run(KisViewManager *view)
         return;
     }
 
-    KUndo2Command *cmd = new KisDeselectActiveSelectionCommand(view->selection(), image);
+    KUndo2Command *cmd = new KisDeselectActiveSelectionCommand(view->activeNode(), image);
 
     KisProcessingApplicator *ap = beginAction(view, cmd->text());
     ap->applyCommand(cmd, KisStrokeJobData::SEQUENTIAL, KisStrokeJobData::EXCLUSIVE);

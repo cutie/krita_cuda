@@ -2,6 +2,7 @@ set(kritaokcolorpicker_SOURCES
     OkColorSpace.cpp
     OkColorWheel.cpp
     OkColorSliders.cpp
+    OkShopStroke.cpp
     OkColorPickerPopup.cpp
     OkColorPickerPlugin.cpp
 )

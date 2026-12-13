@@ -9,6 +9,8 @@
 
 #include <QPointF>
 #include <QRect>
+#include <QVector>
+#include <cstdint>
 #include <future>
 #include <kis_types.h>
 
@@ -49,7 +51,10 @@ public:
 
     uint8_t *allocateTile(int bytesPerPixel);
     void freeTile(uint8_t *ptr, int bytesPerPixel);
+    void freeTiles(const QVector<uint8_t *> &ptrs, int bytesPerPixel);
+    size_t trimUnusedSlabs();
     size_t allocatedBytes() const;
+    size_t usedBytes() const;
 
 private:
     KisGpuSlabPool();
@@ -91,6 +96,11 @@ public:
 
     // Recycle all resident VRAM macro-tiles back to KisGpuSlabPool immediately (O(1) per tile).
     void releaseAllTiles();
+    // Recycle only clean (non-GpuValid) macro-tiles back to KisGpuSlabPool; returns bytes freed.
+    size_t releaseCleanTiles();
+    size_t residentBytes() const;
+    void touch(uint64_t stamp);
+    uint64_t lastUsedStamp() const;
 
     // Track KisPaintDevice::sequenceNumber() so persistent mirrors stay hot in VRAM across strokes
     // and automatically invalidate when any CPU tool/undo mutates the KisPaintDevice.

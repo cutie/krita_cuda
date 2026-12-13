@@ -172,14 +172,21 @@ private:
 /*********************************************************************/
 
 void KisAsyncMerger::startMerge(KisBaseRectsWalker &walker, bool notifyClones) {
+    KisImageSP img = walker.startNode() ? KisImageSP(walker.startNode()->image()) : KisImageSP();
     if (walker.levelOfDetail() == 0 &&
         walker.startNode() &&
         (!notifyClones || walker.cloneNotifications().isEmpty())) {
-        KisImageSP img = walker.startNode()->image();
         if (img && KisGpuMergeHook::tryFastMerge(img.data(), walker.startNode().data(), walker.changeRect(), 0)) {
             walker.leafStack().clear();
             return;
         }
+    }
+    // Falling back to CPU merge: invalidate any VRAM-resident GPU projection covering
+    // this rect so KisOpenGLCanvasRenderer never presents stale GPU pixels over the
+    // freshly composited CPU projection (e.g. hide ran on GPU, show fell back to CPU).
+    if (img) {
+        const QRect invRect = (walker.levelOfDetail() == 0) ? walker.changeRect() : img->bounds();
+        KisGpuMergeHook::invalidateProjectionRect(img.data(), invRect);
     }
 
     KisMergeWalker::LeafStack &leafStack = walker.leafStack();
