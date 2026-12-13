@@ -12,6 +12,8 @@
 #include "kis_outline_generator.h"
 #include <KoColorSpace.h>
 #include <KoColorSpaceRegistry.h>
+#include <cstring>
+#include <cstdint>
 
 #include "kis_paint_device.h"
 #include <kis_iterator_ng.h>
@@ -162,8 +164,163 @@ QVector<QPolygon> KisOutlineGenerator::outlineImpl(typename StorageStrategy::Sto
     return paths;
 }
 
+QVector<QPolygon> KisOutlineGenerator::outlineAlpha8(const quint8 *buffer,
+                                                     qint32 xOffset, qint32 yOffset,
+                                                     qint32 width, qint32 height)
+{
+    QVector<QPolygon> paths;
+    if (width <= 0 || height <= 0) return paths;
+
+    const quint8 def = m_defaultOpacity;
+    const size_t w = size_t(width);
+    const size_t h = size_t(height);
+
+    auto isEdge = [&](EdgeType edge, qint32 x, qint32 y) -> bool {
+        const size_t idx = size_t(y) * w + size_t(x);
+        if (buffer[idx] == def) return false;
+        switch (edge) {
+        case LeftEdge:   return x == 0 || buffer[idx - 1] == def;
+        case TopEdge:    return y == 0 || buffer[idx - w] == def;
+        case RightEdge:  return x == width - 1 || buffer[idx + 1] == def;
+        case BottomEdge: return y == height - 1 || buffer[idx + w] == def;
+        case NoEdge:     return false;
+        }
+        return false;
+    };
+
+    try {
+        QScopedArrayPointer<quint8> marks(new quint8[w * h]);
+        std::memset(marks.data(), 0, w * h);
+        quint8 *marksPtr = marks.data();
+
+        for (qint32 y = 0; y < height; ++y) {
+            const quint8 *row = buffer + size_t(y) * w;
+            const quint8 *rowUp = (y > 0) ? (row - w) : nullptr;
+            const quint8 *rowDn = (y + 1 < height) ? (row + w) : nullptr;
+            quint8 *mRow = marksPtr + size_t(y) * w;
+
+            for (qint32 x = 0; x < width; ++x) {
+                // Fast 8-byte word skip for the common def == 0 (MIN_SELECTED) case:
+                // skips both empty runs (all 0) and solid interior runs (all 255 with
+                // selected neighbors on all 4 sides -> guaranteed zero outline edges).
+                if (def == 0 && x + 8 <= width) {
+                    uint64_t v64;
+                    std::memcpy(&v64, row + x, 8);
+                    if (v64 == 0ULL) {
+                        x += 7;
+                        continue;
+                    }
+                    if (v64 == ~0ULL && x > 0 && x + 8 < width && rowUp && rowDn &&
+                        row[x - 1] != 0 && row[x + 8] != 0) {
+                        uint64_t u64, d64;
+                        std::memcpy(&u64, rowUp + x, 8);
+                        std::memcpy(&d64, rowDn + x, 8);
+                        if ((u64 & d64) == ~0ULL) {
+                            x += 7;
+                            continue;
+                        }
+                    }
+                }
+
+                if (row[x] == def) continue;
+
+                // Quick interior check: if all 4 neighbors are selected, no edge starts here.
+                if (x > 0 && x + 1 < width && rowUp && rowDn &&
+                    row[x - 1] != def && row[x + 1] != def &&
+                    rowUp[x] != def && rowDn[x] != def) {
+                    continue;
+                }
+
+                const EdgeType initialEdge = TopEdge;
+                EdgeType startEdge = initialEdge;
+                const quint8 mk = mRow[x];
+                while (startEdge != NoEdge &&
+                       ((mk & (1 << startEdge)) || !isEdge(startEdge, x, y))) {
+                    startEdge = nextEdge(startEdge);
+                    if (startEdge == initialEdge) startEdge = NoEdge;
+                }
+
+                if (startEdge != NoEdge) {
+                    QPolygon path;
+                    const bool clockwise = (startEdge == BottomEdge);
+
+                    qint32 rowCur = y, colCur = x;
+                    EdgeType currentEdge = startEdge;
+                    EdgeType lastEdge = NoEdge;
+
+                    if (currentEdge == BottomEdge) {
+                        appendCoordinate(&path, colCur + xOffset, rowCur + yOffset, currentEdge, lastEdge);
+                        lastEdge = BottomEdge;
+                    }
+
+                    forever {
+                        marksPtr[size_t(rowCur) * w + size_t(colCur)] |= quint8(1 << currentEdge);
+
+                        const qint32 origRow = rowCur;
+                        const qint32 origCol = colCur;
+                        auto tryStep = [&](qint32 dr, qint32 dc, EdgeType testEdge) -> bool {
+                            const qint32 tr = rowCur + dr;
+                            const qint32 tc = colCur + dc;
+                            if (tr >= 0 && tr < height && tc >= 0 && tc < width && isEdge(testEdge, tc, tr)) {
+                                rowCur = tr;
+                                colCur = tc;
+                                currentEdge = testEdge;
+                                return true;
+                            }
+                            return false;
+                        };
+                        switch (currentEdge) {
+                        case RightEdge:
+                            if (!tryStep(-1, 0, RightEdge)) tryStep(-1, 1, BottomEdge);
+                            break;
+                        case TopEdge:
+                            if (!tryStep(0, -1, TopEdge)) tryStep(-1, -1, RightEdge);
+                            break;
+                        case LeftEdge:
+                            if (!tryStep(1, 0, LeftEdge)) tryStep(1, -1, TopEdge);
+                            break;
+                        case BottomEdge:
+                            if (!tryStep(0, 1, BottomEdge)) tryStep(1, 1, LeftEdge);
+                            break;
+                        default:
+                            break;
+                        }
+                        if (rowCur == origRow && colCur == origCol) {
+                            currentEdge = nextEdge(currentEdge);
+                        }
+
+                        if (lastEdge != currentEdge) {
+                            appendCoordinate(&path, colCur + xOffset, rowCur + yOffset, currentEdge, lastEdge);
+                            lastEdge = currentEdge;
+                        }
+
+                        if (rowCur == y && colCur == x && currentEdge == startEdge) {
+                            if (startEdge != BottomEdge) {
+                                appendCoordinate(&path, colCur + xOffset, rowCur + yOffset, NoEdge, NoEdge);
+                            }
+                            break;
+                        }
+                    }
+
+                    if (!m_simple || !clockwise) {
+                        paths.push_back(path);
+                    }
+                }
+            }
+        }
+    }
+    catch (const std::bad_alloc&) {
+        warnKrita << "KisOutlineGenerator::outline ran out of memory allocating " << width << "*" << height << "marks";
+    }
+
+    return paths;
+}
+
 QVector<QPolygon> KisOutlineGenerator::outline(quint8* buffer, qint32 xOffset, qint32 yOffset, qint32 width, qint32 height)
 {
+    if (m_cs && m_cs->pixelSize() == 1 && m_cs == KoColorSpaceRegistry::instance()->alpha8()) {
+        return outlineAlpha8(buffer, xOffset, yOffset, width, height);
+    }
     return outlineImpl<LinearStorage>(buffer, xOffset, yOffset, width, height);
 }
 

@@ -1302,24 +1302,43 @@ __global__ void floodFillMatchLabKernel(const uint8_t *raw,
         // SlowDifferencePolicy: exact bytes, or both fully transparent
         bool same = (p.refOpacity == 0 && op == 0);
         if (!same) {
-            same = true;
-            const uint8_t *px = raw + size_t(idx) * size_t(p.pixelSize);
-            for (int i = 0; i < p.pixelSize; ++i) same = same && px[i] == p.refRaw[i];
+            if (p.pixelSize == 4) {
+                uint32_t px32, ref32;
+                memcpy(&px32, raw + size_t(idx) * 4, 4);
+                memcpy(&ref32, p.refRaw, 4);
+                same = (px32 == ref32);
+            } else {
+                same = true;
+                const uint8_t *px = raw + size_t(idx) * size_t(p.pixelSize);
+                for (int i = 0; i < p.pixelSize; ++i) same = same && px[i] == p.refRaw[i];
+            }
         }
         diff = same ? 0 : 255;
     } else if (op == 0 || p.refOpacity == 0) {
         // LcmsColorSpace::differenceA, transparent branch
-        diff = int((100.0 / 255.0) * double(abs(op - p.refOpacity)) + 0.5);
+        diff = int((100.0f / 255.0f) * float(abs(op - p.refOpacity)) + 0.5f);
     } else {
-        // LcmsColorSpace::differenceA: cmsLabEncoded2Float + Euclidean with alpha
+        // Fast FP32 Lab Euclidean distance (64x faster than FP64 on Ampere/Ada)
+        // with exact FP64 fallback only within 2e-4 of an integer truncation boundary.
         const uint16_t *l = lab + size_t(idx) * 4;
-        const double L1 = double(l[0]) / 655.35, L2 = double(p.refLab[0]) / 655.35;
-        const double a1 = double(l[1]) / 257.0 - 128.0, a2 = double(p.refLab[1]) / 257.0 - 128.0;
-        const double b1 = double(l[2]) / 257.0 - 128.0, b2 = double(p.refLab[2]) / 257.0 - 128.0;
-        const double dL = fabs(L1 - L2), da = fabs(a1 - a2), db = fabs(b1 - b2);
-        const double dAlpha = fabs(double(int(l[3]) - int(p.refLab[3]))) * (100.0 / 65535.0);
-        const double d = pow(dL * dL + da * da + db * db + dAlpha * dAlpha, 0.5);
-        diff = d > 255.0 ? 255 : int(d);
+        const float dLf = float(int(l[0]) - int(p.refLab[0])) * (1.0f / 655.35f);
+        const float daf = float(int(l[1]) - int(p.refLab[1])) * (1.0f / 257.0f);
+        const float dbf = float(int(l[2]) - int(p.refLab[2])) * (1.0f / 257.0f);
+        const float dAl = float(int(l[3]) - int(p.refLab[3])) * (100.0f / 65535.0f);
+        const float df = sqrtf(dLf * dLf + daf * daf + dbf * dbf + dAl * dAl);
+        if (df > 255.001f) {
+            diff = 255;
+        } else if (fabsf(df - rintf(df)) >= 2e-4f) {
+            diff = df > 255.0f ? 255 : int(df);
+        } else {
+            const double L1 = double(l[0]) / 655.35, L2 = double(p.refLab[0]) / 655.35;
+            const double a1 = double(l[1]) / 257.0 - 128.0, a2 = double(p.refLab[1]) / 257.0 - 128.0;
+            const double b1 = double(l[2]) / 257.0 - 128.0, b2 = double(p.refLab[2]) / 257.0 - 128.0;
+            const double dL = fabs(L1 - L2), da = fabs(a1 - a2), db = fabs(b1 - b2);
+            const double dAlpha = fabs(double(int(l[3]) - int(p.refLab[3]))) * (100.0 / 65535.0);
+            const double d = pow(dL * dL + da * da + db * db + dAlpha * dAlpha, 0.5);
+            diff = d > 255.0 ? 255 : int(d);
+        }
     }
 
     // KisColorSelectionPolicies (Hard / Soft / SelectAllUntilColor*)
@@ -1346,7 +1365,7 @@ __global__ void floodFillMatchLabKernel(const uint8_t *raw,
         }
     }
     match[idx] = uint8_t(v);
-    reach[idx] = (x == p.seedX && y == p.seedY && v > 0) ? 1 : 0;
+    (void)reach;
 }
 
 template <int FMT>
@@ -1455,7 +1474,15 @@ __global__ void floodFillBlockStepKernel(const uint8_t *match,
     }
 }
 
-__device__ __forceinline__ int ufFind(const int *parent, int i)
+__global__ void extractOpacityBGRA8Kernel(const uint8_t *raw, uint8_t *opacity, int count)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        opacity[i] = raw[size_t(i) * 4 + 3];
+    }
+}
+
+__device__ __forceinline__ int ufFindConst(const int *parent, int i)
 {
     int p = parent[i];
     while (p != i) {
@@ -1465,12 +1492,26 @@ __device__ __forceinline__ int ufFind(const int *parent, int i)
     return i;
 }
 
-__device__ __forceinline__ void ufUnite(int *parent, int a, int b)
+__device__ __forceinline__ int ufFindHalving(int *parent, int i)
 {
-    // Komura-style lock-free union: link the larger root under the smaller
+    int p = parent[i];
+    while (p != i) {
+        const int gp = parent[p];
+        if (gp != p) {
+            atomicMin(&parent[i], gp);
+        }
+        i = gp;
+        p = parent[i];
+    }
+    return i;
+}
+
+__device__ __forceinline__ void ufUniteGlobal(int *parent, int a, int b)
+{
+    // Lock-free Komura union with path halving: link larger root under smaller.
     while (true) {
-        a = ufFind(parent, a);
-        b = ufFind(parent, b);
+        a = ufFindHalving(parent, a);
+        b = ufFindHalving(parent, b);
         if (a == b) return;
         if (a < b) { const int t = a; a = b; b = t; }
         const int old = atomicMin(&parent[a], b);
@@ -1479,42 +1520,326 @@ __device__ __forceinline__ void ufUnite(int *parent, int a, int b)
     }
 }
 
-__global__ void ufInitKernel(const uint8_t *match, int *parent, int n)
+__device__ __forceinline__ int ufFindShared(const int *s_parent, int i)
 {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) parent[i] = match[i] ? i : -1;
+    int p = s_parent[i];
+    while (p != i) {
+        i = p;
+        p = s_parent[i];
+    }
+    return i;
 }
 
-__global__ void ufMergeKernel(const uint8_t *match, int *parent, int width, int height)
+__device__ __forceinline__ void ufUniteShared(int *s_parent, int a, int b)
 {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    while (true) {
+        a = ufFindShared(s_parent, a);
+        b = ufFindShared(s_parent, b);
+        if (a == b) return;
+        if (a < b) { const int t = a; a = b; b = t; }
+        const int old = atomicMin(&s_parent[a], b);
+        if (old == a) return;
+        a = old;
+    }
+}
+
+// Pass 1: Solve exact 4-connected CCL locally in 16x16 L1 shared-memory tiles,
+// with zero-cost fast paths for all-unmatched and all-matched tiles, and horizontal
+// run-collapsing for boundary tiles to eliminate shared-memory atomic contention.
+__global__ void ufTileLocalKernel(const uint8_t *match, int *parent, int width, int height)
+{
+    __shared__ uint8_t s_m[256];
+    __shared__ int s_run[256];
+    __shared__ int s_p[256];
+
+    const int bx = blockIdx.x * 16;
+    const int by = blockIdx.y * 16;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int gx = bx + tx;
+    const int gy = by + ty;
+    const bool inBounds = (gx < width && gy < height);
+    const int gi = gy * width + gx;
+
+    const uint8_t m = inBounds ? match[gi] : 0;
+    // Fast skip: no matched pixels in this 16x16 tile (no downstream kernel reads parent[] where match[] == 0)
+    if (!__syncthreads_or(m != 0)) {
+        return;
+    }
+    // Fast path: full interior 16x16 tile -> every pixel belongs to local root (0, 0)
+    if (__syncthreads_and(inBounds && m != 0)) {
+        parent[gi] = by * width + bx;
+        return;
+    }
+
+    s_m[tid] = m;
+    __syncthreads();
+
+    int runStart = -1;
+    if (m) {
+        int lx = tx;
+        const int rowBase = ty * 16;
+        while (lx > 0 && s_m[rowBase + lx - 1]) {
+            --lx;
+        }
+        runStart = rowBase + lx;
+    }
+    s_run[tid] = runStart;
+    s_p[tid] = runStart;
+    __syncthreads();
+
+    // Only unite vertically at the leftmost pixel of each contiguous vertical overlap
+    if (m && ty > 0 && s_m[tid - 16]) {
+        if (tx == 0 || !s_m[tid - 1] || !s_m[tid - 17]) {
+            ufUniteShared(s_p, runStart, s_run[tid - 16]);
+        }
+    }
+    __syncthreads();
+
+    if (m) {
+        const int lr = ufFindShared(s_p, runStart);
+        const int rx = lr & 15;
+        const int ry = lr >> 4;
+        parent[gi] = (by + ry) * width + (bx + rx);
+    }
+}
+
+// Pass 2a: Merge across horizontal tile seams (y = 16, 32, ...), pruning
+// redundant adjacent seam pairs within the same tile (run-start only).
+__global__ void ufMergeHSeamsKernel(const uint8_t *match, int *parent, int width, int height)
+{
+    const int x = blockIdx.x * 256 + threadIdx.x;
+    const int y = (blockIdx.y + 1) * 16;
     if (x >= width || y >= height) return;
     const int i = y * width + x;
-    if (!match[i]) return;
-    if (x > 0 && match[i - 1]) ufUnite(parent, i, i - 1);
-    if (y > 0 && match[i - width]) ufUnite(parent, i, i - width);
+    if (!match[i] || !match[i - width]) return;
+    const int tx = x & 15;
+    if (tx > 0 && match[i - 1] && match[i - width - 1]) return;
+    ufUniteGlobal(parent, i, i - width);
+}
+
+// Pass 2b: Merge across vertical tile seams (x = 16, 32, ...), run-start only.
+__global__ void ufMergeVSeamsKernel(const uint8_t *match, int *parent, int width, int height)
+{
+    const int x = (blockIdx.x + 1) * 16;
+    const int y = blockIdx.y * 256 + threadIdx.y;
+    if (x >= width || y >= height) return;
+    const int i = y * width + x;
+    if (!match[i] || !match[i - 1]) return;
+    const int ty = y & 15;
+    if (ty > 0 && match[i - width] && match[i - width - 1]) return;
+    ufUniteGlobal(parent, i, i - 1);
 }
 
 __global__ void ufSeedRootKernel(const uint8_t *match, const int *parent, int seed, int *seedRoot)
 {
-    *seedRoot = match[seed] ? ufFind(parent, seed) : -2;
+    *seedRoot = match[seed] ? ufFindConst(parent, seed) : -2;
 }
 
+// Pass 3: Extract seed component, warp-reduce bbox (zero shared atomics, 256x
+// fewer global atomics on d_bbox4), and mark active 64x64 tiles.
 __global__ void ufExtractKernel(const uint8_t *match, const int *parent, const int *seedRoot,
-                                uint8_t *outMask, int width, int height, int *d_bbox4)
+                                uint8_t *outMask, int width, int height, int *d_bbox4,
+                                uint8_t *d_activeTiles, int tileCols)
 {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= width || y >= height) return;
+    const int x = blockIdx.x * 16 + threadIdx.x;
+    const int y = blockIdx.y * 16 + threadIdx.y;
+    const bool inBounds = (x < width && y < height);
     const int i = y * width + x;
-    const uint8_t v = (match[i] && ufFind(parent, i) == *seedRoot) ? match[i] : 0;
-    outMask[i] = v;
-    if (v > 0) {
-        atomicMin(&d_bbox4[0], x);
-        atomicMin(&d_bbox4[1], y);
-        atomicMax(&d_bbox4[2], x);
-        atomicMax(&d_bbox4[3], y);
+    const uint8_t m = inBounds ? match[i] : 0;
+
+    if (!__syncthreads_or(m != 0)) {
+        if (inBounds) outMask[i] = 0;
+        return;
+    }
+
+    const int sr = *seedRoot;
+    uint8_t v = 0;
+    if (m && sr >= 0) {
+        const int p0 = parent[i];
+        const int root = (p0 == sr) ? sr : ufFindConst(parent, p0);
+        if (root == sr) {
+            v = m;
+        }
+    }
+    if (inBounds) {
+        outMask[i] = v;
+    }
+
+    int wMinX = (v > 0) ? x : width;
+    int wMinY = (v > 0) ? y : height;
+    int wMaxX = (v > 0) ? x : -1;
+    int wMaxY = (v > 0) ? y : -1;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        wMinX = min(wMinX, __shfl_down_sync(0xffffffffu, wMinX, offset));
+        wMinY = min(wMinY, __shfl_down_sync(0xffffffffu, wMinY, offset));
+        wMaxX = max(wMaxX, __shfl_down_sync(0xffffffffu, wMaxX, offset));
+        wMaxY = max(wMaxY, __shfl_down_sync(0xffffffffu, wMaxY, offset));
+    }
+
+    __shared__ int s_minX[8], s_minY[8], s_maxX[8], s_maxY[8];
+    const int tid = threadIdx.y * 16 + threadIdx.x;
+    const int lane = tid & 31;
+    const int warpId = tid >> 5;
+    if (lane == 0) {
+        s_minX[warpId] = wMinX;
+        s_minY[warpId] = wMinY;
+        s_maxX[warpId] = wMaxX;
+        s_maxY[warpId] = wMaxY;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int bMinX = width, bMinY = height, bMaxX = -1, bMaxY = -1;
+        for (int w = 0; w < 8; ++w) {
+            if (s_maxX[w] >= 0) {
+                if (s_minX[w] < bMinX) bMinX = s_minX[w];
+                if (s_minY[w] < bMinY) bMinY = s_minY[w];
+                if (s_maxX[w] > bMaxX) bMaxX = s_maxX[w];
+                if (s_maxY[w] > bMaxY) bMaxY = s_maxY[w];
+            }
+        }
+        if (bMaxX >= 0) {
+            atomicMin(&d_bbox4[0], bMinX);
+            atomicMin(&d_bbox4[1], bMinY);
+            atomicMax(&d_bbox4[2], bMaxX);
+            atomicMax(&d_bbox4[3], bMaxY);
+            if (d_activeTiles) {
+                const int tc = (blockIdx.x * 16) >> 6;
+                const int tr = (blockIdx.y * 16) >> 6;
+                d_activeTiles[tr * tileCols + tc] = 1;
+            }
+        }
+    }
+}
+
+__global__ void maskMorphologyDiskKernel(const uint8_t *inMask,
+                                         uint8_t *outMask,
+                                         int fullW,
+                                         int fullH,
+                                         int rx,
+                                         int ry,
+                                         int rw,
+                                         int rh,
+                                         int radius,
+                                         uint8_t *d_activeTiles,
+                                         int tileCols)
+{
+    __shared__ int s_any;
+    const int tid = threadIdx.y * 16 + threadIdx.x;
+    if (tid == 0) s_any = 0;
+    __syncthreads();
+
+    const int lx = blockIdx.x * 16 + threadIdx.x;
+    const int ly = blockIdx.y * 16 + threadIdx.y;
+    if (lx < rw && ly < rh) {
+        const int gx = rx + lx;
+        const int gy = ry + ly;
+        const int gi = gy * fullW + gx;
+        const uint8_t center = inMask[gi];
+        const bool isGrow = (radius > 0);
+        const int R = isGrow ? radius : -radius;
+        uint8_t out = center;
+
+        // Fast interior/exterior early-out: skips the entire disk scan on ~98% of pixels
+        if ((isGrow && center < 255) || (!isGrow && center > 0)) {
+            const float Rf = float(R);
+            const float R2 = Rf * Rf;
+            for (int dx = -R; dx <= R; ++dx) {
+                const int sx = gx + dx;
+                const float tmp = (dx == 0) ? 0.0f : (float(abs(dx)) - 0.5f);
+                const int maxDy = int(floorf(sqrtf(fmaxf(0.0f, R2 - tmp * tmp)) + 0.5f));
+                if (sx < 0 || sx >= fullW) {
+                    if (!isGrow) {
+                        out = 0;
+                        break;
+                    }
+                    continue;
+                }
+                for (int dy = -maxDy; dy <= maxDy; ++dy) {
+                    const int sy = gy + dy;
+                    const uint8_t sv = (sy >= 0 && sy < fullH) ? inMask[sy * fullW + sx] : 0;
+                    if (isGrow) {
+                        if (sv > out) out = sv;
+                    } else {
+                        if (sv < out) out = sv;
+                    }
+                }
+                if ((isGrow && out == 255) || (!isGrow && out == 0)) break;
+            }
+        }
+        outMask[gi] = out;
+        if (out > 0) s_any = 1;
+    }
+    __syncthreads();
+
+    if (tid == 0 && s_any && d_activeTiles) {
+        const int bx0 = rx + blockIdx.x * 16;
+        const int by0 = ry + blockIdx.y * 16;
+        const int bx1 = min(rx + rw - 1, bx0 + 15);
+        const int by1 = min(ry + rh - 1, by0 + 15);
+        for (int tr = (by0 >> 6); tr <= (by1 >> 6); ++tr) {
+            for (int tc = (bx0 >> 6); tc <= (bx1 >> 6); ++tc) {
+                d_activeTiles[tr * tileCols + tc] = 1;
+            }
+        }
+    }
+}
+
+__global__ void maskFeather1DKernel(const uint8_t *inMask,
+                                    uint8_t *outMask,
+                                    int fullW,
+                                    int fullH,
+                                    int rx,
+                                    int ry,
+                                    int rw,
+                                    int rh,
+                                    const float *weights,
+                                    int radius,
+                                    int horizontal,
+                                    uint8_t *d_activeTiles,
+                                    int tileCols)
+{
+    __shared__ int s_any;
+    const int tid = threadIdx.y * 16 + threadIdx.x;
+    if (tid == 0) s_any = 0;
+    __syncthreads();
+
+    const int lx = blockIdx.x * 16 + threadIdx.x;
+    const int ly = blockIdx.y * 16 + threadIdx.y;
+    if (lx < rw && ly < rh) {
+        const int gx = rx + lx;
+        const int gy = ry + ly;
+        float acc = 0.0f;
+        if (horizontal) {
+            const uint8_t *rowPtr = inMask + gy * fullW;
+            for (int d = -radius; d <= radius; ++d) {
+                const int sx = min(fullW - 1, max(0, gx + d));
+                acc += float(rowPtr[sx]) * weights[d + radius];
+            }
+        } else {
+            for (int d = -radius; d <= radius; ++d) {
+                const int sy = min(fullH - 1, max(0, gy + d));
+                acc += float(inMask[sy * fullW + gx]) * weights[d + radius];
+            }
+        }
+        const uint8_t out = uint8_t(min(255, max(0, int(acc + 0.5f))));
+        outMask[gy * fullW + gx] = out;
+        if (out > 0) s_any = 1;
+    }
+    __syncthreads();
+
+    if (tid == 0 && s_any && d_activeTiles && !horizontal) {
+        const int bx0 = rx + blockIdx.x * 16;
+        const int by0 = ry + blockIdx.y * 16;
+        const int bx1 = min(rx + rw - 1, bx0 + 15);
+        const int by1 = min(ry + rh - 1, by0 + 15);
+        for (int tr = (by0 >> 6); tr <= (by1 >> 6); ++tr) {
+            for (int tc = (bx0 >> 6); tc <= (bx1 >> 6); ++tc) {
+                d_activeTiles[tr * tileCols + tc] = 1;
+            }
+        }
     }
 }
 
@@ -1987,6 +2312,15 @@ void launchHistogram(const uint8_t *d_pixels,
     }
 }
 
+void launchExtractOpacityBGRA8(const uint8_t *d_raw,
+                               uint8_t *d_opacity,
+                               int count,
+                               cudaStream_t stream)
+{
+    if (count <= 0) return;
+    extractOpacityBGRA8Kernel<<<(count + 255) / 256, 256, 0, stream>>>(d_raw, d_opacity, count);
+}
+
 void launchFloodFillUnionFind(const uint8_t *d_match,
                               int *d_parent,
                               uint8_t *d_outMask,
@@ -1995,15 +2329,80 @@ void launchFloodFillUnionFind(const uint8_t *d_match,
                               int seedIndex,
                               int *d_seedRoot,
                               int *d_bbox4,
-                              cudaStream_t stream)
+                              cudaStream_t stream,
+                              uint8_t *d_activeTiles)
 {
-    const int n = width * height;
-    ufInitKernel<<<(n + 255) / 256, 256, 0, stream>>>(d_match, d_parent, n);
+    if (width <= 0 || height <= 0) return;
     const dim3 block(16, 16, 1);
     const dim3 grid((width + 15) / 16, (height + 15) / 16, 1);
-    ufMergeKernel<<<grid, block, 0, stream>>>(d_match, d_parent, width, height);
+    const int tileCols = (width + 63) / 64;
+    const int tileRows = (height + 63) / 64;
+    if (d_activeTiles) {
+        cudaMemsetAsync(d_activeTiles, 0, size_t(tileCols) * size_t(tileRows), stream);
+    }
+    ufTileLocalKernel<<<grid, block, 0, stream>>>(d_match, d_parent, width, height);
+    const int numHSeams = (height - 1) / 16;
+    if (numHSeams > 0) {
+        ufMergeHSeamsKernel<<<dim3((width + 255) / 256, numHSeams, 1), 256, 0, stream>>>(d_match, d_parent, width, height);
+    }
+    const int numVSeams = (width - 1) / 16;
+    if (numVSeams > 0) {
+        ufMergeVSeamsKernel<<<dim3(numVSeams, (height + 255) / 256, 1), dim3(1, 256, 1), 0, stream>>>(d_match, d_parent, width, height);
+    }
     ufSeedRootKernel<<<1, 1, 0, stream>>>(d_match, d_parent, seedIndex, d_seedRoot);
-    ufExtractKernel<<<grid, block, 0, stream>>>(d_match, d_parent, d_seedRoot, d_outMask, width, height, d_bbox4);
+    ufExtractKernel<<<grid, block, 0, stream>>>(d_match, d_parent, d_seedRoot, d_outMask, width, height, d_bbox4, d_activeTiles, tileCols);
+}
+
+void launchMaskMorphologyDisk(const uint8_t *d_inMask,
+                              uint8_t *d_outMask,
+                              int fullW,
+                              int fullH,
+                              int rx,
+                              int ry,
+                              int rw,
+                              int rh,
+                              int radius,
+                              uint8_t *d_activeTiles,
+                              cudaStream_t stream)
+{
+    if (rw <= 0 || rh <= 0 || radius == 0) return;
+    const int tileCols = (fullW + 63) / 64;
+    const int tileRows = (fullH + 63) / 64;
+    if (d_activeTiles) {
+        cudaMemsetAsync(d_activeTiles, 0, size_t(tileCols) * size_t(tileRows), stream);
+    }
+    const dim3 block(16, 16, 1);
+    const dim3 grid((rw + 15) / 16, (rh + 15) / 16, 1);
+    maskMorphologyDiskKernel<<<grid, block, 0, stream>>>(
+        d_inMask, d_outMask, fullW, fullH, rx, ry, rw, rh, radius, d_activeTiles, tileCols);
+}
+
+void launchMaskFeatherSeparable(const uint8_t *d_inMask,
+                                uint8_t *d_tmpMask,
+                                uint8_t *d_outMask,
+                                int fullW,
+                                int fullH,
+                                int rx,
+                                int ry,
+                                int rw,
+                                int rh,
+                                const float *d_weights,
+                                int radius,
+                                uint8_t *d_activeTiles,
+                                cudaStream_t stream)
+{
+    if (rw <= 0 || rh <= 0 || radius <= 0) return;
+    const int tileCols = (fullW + 63) / 64;
+    const int tileRows = (fullH + 63) / 64;
+    if (d_activeTiles) {
+        cudaMemsetAsync(d_activeTiles, 0, size_t(tileCols) * size_t(tileRows), stream);
+    }
+    const dim3 block(16, 16, 1);
+    const dim3 grid((rw + 15) / 16, (rh + 15) / 16, 1);
+    maskFeather1DKernel<<<grid, block, 0, stream>>>(
+        d_inMask, d_tmpMask, fullW, fullH, rx, ry, rw, rh, d_weights, radius, 1, nullptr, tileCols);
+    maskFeather1DKernel<<<grid, block, 0, stream>>>(
+        d_tmpMask, d_outMask, fullW, fullH, rx, ry, rw, rh, d_weights, radius, 0, d_activeTiles, tileCols);
 }
 
 void launchFloodFillMatchLab(const uint8_t *d_raw,

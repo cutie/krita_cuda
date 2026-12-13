@@ -21,6 +21,7 @@
 #include <KisColorSelectionPolicies.h>
 #include "kis_gap_map.h"
 #include "KisGpuMergeHook.h"
+#include <limits>
 #include <queue>
 
 #define MEASURE_FILL_TIME 0
@@ -88,13 +89,23 @@ public:
     ALWAYS_INLINE void fillPixel(quint8 *dstPtr, quint8 opacity, int x, int y)
     {
         Q_UNUSED(dstPtr);
-        m_selectionIterator->moveTo(x, y);
-        *m_selectionIterator->rawData() = opacity;
+        if (y != m_cachedY || x < m_cachedX0 || x >= m_cachedX1) {
+            m_selectionIterator->moveTo(x, y);
+            m_cachedY = y;
+            m_cachedX0 = x;
+            m_cachedX1 = x + m_selectionIterator->numContiguousColumns(x);
+            m_cachedPtr = m_selectionIterator->rawData();
+        }
+        m_cachedPtr[x - m_cachedX0] = opacity;
     }
 
 private:
     KisPaintDeviceSP m_pixelSelection;
     KisRandomAccessorSP m_selectionIterator;
+    int m_cachedY = std::numeric_limits<int>::min();
+    int m_cachedX0 = 0;
+    int m_cachedX1 = 0;
+    quint8 *m_cachedPtr = nullptr;
 };
 
 class FillWithColorPixelAccessPolicy : public BasePixelAccessPolicy
@@ -141,9 +152,15 @@ public:
     {
         Q_UNUSED(dstPtr);
 
-        m_externalDeviceIterator->moveTo(x, y);
         if (opacity == MAX_SELECTED) {
-            memcpy(m_externalDeviceIterator->rawData(), m_fillColorPtr, m_pixelSize);
+            if (y != m_cachedY || x < m_cachedX0 || x >= m_cachedX1) {
+                m_externalDeviceIterator->moveTo(x, y);
+                m_cachedY = y;
+                m_cachedX0 = x;
+                m_cachedX1 = x + m_externalDeviceIterator->numContiguousColumns(x);
+                m_cachedPtr = m_externalDeviceIterator->rawData();
+            }
+            memcpy(m_cachedPtr + (x - m_cachedX0) * m_pixelSize, m_fillColorPtr, m_pixelSize);
         }
     }
 
@@ -153,6 +170,10 @@ private:
     KoColor m_fillColor;
     const quint8 *m_fillColorPtr;
     int m_pixelSize;
+    int m_cachedY = std::numeric_limits<int>::min();
+    int m_cachedX0 = 0;
+    int m_cachedX1 = 0;
+    quint8 *m_cachedPtr = nullptr;
 };
 
 template <typename BaseSelectionPolicy>
@@ -187,10 +208,14 @@ public:
 
     ALWAYS_INLINE quint8 opacityFromDifference(quint8 difference, int x, int y)
     {
-        m_maskIterator->moveTo(x, y);
-        const quint8* maskPtr = m_maskIterator->rawDataConst();
-
-        if (*maskPtr == MIN_SELECTED) {
+        if (y != m_cachedY || x < m_cachedX0 || x >= m_cachedX1) {
+            m_maskIterator->moveTo(x, y);
+            m_cachedY = y;
+            m_cachedX0 = x;
+            m_cachedX1 = x + m_maskIterator->numContiguousColumns(x);
+            m_cachedPtr = m_maskIterator->rawDataConst();
+        }
+        if (m_cachedPtr[x - m_cachedX0] == MIN_SELECTED) {
             return MIN_SELECTED;
         }
         
@@ -200,6 +225,10 @@ public:
 private:
     BaseSelectionPolicy m_baseSelectionPolicy;
     KisRandomConstAccessorSP m_maskIterator;
+    int m_cachedY = std::numeric_limits<int>::min();
+    int m_cachedX0 = 0;
+    int m_cachedX1 = 0;
+    const quint8 *m_cachedPtr = nullptr;
 };
 
 class GroupSplitDifferencePolicy
@@ -616,28 +645,26 @@ KisFillInterval KisScanlineFill::closeGapPass(DifferencePolicy &differencePolicy
                     pixelAccessPolicy.fillPixel(pixelPtr, opacity, p.x, p.y);
                     m_d->fillExtent = m_d->fillExtent.united(QRect(p.x, p.y, 1, 1));
 
-                    // Forward the context information to the next pixels.
-                    // Spread the fill in four directions: up, down, left, right.
-
+                    // Forward the context information to the next pixels (skip out-of-bounds
+                    // and already-filled neighbors before touching the priority queue).
                     CloseGapFillPoint next;
                     next.distance = distance;
                     next.allowExpand = allowExpand;
 
-                    next.x = p.x - 1;
-                    next.y = p.y;
-                    m_d->closeGapQueue.push(next);
-
-                    next.x = p.x + 1;
-                    next.y = p.y;
-                    m_d->closeGapQueue.push(next);
-
-                    next.x = p.x;
-                    next.y = p.y - 1;
-                    m_d->closeGapQueue.push(next);
-
-                    next.x = p.x;
-                    next.y = p.y + 1;
-                    m_d->closeGapQueue.push(next);
+                    const int bw = m_d->boundingRect.width();
+                    const int bh = m_d->boundingRect.height();
+                    auto tryPushNeighbor = [&](int nx, int ny) {
+                        if (nx < 0 || nx >= bw || ny < 0 || ny >= bh) return;
+                        m_d->filledSelectionIterator->moveTo(nx, ny);
+                        if (*m_d->filledSelectionIterator->rawDataConst() != 0) return;
+                        next.x = nx;
+                        next.y = ny;
+                        m_d->closeGapQueue.push(next);
+                    };
+                    tryPushNeighbor(p.x - 1, p.y);
+                    tryPushNeighbor(p.x + 1, p.y);
+                    tryPushNeighbor(p.x, p.y - 1);
+                    tryPushNeighbor(p.x, p.y + 1);
                 }
             }
         }
@@ -925,12 +952,15 @@ void KisScanlineFill::fillSelection(KisPixelSelectionSP pixelSelection)
     const bool gpuEligible = m_d->closeGap == 0 && pixelSelection &&
                              m_d->boundingRect.contains(m_d->startPoint) && KisGpuMergeHook::hasFloodFill();
     if (gpuEligible) {
-        m_d->timeBudgetNs = 8000000;            // 8 ms
-        m_d->budgetCheckCountdown = 0;
-        m_d->budgetTimer.start();
-        runCpu();
-        m_d->timeBudgetNs = -1;
-        if (!m_d->budgetExceeded) return;
+        const bool hotGpu = KisGpuMergeHook::isFloodSourceCached(m_d->device.data(), m_d->boundingRect);
+        if (!hotGpu) {
+            m_d->timeBudgetNs = 8000000;            // 8 ms
+            m_d->budgetCheckCountdown = 0;
+            m_d->budgetTimer.start();
+            runCpu();
+            m_d->timeBudgetNs = -1;
+            if (!m_d->budgetExceeded) return;
+        }
         {
             const QColor qc = srcColor.toQColor();
             const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
@@ -945,7 +975,9 @@ void KisScanlineFill::fillSelection(KisPixelSelectionSP pixelSelection)
             }
         }
 
-        m_d->resetRun();
+        if (!hotGpu) {
+            m_d->resetRun();
+        }
     }
     runCpu();
 }
@@ -1014,12 +1046,15 @@ void KisScanlineFill::fillSelectionUntilColor(KisPixelSelectionSP pixelSelection
     const bool gpuEligible = m_d->closeGap == 0 && pixelSelection &&
                              m_d->boundingRect.contains(m_d->startPoint) && KisGpuMergeHook::hasFloodFill();
     if (gpuEligible) {
-        m_d->timeBudgetNs = 8000000;            // 8 ms
-        m_d->budgetCheckCountdown = 0;
-        m_d->budgetTimer.start();
-        runCpu();
-        m_d->timeBudgetNs = -1;
-        if (!m_d->budgetExceeded) return;
+        const bool hotGpu = KisGpuMergeHook::isFloodSourceCached(m_d->device.data(), m_d->boundingRect);
+        if (!hotGpu) {
+            m_d->timeBudgetNs = 8000000;            // 8 ms
+            m_d->budgetCheckCountdown = 0;
+            m_d->budgetTimer.start();
+            runCpu();
+            m_d->timeBudgetNs = -1;
+            if (!m_d->budgetExceeded) return;
+        }
         {
             const QColor qc = srcColor.toQColor();
             const float refRgba[4] = { float(qc.redF()), float(qc.greenF()), float(qc.blueF()), float(qc.alphaF()) };
@@ -1034,7 +1069,9 @@ void KisScanlineFill::fillSelectionUntilColor(KisPixelSelectionSP pixelSelection
             }
         }
 
-        m_d->resetRun();
+        if (!hotGpu) {
+            m_d->resetRun();
+        }
     }
     runCpu();
 }

@@ -99,6 +99,7 @@ void KisSelectionToolHelper::selectPixelSelection(KisProcessingApplicator& appli
         KUndo2Command* paint() override {
 
             KUndo2Command *savedCommand = 0;
+            bool guaranteedNonEmpty = false;
             if (!m_selection->selectedExactRect().isEmpty()) {
 
                 KisSelectionSP selection = m_view->selection();
@@ -122,10 +123,11 @@ void KisSelectionToolHelper::selectPixelSelection(KisProcessingApplicator& appli
                 pixelSelection->applySelection(m_selection, m_action);
 
                 QRect dirtyRect = m_view->image()->bounds();
-                if (hasSelection &&
-                    m_action != SELECTION_REPLACE &&
-                    m_action != SELECTION_INTERSECT &&
-                    m_action != SELECTION_SYMMETRICDIFFERENCE) {
+                if ((!hasSelection && m_action != SELECTION_SUBTRACT) ||
+                    (hasSelection &&
+                     m_action != SELECTION_REPLACE &&
+                     m_action != SELECTION_INTERSECT &&
+                     m_action != SELECTION_SYMMETRICDIFFERENCE)) {
 
                     dirtyRect = m_selection->selectedRect();
                 }
@@ -134,12 +136,16 @@ void KisSelectionToolHelper::selectPixelSelection(KisProcessingApplicator& appli
                 savedCommand = transaction.endAndTake();
                 pixelSelection->setDirty(dirtyRect);
 
+                if (m_action == SELECTION_REPLACE || m_action == SELECTION_ADD) {
+                    guaranteedNonEmpty = true;
+                }
+
                 // release resources: transaction will care about
                 // undo/redo, we don't need the selection anymore
                 m_selection.clear();
             }
 
-            if (m_view->selection()->selectedExactRect().isEmpty()) {
+            if (!guaranteedNonEmpty && m_view->selection()->selectedExactRect().isEmpty()) {
                 KUndo2Command *deselectCommand = new KisDeselectActiveSelectionCommand(m_view->selection(), m_view->image());
                 if (savedCommand) {
                     KisCommandUtils::CompositeCommand *cmd = new KisCommandUtils::CompositeCommand();

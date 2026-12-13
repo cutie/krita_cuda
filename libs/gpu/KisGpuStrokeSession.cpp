@@ -450,6 +450,7 @@ public:
         cb.tryApplyWave = &GpuSessionRegistry::hookTryApplyWave;
         cb.tryApplyOilPaint = &GpuSessionRegistry::hookTryApplyOilPaint;
         cb.tryComputeHistogram = &GpuSessionRegistry::hookTryComputeHistogram;
+        cb.isFloodSourceCached = &GpuSessionRegistry::hookIsFloodSourceCached;
         cb.tryFloodFill = &GpuSessionRegistry::hookTryFloodFill;
         KisGpuMergeHook::registerCallbacks(cb);
     }
@@ -1084,6 +1085,12 @@ public:
                                                 viewFrom, viewWidth, outBins, outLeft, outRight, outTotalCount);
     }
 
+    static bool hookIsFloodSourceCached(KisPaintDevice *srcDevice, const QRect &boundingRect)
+    {
+        if (!srcDevice || instance()->forceDisabled.load(std::memory_order_relaxed)) return false;
+        return KisGpuImageOps::isFloodSourceCached(KisPaintDeviceSP(srcDevice), boundingRect);
+    }
+
     static bool hookTryFloodFill(KisPaintDevice *srcDevice,
                                  KisPaintDevice *outSelection,
                                  KisPaintDevice *dstFillDevice,
@@ -1098,7 +1105,9 @@ public:
                                  bool copyMode,
                                  QRect *outFillExtent,
                                  const QBitArray *channelFlags,
-                                 const quint8 *refPixel)
+                                 const quint8 *refPixel,
+                                 int growPx,
+                                 int featherPx)
     {
         if (!srcDevice || instance()->forceDisabled.load(std::memory_order_relaxed)) return false;
         int channelMask = KisCuda::CHANNEL_MASK_ALL;
@@ -1112,7 +1121,7 @@ public:
                                          dstFillDevice ? KisPaintDeviceSP(dstFillDevice) : KisPaintDeviceSP(),
                                          startPoint, boundingRect, threshold, softness, untilColor,
                                          refRgba4, fillRgba4, opacity, copyMode, outFillExtent, channelMask,
-                                         refPixel);
+                                         refPixel, growPx, featherPx);
     }
 };
 

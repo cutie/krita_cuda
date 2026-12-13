@@ -291,6 +291,92 @@ private Q_SLOTS:
         }
         std::fflush(stdout);
     }
+
+    void testGrowShrinkFeatherAndOutline()
+    {
+        const QSize sz(512, 384);
+        KisPaintDeviceSP dev = makeArt(1, sz);
+        auto runMod = [&](int grow, int feather, bool gpu) {
+            KisGpuStrokeSession::setForceDisabledForTesting(!gpu);
+            KisPixelSelectionSP sel = new KisPixelSelection(new KisSelectionDefaultBounds(dev));
+            KisFillPainter fp(dev);
+            fp.setWidth(sz.width());
+            fp.setHeight(sz.height());
+            fp.setRegionFillingMode(KisFillPainter::RegionFillingMode_FloodFill);
+            fp.setFillThreshold(20);
+            fp.setOpacitySpread(100);
+            fp.setAntiAlias(false);
+            fp.setSizemod(grow);
+            fp.setFeather(feather);
+            fp.setCloseGap(0);
+            fp.setUseCompositing(true);
+            fp.createFloodSelection(sel, 256, 192, dev, nullptr);
+            KisGpuStrokeSession::setForceDisabledForTesting(false);
+            return sel;
+        };
+
+        // Grow (+4) and Shrink (-3) must match CPU KisGrowSelectionFilter / KisShrinkSelectionFilter byte-for-byte
+        QCOMPARE(mismatches(runMod(4, 0, false), runMod(4, 0, true), sz), 0);
+        QCOMPARE(mismatches(runMod(-3, 0, false), runMod(-3, 0, true), sz), 0);
+
+        // Feather (4) must match CPU KisFeatherSelectionFilter within 2 LSB
+        KisPixelSelectionSP fCpu = runMod(0, 4, false);
+        KisPixelSelectionSP fGpu = runMod(0, 4, true);
+        std::vector<quint8> ra(size_t(sz.width())), rb(size_t(sz.width()));
+        int maxDiff = 0;
+        for (int y = 0; y < sz.height(); ++y) {
+            fCpu->readBytes(ra.data(), 0, y, sz.width(), 1);
+            fGpu->readBytes(rb.data(), 0, y, sz.width(), 1);
+            for (int x = 0; x < sz.width(); ++x) {
+                maxDiff = qMax(maxDiff, std::abs(int(ra[size_t(x)]) - int(rb[size_t(x)])));
+            }
+        }
+        std::printf("  feather(4) max pixel diff vs CPU = %d\n", maxDiff);
+        QVERIFY2(maxDiff <= 2, qPrintable(QString("feather maxDiff=%1").arg(maxDiff)));
+
+        // Benchmark 4000x4000 Contiguous Selection + Grow(+4) + applySelection(REPLACE) + outline()
+        const QSize bigSz(4000, 4000);
+        KisPaintDeviceSP bigArt = makeArt(1, bigSz);
+        auto benchGrow = [&](bool gpu) -> double {
+            KisGpuStrokeSession::setForceDisabledForTesting(!gpu);
+            KisPixelSelectionSP sel = new KisPixelSelection(new KisSelectionDefaultBounds(bigArt));
+            QElapsedTimer t;
+            t.start();
+            KisFillPainter fp(bigArt);
+            fp.setWidth(bigSz.width());
+            fp.setHeight(bigSz.height());
+            fp.setFillThreshold(20);
+            fp.setOpacitySpread(100);
+            fp.setSizemod(4);
+            fp.setFeather(0);
+            fp.setAntiAlias(false);
+            fp.setUseCompositing(true);
+            fp.createFloodSelection(sel, 2000, 2000, bigArt, nullptr);
+            const double ms = t.nsecsElapsed() * 1e-6;
+            KisGpuStrokeSession::setForceDisabledForTesting(false);
+            return ms;
+        };
+        const double cpuGrow = benchGrow(false);
+        const double gpuGrowCold = benchGrow(true);
+        const double gpuGrowWarm = benchGrow(true);
+
+        // Measure applySelection(REPLACE) + marching-ants outline() on 4000x4000
+        KisPixelSelectionSP srcSel = select(bigArt, bigSz, Spec{20, 100, false, QPoint(2000, 2000)}, true);
+        KisPixelSelectionSP dstSel = new KisPixelSelection(new KisSelectionDefaultBounds(bigArt));
+        QElapsedTimer t;
+        t.start();
+        dstSel->applySelection(srcSel, SELECTION_REPLACE);
+        const double replaceMs = t.nsecsElapsed() * 1e-6;
+        t.restart();
+        const QVector<QPolygon> polys = dstSel->outline();
+        const double outlineMs = t.nsecsElapsed() * 1e-6;
+        QVERIFY(!polys.isEmpty());
+        std::printf("  4000x4000 flood+grow(+4): cpu=%6.1f ms  gpu first=%6.1f ms  gpu warm=%6.1f ms\n",
+                    cpuGrow, gpuGrowCold, gpuGrowWarm);
+        std::printf("  4000x4000 applySelection(REPLACE)=%.2f ms  outline()=%.2f ms (%d polys)\n",
+                    replaceMs, outlineMs, int(polys.size()));
+        std::fflush(stdout);
+    }
 };
 
 KISTEST_MAIN(KisGpuFloodSelectionTest)

@@ -68,6 +68,10 @@ private:
                                   qint32 xOffset, qint32 yOffset,
                                   qint32 width, qint32 height);
 
+    QVector<QPolygon> outlineAlpha8(const quint8 *buffer,
+                                    qint32 xOffset, qint32 yOffset,
+                                    qint32 width, qint32 height);
+
     template <class StorageStrategy>
     bool isOutlineEdge(StorageStrategy &storage, EdgeType edge, qint32 x, qint32 y, qint32 bufWidth, qint32 bufHeight);
 

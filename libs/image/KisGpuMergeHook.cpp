@@ -287,6 +287,15 @@ bool hasFloodFill()
     return cb && cb->tryFloodFill;
 }
 
+bool isFloodSourceCached(KisPaintDevice *srcDevice, const QRect &boundingRect)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->isFloodSourceCached || !srcDevice || boundingRect.isEmpty()) {
+        return false;
+    }
+    return cb->isFloodSourceCached(srcDevice, boundingRect);
+}
+
 bool tryFloodFill(KisPaintDevice *srcDevice,
                   KisPaintDevice *outSelection,
                   KisPaintDevice *dstFillDevice,
@@ -301,7 +310,9 @@ bool tryFloodFill(KisPaintDevice *srcDevice,
                   bool copyMode,
                   QRect *outFillExtent,
                   const QBitArray *channelFlags,
-                  const quint8 *refPixel)
+                  const quint8 *refPixel,
+                  int growPx,
+                  int featherPx)
 {
     const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
     if (!cb || !cb->tryFloodFill || !srcDevice || (!outSelection && !dstFillDevice) || boundingRect.isEmpty() || !refRgba4 || !refPixel) {
@@ -309,7 +320,7 @@ bool tryFloodFill(KisPaintDevice *srcDevice,
     }
     return cb->tryFloodFill(srcDevice, outSelection, dstFillDevice, startPoint, boundingRect,
                             threshold, softness, untilColor, refRgba4, fillRgba4, opacity, copyMode, outFillExtent,
-                            channelFlags, refPixel);
+                            channelFlags, refPixel, growPx, featherPx);
 }
 
 } // namespace KisGpuMergeHook

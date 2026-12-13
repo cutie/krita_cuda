@@ -112,6 +112,8 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                 uint32_t *outLeft,
                                 uint32_t *outRight,
                                 int32_t *outTotalCount) = nullptr;
+    bool (*isFloodSourceCached)(KisPaintDevice *srcDevice,
+                                const QRect &boundingRect) = nullptr;
     bool (*tryFloodFill)(KisPaintDevice *srcDevice,
                          KisPaintDevice *outSelection,
                          KisPaintDevice *dstFillDevice,
@@ -126,7 +128,9 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                          bool copyMode,
                          QRect *outFillExtent,
                          const QBitArray *channelFlags,              // nullptr/empty = all channels
-                         const quint8 *refPixel) = nullptr;          // reference colour in the source's colour space
+                         const quint8 *refPixel,                     // reference colour in the source's colour space
+                         int growPx,
+                         int featherPx) = nullptr;
 };
 
 namespace KisGpuMergeHook
@@ -229,6 +233,7 @@ KRITAIMAGE_EXPORT bool tryComputeHistogram(KisPaintDevice *device,
                                            int32_t *outTotalCount);
 /// Whether a GPU flood fill is installed (it may still decline a given fill).
 KRITAIMAGE_EXPORT bool hasFloodFill();
+KRITAIMAGE_EXPORT bool isFloodSourceCached(KisPaintDevice *srcDevice, const QRect &boundingRect);
 KRITAIMAGE_EXPORT bool tryFloodFill(KisPaintDevice *srcDevice,
                                     KisPaintDevice *outSelection,
                                     KisPaintDevice *dstFillDevice,
@@ -243,7 +248,9 @@ KRITAIMAGE_EXPORT bool tryFloodFill(KisPaintDevice *srcDevice,
                                     bool copyMode,
                                     QRect *outFillExtent,
                                     const QBitArray *channelFlags = nullptr,
-                                    const quint8 *refPixel = nullptr);
+                                    const quint8 *refPixel = nullptr,
+                                    int growPx = 0,
+                                    int featherPx = 0);
 } // namespace KisGpuMergeHook
 
 #endif // KIS_GPU_MERGE_HOOK_H

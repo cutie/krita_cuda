@@ -334,10 +334,16 @@ void launchFloodFillMatchMask(const uint8_t *d_src,
                               const GpuFloodFillParams &params,
                               cudaStream_t stream);
 
+// Extract 8-bit opacity channel from BGRA8 raw buffer directly on GPU.
+void launchExtractOpacityBGRA8(const uint8_t *d_raw,
+                               uint8_t *d_opacity,
+                               int count,
+                               cudaStream_t stream);
+
 // Connected component of the seed among pixels with match > 0 (4-connected),
-// by GPU union-find: a fixed handful of launches whatever the region's
-// shape. Writes outMask = match inside the component, 0 elsewhere, and the
-// component's bounding box.
+// by 2-level shared-memory tile CCL + seam-pruned path-halving union-find.
+// Writes outMask = match inside the component, 0 elsewhere, the component's
+// bounding box, and optionally marks active 64x64 tiles (tileCols = (w+63)/64).
 void launchFloodFillUnionFind(const uint8_t *d_match,
                               int *d_parent,
                               uint8_t *d_outMask,
@@ -346,7 +352,39 @@ void launchFloodFillUnionFind(const uint8_t *d_match,
                               int seedIndex,
                               int *d_seedRoot,
                               int *d_bbox4,
+                              cudaStream_t stream,
+                              uint8_t *d_activeTiles = nullptr);
+
+// Circular disk grow (radius > 0) or shrink (radius < 0) on an Alpha8 mask
+// within ROI [rx, rx+rw) x [ry, ry+rh) of a full-image (fullW x fullH) mask.
+// Updates d_activeTiles (if non-null) for every 64x64 tile with non-zero output.
+void launchMaskMorphologyDisk(const uint8_t *d_inMask,
+                              uint8_t *d_outMask,
+                              int fullW,
+                              int fullH,
+                              int rx,
+                              int ry,
+                              int rw,
+                              int rh,
+                              int radius,
+                              uint8_t *d_activeTiles,
                               cudaStream_t stream);
+
+// Separable Gaussian feather on an Alpha8 mask within ROI [rx, rx+rw) x [ry, ry+rh).
+// Uses d_tmpMask (fullW x fullH) for the intermediate pass and updates d_activeTiles.
+void launchMaskFeatherSeparable(const uint8_t *d_inMask,
+                                uint8_t *d_tmpMask,
+                                uint8_t *d_outMask,
+                                int fullW,
+                                int fullH,
+                                int rx,
+                                int ry,
+                                int rw,
+                                int rh,
+                                const float *d_weights,
+                                int radius,
+                                uint8_t *d_activeTiles,
+                                cudaStream_t stream);
 
 void launchFloodFillBlockStep(const uint8_t *d_match,
                               uint8_t *d_reach,

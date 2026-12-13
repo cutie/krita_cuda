@@ -164,9 +164,17 @@ public:
                                  int32_t *outTotalCount);
 
     /**
+     * Returns true if @p srcDevice at @p boundingRect is already resident and up-to-date
+     * in the GPU flood-fill source cache (so GPU flood fill has zero source-read overhead).
+     */
+    static bool isFloodSourceCached(KisPaintDeviceSP srcDevice, const QRect &boundingRect);
+
+    /**
      * CUDA-accelerated Flood Fill into an Alpha8 selection device (and optional direct color composite).
      * If @p dstFillDevice is non-null, composites @p fillRgba4 directly into @p dstFillDevice on GPU
      * (skipping CPU temporary fill device & bitBlt). Otherwise writes the Alpha8 mask into @p outSelection.
+     * Optional @p growPx (>0 grow, <0 shrink) and @p featherPx (>0 Gaussian feather) run directly on
+     * the GPU mask in VRAM before compositing or readback.
      */
     static bool floodFill(KisPaintDeviceSP srcDevice,
                           KisPaintDeviceSP outSelection,
@@ -182,7 +190,9 @@ public:
                           bool copyMode,
                           QRect *outFillExtent,
                           int channelMask = 0x0F,
-                          const quint8 *refPixel = nullptr);
+                          const quint8 *refPixel = nullptr,
+                          int growPx = 0,
+                          int featherPx = 0);
 
     /**
      * Evict any cached GPU textures / scratch references belonging to a destroyed KisPaintDevice.

@@ -251,6 +251,32 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
 
         if (!fillBoundsRect.contains(startPoint)) return;
 
+        // Route Fast Flood Fill through CUDA GPU flood fill (copyMode=true, opacity=1.0,
+        // softness=0) instead of bypassing the GPU onto single-threaded CPU scanline!
+        if (device() &&
+            (m_regionFillingMode == RegionFillingMode_FloodFill || m_regionFillingMode == RegionFillingMode_BoundaryFill)) {
+            const bool untilColor = (m_regionFillingMode == RegionFillingMode_BoundaryFill);
+            const KoColor refCol = untilColor ? m_regionFillingBoundaryColor : device()->pixel(startPoint);
+            const QColor rqc = refCol.toQColor();
+            const QColor fqc = paintColor().toQColor();
+            const float refRgba[4] = { float(rqc.redF()), float(rqc.greenF()), float(rqc.blueF()), float(rqc.alphaF()) };
+            const float fillRgba[4] = { float(fqc.redF()), float(fqc.greenF()), float(fqc.blueF()), float(fqc.alphaF()) };
+            QRect fillExt;
+            KoColor refRaw = refCol;
+            refRaw.convertTo(device()->colorSpace());
+            if (KisGpuMergeHook::tryFloodFill(device().data(), nullptr, device().data(),
+                                              startPoint, fillBoundsRect,
+                                              m_threshold, /*softness=*/0, untilColor,
+                                              refRgba, fillRgba, /*opacity=*/1.0f,
+                                              /*copyMode=*/true, &fillExt,
+                                              nullptr, refRaw.data(), 0, 0)) {
+                if (!fillExt.isEmpty()) {
+                    addDirtyRect(fillExt);
+                }
+                return;
+            }
+        }
+
         KisScanlineFill gc(device(), startPoint, fillBoundsRect);
         gc.setThreshold(m_threshold);
         if (m_regionFillingMode == RegionFillingMode_FloodFill) {
@@ -262,7 +288,9 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
         addDirtyRect(gc.fillExtent());
 
     } else {
-        if (m_sizemod == 0 && m_feather == 0 && m_closeGap == 0 && !selection() &&
+        if (!m_stopGrowingAtDarkestPixel && (!m_antiAlias || m_feather > 0) &&
+            m_closeGap == 0 && !selection() &&
+            std::abs(m_sizemod) <= 64 && m_feather <= 64 &&
             (compositeOpId() == COMPOSITE_OVER || compositeOpId() == COMPOSITE_COPY) &&
             (m_regionFillingMode == RegionFillingMode_FloodFill || m_regionFillingMode == RegionFillingMode_BoundaryFill)) {
             const QRect fillBoundsRect(0, 0, m_width, m_height);
@@ -283,7 +311,7 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
                                                   m_threshold, 100 - m_opacitySpread, untilColor,
                                                   refRgba, fillRgba, opacityF(),
                                                   compositeOpId() == COMPOSITE_COPY, &fillExt,
-                                                  &flags, refRaw.data())) {
+                                                  &flags, refRaw.data(), m_sizemod, m_feather)) {
                     if (!fillExt.isEmpty()) {
                         addDirtyRect(fillExt);
                     }
@@ -293,12 +321,19 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
         }
         genericFillStart(startX, startY, sourceDevice);
 
-        // Now create a layer and fill it
+        // Only fill the exact affected bounding box (instead of allocating & filling
+        // the entire canvas e.g. 7755x5384 = 167 MB for a small fill region!).
+        QRect fillRc = m_fillSelection ? m_fillSelection->selectedExactRect() : QRect(0, 0, m_width, m_height);
+        if (selection()) {
+            fillRc &= selection()->projection()->selectedExactRect();
+        }
         KisPaintDeviceSP filled = device()->createCompositionSourceDevice();
         Q_CHECK_PTR(filled);
-        KisFillPainter painter(filled);
-        painter.fillRect(0, 0, m_width, m_height, paintColor());
-        painter.end();
+        if (!fillRc.isEmpty()) {
+            KisFillPainter painter(filled);
+            painter.fillRect(fillRc.x(), fillRc.y(), fillRc.width(), fillRc.height(), paintColor());
+            painter.end();
+        }
 
         genericFillEnd(filled);
     }
@@ -308,12 +343,17 @@ void KisFillPainter::fillPattern(int startX, int startY, KisPaintDeviceSP source
 {
     genericFillStart(startX, startY, sourceDevice);
 
-    // Now create a layer and fill it
+    QRect fillRc = m_fillSelection ? m_fillSelection->selectedExactRect() : QRect(0, 0, m_width, m_height);
+    if (selection()) {
+        fillRc &= selection()->projection()->selectedExactRect();
+    }
     KisPaintDeviceSP filled = device()->createCompositionSourceDevice();
     Q_CHECK_PTR(filled);
-    KisFillPainter painter(filled);
-    painter.fillRectNoCompose(QRect(0, 0, m_width, m_height), pattern(), patternTransform);
-    painter.end();
+    if (!fillRc.isEmpty()) {
+        KisFillPainter painter(filled);
+        painter.fillRectNoCompose(fillRc, pattern(), patternTransform);
+        painter.end();
+    }
 
     genericFillEnd(filled);
 }
@@ -398,47 +438,86 @@ KisPixelSelectionSP KisFillPainter::createFloodSelection(KisPixelSelectionSP pix
         return pixelSelection;
     }
 
-    KisScanlineFill gc(sourceDevice, startPoint, fillBoundsRect);
-    gc.setThreshold(m_threshold);
-    gc.setOpacitySpread(m_useCompositing ? m_opacitySpread : 100);
-    gc.setCloseGap(m_closeGap);
-
-    if (m_regionFillingMode == RegionFillingMode_FloodFill) {
-        if (m_useSelectionAsBoundary && !pixelSelection.isNull()) {
-            gc.fillSelection(pixelSelection, existingSelection);
-        } else {
-            gc.fillSelection(pixelSelection);
-        }
-    } else {
-        if (m_useSelectionAsBoundary && !pixelSelection.isNull()) {
-            gc.fillSelectionUntilColor(pixelSelection, m_regionFillingBoundaryColor, existingSelection);
-        } else {
-            gc.fillSelectionUntilColor(pixelSelection, m_regionFillingBoundaryColor);
+    // Direct GPU path when Grow/Shrink/Feather can run in VRAM (eliminates 100-600 ms
+    // single-threaded CPU morphology/feather passes) or when the GPU flood source cache
+    // is already warm for this device/bounds.
+    bool gpuHandled = false;
+    const bool wantGpuMorphOrFeather = m_useCompositing && (m_sizemod != 0 || m_feather > 0);
+    if (m_closeGap == 0 &&
+        (!m_useSelectionAsBoundary || !existingSelection) &&
+        (!m_useCompositing || !m_stopGrowingAtDarkestPixel) &&
+        std::abs(m_sizemod) <= 64 &&
+        m_feather <= 64 &&
+        sourceDevice &&
+        pixelSelection &&
+        KisGpuMergeHook::hasFloodFill() &&
+        (wantGpuMorphOrFeather || KisGpuMergeHook::isFloodSourceCached(sourceDevice.data(), fillBoundsRect))) {
+        const bool untilColor = (m_regionFillingMode == RegionFillingMode_BoundaryFill);
+        const KoColor refCol = untilColor ? m_regionFillingBoundaryColor : sourceDevice->pixel(startPoint);
+        const QColor rqc = refCol.toQColor();
+        const float refRgba[4] = { float(rqc.redF()), float(rqc.greenF()), float(rqc.blueF()), float(rqc.alphaF()) };
+        KoColor refRaw = refCol;
+        refRaw.convertTo(sourceDevice->colorSpace());
+        const int softness = m_useCompositing ? (100 - m_opacitySpread) : 0;
+        const int gpuGrow = m_useCompositing ? m_sizemod : 0;
+        const int gpuFeather = m_useCompositing ? m_feather : 0;
+        QRect gpuExt;
+        if (KisGpuMergeHook::tryFloodFill(sourceDevice.data(), pixelSelection.data(), nullptr,
+                                          startPoint, fillBoundsRect,
+                                          m_threshold, softness, untilColor,
+                                          refRgba, nullptr, 1.0f, false, &gpuExt,
+                                          nullptr, refRaw.data(), gpuGrow, gpuFeather)) {
+            gpuHandled = true;
+            if (m_useCompositing && m_feather == 0 && m_antiAlias && !gpuExt.isEmpty()) {
+                KisAntiAliasSelectionFilter antiAliasFilter;
+                antiAliasFilter.process(pixelSelection, pixelSelection->selectedRect());
+            }
         }
     }
 
-    if (m_useCompositing) {
-        if (m_sizemod > 0) {
-            if (m_stopGrowingAtDarkestPixel) {
-                KisGrowUntilDarkestPixelSelectionFilter biggy(m_sizemod, sourceDevice);
-                biggy.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_sizemod, -m_sizemod, m_sizemod, m_sizemod));
+    if (!gpuHandled) {
+        KisScanlineFill gc(sourceDevice, startPoint, fillBoundsRect);
+        gc.setThreshold(m_threshold);
+        gc.setOpacitySpread(m_useCompositing ? m_opacitySpread : 100);
+        gc.setCloseGap(m_closeGap);
+
+        if (m_regionFillingMode == RegionFillingMode_FloodFill) {
+            if (m_useSelectionAsBoundary && !pixelSelection.isNull()) {
+                gc.fillSelection(pixelSelection, existingSelection);
             } else {
-                KisGrowSelectionFilter biggy(m_sizemod, m_sizemod);
-                biggy.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_sizemod, -m_sizemod, m_sizemod, m_sizemod));
+                gc.fillSelection(pixelSelection);
+            }
+        } else {
+            if (m_useSelectionAsBoundary && !pixelSelection.isNull()) {
+                gc.fillSelectionUntilColor(pixelSelection, m_regionFillingBoundaryColor, existingSelection);
+            } else {
+                gc.fillSelectionUntilColor(pixelSelection, m_regionFillingBoundaryColor);
             }
         }
-        else if (m_sizemod < 0) {
-            KisShrinkSelectionFilter tiny(-m_sizemod, -m_sizemod, false);
-            tiny.process(pixelSelection, pixelSelection->selectedRect());
-        }
-        // Since the feathering already smooths the selection, the antiAlias
-        // is not applied if we must feather
-        if (m_feather > 0) {
-            KisFeatherSelectionFilter feathery(m_feather);
-            feathery.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_feather, -m_feather, m_feather, m_feather));
-        } else if (m_antiAlias) {
-            KisAntiAliasSelectionFilter antiAliasFilter;
-            antiAliasFilter.process(pixelSelection, pixelSelection->selectedRect());
+
+        if (m_useCompositing) {
+            if (m_sizemod > 0) {
+                if (m_stopGrowingAtDarkestPixel) {
+                    KisGrowUntilDarkestPixelSelectionFilter biggy(m_sizemod, sourceDevice);
+                    biggy.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_sizemod, -m_sizemod, m_sizemod, m_sizemod));
+                } else {
+                    KisGrowSelectionFilter biggy(m_sizemod, m_sizemod);
+                    biggy.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_sizemod, -m_sizemod, m_sizemod, m_sizemod));
+                }
+            }
+            else if (m_sizemod < 0) {
+                KisShrinkSelectionFilter tiny(-m_sizemod, -m_sizemod, false);
+                tiny.process(pixelSelection, pixelSelection->selectedRect());
+            }
+            // Since the feathering already smooths the selection, the antiAlias
+            // is not applied if we must feather
+            if (m_feather > 0) {
+                KisFeatherSelectionFilter feathery(m_feather);
+                feathery.process(pixelSelection, pixelSelection->selectedRect().adjusted(-m_feather, -m_feather, m_feather, m_feather));
+            } else if (m_antiAlias) {
+                KisAntiAliasSelectionFilter antiAliasFilter;
+                antiAliasFilter.process(pixelSelection, pixelSelection->selectedRect());
+            }
         }
     }
 
