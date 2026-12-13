@@ -497,15 +497,21 @@ QVector<QPolygon> KisPixelSelection::outline() const
                     readBytes(buffer + size_t(y) * size_t(width), xOffset, yOffset + y, width, h);
                 }
             };
+            // Always use tryStart() so nested calls from Krita's QThreadPool scheduler
+            // never queue behind occupied threads and deadlock on done.acquire().
+            int startedWorkers = 0;
             for (int i = 0; i < numWorkers; ++i) {
-                pool->start([&]() {
-                    work();
-                    done.release();
-                });
+                if (!pool->tryStart([&]() {
+                        work();
+                        done.release();
+                    })) {
+                    break;
+                }
+                ++startedWorkers;
             }
             work();
-            if (numWorkers > 0) {
-                done.acquire(numWorkers);
+            if (startedWorkers > 0) {
+                done.acquire(startedWorkers);
             }
         } else {
             readBytes(buffer, xOffset, yOffset, width, height);

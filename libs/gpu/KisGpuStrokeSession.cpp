@@ -352,6 +352,32 @@ struct GpuImageResidency : public std::enable_shared_from_this<GpuImageResidency
     QRegion validGpuProjectionRegion;
     QRegion dirtyGpuToCpuRegion;
     std::future<void> pendingProjFlush;
+    QMutex pendingDestroyedMutex; // leaf lock only: never held across any other lock
+    QVector<const KisPaintDevice *> pendingDestroyedDevices;
+    std::atomic<bool> hasPendingDestroyed{false};
+
+    void drainPendingDestroyedLocked(QVector<std::shared_ptr<KisGpuLayerMirror>> *outDropped = nullptr)
+    {
+        if (!hasPendingDestroyed.load(std::memory_order_acquire)) return;
+        QVector<const KisPaintDevice *> pending;
+        {
+            QMutexLocker pl(&pendingDestroyedMutex);
+            pending.swap(pendingDestroyedDevices);
+            hasPendingDestroyed.store(false, std::memory_order_release);
+        }
+        for (const KisPaintDevice *dev : pending) {
+            auto m = deviceMirrors.take(dev);
+            if (m && outDropped) {
+                outDropped->append(std::move(m));
+            }
+            for (const BackdropLayerKey &bk : cachedBackdropKey) {
+                if (bk.dev == dev || bk.tmDev == dev) {
+                    clearBackdropCache();
+                    break;
+                }
+            }
+        }
+    }
 
     void clearBackdropCache()
     {
@@ -390,6 +416,7 @@ struct GpuImageResidency : public std::enable_shared_from_this<GpuImageResidency
     std::shared_ptr<KisGpuLayerMirror> mirrorForDevice(KisPaintDeviceSP dev)
     {
         if (!dev) return nullptr;
+        drainPendingDestroyedLocked();
         auto it = deviceMirrors.find(dev.data());
         if (it == deviceMirrors.end() || (*it)->format() != kisGpuFormatFromColorSpace(dev->colorSpace())) {
             auto m = std::make_shared<KisGpuLayerMirror>(dev->colorSpace());
@@ -820,16 +847,25 @@ public:
         dropped.reserve(refs.size());
         for (const auto &w : refs) {
             if (auto res = w.lock()) {
-                QMutexLocker rl(&res->mutex);
-                auto m = res->deviceMirrors.take(device);
-                if (m) {
-                    dropped.append(std::move(m));
-                }
-                for (const BackdropLayerKey &bk : res->cachedBackdropKey) {
-                    if (bk.dev == device || bk.tmDev == device) {
-                        res->clearBackdropCache();
-                        break;
+                // Called from ~KisPaintDevice() on arbitrary threads: never block on res->mutex
+                // (avoids self-deadlock / AB-BA deadlock if res->mutex is already held).
+                if (res->mutex.tryLock()) {
+                    res->drainPendingDestroyedLocked(&dropped);
+                    auto m = res->deviceMirrors.take(device);
+                    if (m) {
+                        dropped.append(std::move(m));
                     }
+                    for (const BackdropLayerKey &bk : res->cachedBackdropKey) {
+                        if (bk.dev == device || bk.tmDev == device) {
+                            res->clearBackdropCache();
+                            break;
+                        }
+                    }
+                    res->mutex.unlock();
+                } else {
+                    QMutexLocker pl(&res->pendingDestroyedMutex);
+                    res->pendingDestroyedDevices.append(device);
+                    res->hasPendingDestroyed.store(true, std::memory_order_release);
                 }
             }
         }
@@ -879,6 +915,7 @@ public:
         QVector<Candidate> candidates;
         for (const auto &res : allRes) {
             QMutexLocker rl(&res->mutex);
+            res->drainPendingDestroyedLocked();
             if (!res->activeSession.expired()) continue;
             if (res->cachedBackdropMirror && res->cachedBackdropMirror->residentTileCount() > 0) {
                 res->clearBackdropCache();
@@ -2476,6 +2513,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
             const QByteArray bgBytes(reinterpret_cast<const char *>(image->projection()->defaultPixel().data()),
                                      int(image->colorSpace()->pixelSize()));
             QMutexLocker rl(&imgRes->mutex);
+            imgRes->drainPendingDestroyedLocked();
             if (imgRes->cachedBackdropMirror &&
                 imgRes->cachedBackdropMirror->format() == gpuFmt &&
                 imgRes->cachedBackdropKey == key &&
@@ -3153,8 +3191,13 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     if (imgProj && imgProj.data() != m_d->paintLayer->paintDevice().data()) {
         std::future<void> f = m_d->imgRes->projectionMirror->flushToCpuAsync(imgProj, dirty);
         if (f.valid()) {
-            QMutexLocker rl(&m_d->imgRes->mutex);
-            m_d->imgRes->pendingProjFlush = std::move(f);
+            std::future<void> prevFlush;
+            {
+                QMutexLocker rl(&m_d->imgRes->mutex);
+                prevFlush = std::move(m_d->imgRes->pendingProjFlush);
+                m_d->imgRes->pendingProjFlush = std::move(f);
+            }
+            // Any prior async flush finishes/destroys outside imgRes->mutex.
         }
     } else if (imgProj) {
         m_d->imgRes->projectionMirror->recordSequenceNumber(imgProj);

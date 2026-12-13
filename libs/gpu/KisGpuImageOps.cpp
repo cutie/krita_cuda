@@ -33,6 +33,7 @@ namespace
 {
 
 QMutex s_opsMutex;
+void drainPendingFloodEvictsLocked();
 
 struct StripJob {
     int y;
@@ -58,8 +59,9 @@ void parallelReadBytes(KisPaintDeviceSP dev, uint8_t *dst, const QRect &rect, in
         strips.push_back({rect.y() + ly, sh, size_t(ly) * rowBytes});
     }
     const int rx = rect.x();
-    QtConcurrent::blockingMap(strips, [dev, dst, rx, w](const StripJob &s) {
-        dev->readBytes(dst + s.byteOffset, rx, s.y, w, s.h);
+    KisPaintDevice *rawDev = dev.data();
+    QtConcurrent::blockingMap(strips, [rawDev, dst, rx, w](const StripJob &s) {
+        rawDev->readBytes(dst + s.byteOffset, rx, s.y, w, s.h);
     });
 }
 
@@ -279,23 +281,8 @@ public:
         return &s_cache;
     }
 
-    void clearAll()
+    void evictOneLocked(const KisPaintDevice *dev)
     {
-        if (m_entryCount.load(std::memory_order_relaxed) == 0) return;
-        QMutexLocker lock(&m_mutex);
-        for (auto &e : m_entries) {
-            if (e.texObj) cudaDestroyTextureObject(e.texObj);
-            if (e.array) cudaFreeArray(e.array);
-        }
-        m_entries.clear();
-        m_totalBytes = 0;
-        m_entryCount.store(0, std::memory_order_relaxed);
-    }
-
-    void evictDevice(const KisPaintDevice *dev)
-    {
-        if (!dev || m_entryCount.load(std::memory_order_relaxed) == 0) return;
-        QMutexLocker lock(&m_mutex);
         const quintptr key = reinterpret_cast<quintptr>(dev);
         auto it = m_entries.find(key);
         if (it != m_entries.end()) {
@@ -307,11 +294,63 @@ public:
         }
     }
 
+    void drainPendingEvictionsLocked()
+    {
+        if (!m_hasPendingEvictions.load(std::memory_order_acquire)) return;
+        QVector<const KisPaintDevice *> pending;
+        {
+            QMutexLocker pl(&m_pendingMutex);
+            pending.swap(m_pendingEvictions);
+            m_hasPendingEvictions.store(false, std::memory_order_release);
+        }
+        for (const KisPaintDevice *d : pending) {
+            evictOneLocked(d);
+        }
+    }
+
+    void clearAll()
+    {
+        if (m_entryCount.load(std::memory_order_relaxed) == 0 &&
+            !m_hasPendingEvictions.load(std::memory_order_acquire)) return;
+        QMutexLocker lock(&m_mutex);
+        if (m_hasPendingEvictions.load(std::memory_order_acquire)) {
+            QMutexLocker pl(&m_pendingMutex);
+            m_pendingEvictions.clear();
+            m_hasPendingEvictions.store(false, std::memory_order_release);
+        }
+        for (auto &e : m_entries) {
+            if (e.texObj) cudaDestroyTextureObject(e.texObj);
+            if (e.array) cudaFreeArray(e.array);
+        }
+        m_entries.clear();
+        m_totalBytes = 0;
+        m_entryCount.store(0, std::memory_order_relaxed);
+    }
+
+    void evictDevice(const KisPaintDevice *dev)
+    {
+        if (!dev) return;
+        if (m_entryCount.load(std::memory_order_relaxed) == 0 &&
+            !m_hasPendingEvictions.load(std::memory_order_acquire)) return;
+        // Called from ~KisPaintDevice() on arbitrary threads (including while m_mutex or
+        // s_opsMutex may already be held). Never block on m_mutex: defer via a leaf lock.
+        if (m_mutex.tryLock()) {
+            drainPendingEvictionsLocked();
+            evictOneLocked(dev);
+            m_mutex.unlock();
+        } else {
+            QMutexLocker pl(&m_pendingMutex);
+            m_pendingEvictions.append(dev);
+            m_hasPendingEvictions.store(true, std::memory_order_release);
+        }
+    }
+
     cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt,
                                     bool allowCache = true, cudaArray_t *outUncachedArray = nullptr)
     {
         if (outUncachedArray) *outUncachedArray = nullptr;
         QMutexLocker lock(&m_mutex);
+        drainPendingEvictionsLocked();
         const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
         const int seq = srcDevice->sequenceNumber();
         auto it = m_entries.find(key);
@@ -421,6 +460,9 @@ public:
 
 private:
     QMutex m_mutex;
+    QMutex m_pendingMutex; // leaf lock only: never held across any other lock or CUDA call
+    QVector<const KisPaintDevice *> m_pendingEvictions;
+    std::atomic<bool> m_hasPendingEvictions{false};
     QHash<quintptr, CachedTransformTex> m_entries;
     size_t m_totalBytes = 0;
     uint64_t m_clock = 0;
@@ -1159,6 +1201,7 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1225,6 +1268,7 @@ bool KisGpuImageOps::applyMotionBlur(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1322,6 +1366,7 @@ bool KisGpuImageOps::applyConvolution2D(KisPaintDeviceSP src,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1436,6 +1481,7 @@ bool KisGpuImageOps::applyPixelize(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1482,6 +1528,7 @@ bool KisGpuImageOps::applyGradientMap(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1537,6 +1584,7 @@ bool KisGpuImageOps::applyGradientFill(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1610,6 +1658,7 @@ bool KisGpuImageOps::applyRandomNoise(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1683,6 +1732,7 @@ bool KisGpuImageOps::applyWave(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1758,6 +1808,7 @@ bool KisGpuImageOps::applyOilPaint(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -1825,6 +1876,7 @@ bool KisGpuImageOps::computeHistogram(KisPaintDeviceSP device,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -2049,6 +2101,28 @@ FloodSourceCache &floodSourceCache()
 {
     static FloodSourceCache cache;       // guarded by s_opsMutex
     return cache;
+}
+
+QMutex s_pendingFloodEvictMutex; // leaf lock only
+QVector<const KisPaintDevice *> s_pendingFloodEvicts;
+std::atomic<bool> s_hasPendingFloodEvicts{false};
+
+void drainPendingFloodEvictsLocked()
+{
+    if (!s_hasPendingFloodEvicts.load(std::memory_order_acquire)) return;
+    QVector<const KisPaintDevice *> pending;
+    {
+        QMutexLocker pl(&s_pendingFloodEvictMutex);
+        pending.swap(s_pendingFloodEvicts);
+        s_hasPendingFloodEvicts.store(false, std::memory_order_release);
+    }
+    FloodSourceCache &fc = floodSourceCache();
+    for (const KisPaintDevice *dev : pending) {
+        if (fc.devicePtr == dev) {
+            fc.release();
+            break;
+        }
+    }
 }
 
 void convertLabRange(const quint8 *raw, quint16 *labOut, int w, int y0, int y1, int ps, const KoColorSpace *srcCs)
@@ -2369,6 +2443,7 @@ bool KisGpuImageOps::isFloodSourceCached(KisPaintDeviceSP srcDevice, const QRect
 {
     if (!srcDevice || boundingRect.isEmpty() || !KisCudaContext::instance()->isAvailable()) return false;
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     return floodSourceCache().matches(srcDevice, boundingRect);
 }
 
@@ -2416,6 +2491,7 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
     cudaStream_t st = GpuScratchPool::instance()->stream();
@@ -2778,9 +2854,18 @@ void KisGpuImageOps::notifyDeviceDestroyed(const KisPaintDevice *device)
 {
     if (!device) return;
     TransformSourceTexCache::instance()->evictDevice(device);
-    QMutexLocker opsLock(&s_opsMutex);
-    FloodSourceCache &fc = floodSourceCache();
-    if (fc.devicePtr == device) {
-        fc.release();
+    // Called from ~KisPaintDevice() on arbitrary threads: never block on s_opsMutex
+    // (which may already be held by this thread or a thread waiting on a worker).
+    if (s_opsMutex.tryLock()) {
+        drainPendingFloodEvictsLocked();
+        FloodSourceCache &fc = floodSourceCache();
+        if (fc.devicePtr == device) {
+            fc.release();
+        }
+        s_opsMutex.unlock();
+    } else {
+        QMutexLocker pl(&s_pendingFloodEvictMutex);
+        s_pendingFloodEvicts.append(device);
+        s_hasPendingFloodEvicts.store(true, std::memory_order_release);
     }
 }

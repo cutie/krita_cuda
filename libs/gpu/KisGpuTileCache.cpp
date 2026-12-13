@@ -842,9 +842,11 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
         }
     };
 
-    // Macro-tiles are 256x256 (4x4 disjoint 64x64 Krita tiles) and KisRandomAccessorNG locks
-    // per-tile without KisTiledDataManager's global QWriteLocker(&m_lock), scaling across cores.
-    if (dirty.size() >= 4) {
+    // Macro-tiles are 256x256 (4x4 disjoint 64x64 Krita tiles) when the device offset is
+    // 64px-aligned. If a layer was moved to an unaligned offset, adjacent macro-tiles overlap
+    // shared 64x64 Krita tiles, so fall back to sequential writes to avoid concurrent races.
+    const bool tileAligned = ((dev->x() & 63) == 0) && ((dev->y() & 63) == 0);
+    if (tileAligned && dirty.size() >= 4) {
         QVector<int> indices(dirty.size());
         for (int i = 0; i < dirty.size(); ++i) indices[i] = i;
         QtConcurrent::blockingMap(indices, writeTileFn);
@@ -940,14 +942,16 @@ std::future<void> KisGpuLayerMirror::flushToCpuAsync(KisPaintDeviceSP dev, const
                                      sub.x(), sub.y(), sub.width(), sub.height(), bpp);
             }
         };
-        if (dirty.size() >= 4) {
+        const bool tileAligned = ((rawDev->x() & 63) == 0) && ((rawDev->y() & 63) == 0);
+        if (tileAligned && dirty.size() >= 4) {
             QVector<int> indices(dirty.size());
             for (int i = 0; i < dirty.size(); ++i) indices[i] = i;
             QtConcurrent::blockingMap(indices, writeTileFn);
         } else {
             for (int i = 0; i < dirty.size(); ++i) writeTileFn(i);
         }
-        // readbackLock releases automatically when lambda finishes
+        // Release asyncReadbackUsageMutex BEFORE dev (KisPaintDeviceSP) can destruct
+        readbackLock.reset();
     });
 }
 
