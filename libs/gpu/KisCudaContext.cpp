@@ -27,6 +27,10 @@ struct KisCudaContext::Private {
     uint8_t *stagingBuffer = nullptr;
     size_t stagingCapacity = 0;
 
+    std::mutex asyncReadbackUsageMutex;
+    uint8_t *asyncReadbackBuffer = nullptr;
+    size_t asyncReadbackCapacity = 0;
+
     QMutex scratchMutex;
     void *deviceScratch = nullptr;
     size_t scratchCapacity = 0;
@@ -100,6 +104,12 @@ KisCudaContext::KisCudaContext()
         }
     }
 
+    // Pre-warm an 8 MiB pinned staging buffer at startup so the first brush dab never stalls on cudaHostAlloc
+    const size_t initStaging = 8ull * 1024 * 1024;
+    if (cudaHostAlloc(reinterpret_cast<void **>(&m_d->stagingBuffer), initStaging, cudaHostAllocPortable) == cudaSuccess) {
+        m_d->stagingCapacity = initStaging;
+    }
+
     m_d->available = true;
 }
 
@@ -109,6 +119,9 @@ KisCudaContext::~KisCudaContext()
         cudaSetDevice(m_d->primaryDev);
         if (m_d->stagingBuffer) {
             cudaFreeHost(m_d->stagingBuffer);
+        }
+        if (m_d->asyncReadbackBuffer) {
+            cudaFreeHost(m_d->asyncReadbackBuffer);
         }
         if (m_d->deviceScratch) {
             cudaFree(m_d->deviceScratch);
@@ -169,7 +182,7 @@ uint8_t *KisCudaContext::acquireStagingBuffer(size_t minBytes)
     if (minBytes <= m_d->stagingCapacity && m_d->stagingBuffer) {
         return m_d->stagingBuffer;
     }
-    const size_t allocBytes = std::max<size_t>(minBytes, 64ull * 1024 * 1024);
+    const size_t allocBytes = std::max<size_t>(minBytes, std::max<size_t>(m_d->stagingCapacity * 2, 16ull * 1024 * 1024));
     cudaSetDevice(m_d->primaryDev);
     if (m_d->stagingBuffer) {
         if (m_d->uploadStream) cudaStreamSynchronize(m_d->uploadStream);
@@ -183,6 +196,31 @@ uint8_t *KisCudaContext::acquireStagingBuffer(size_t minBytes)
         m_d->stagingCapacity = allocBytes;
     }
     return m_d->stagingBuffer;
+}
+
+std::mutex *KisCudaContext::asyncReadbackUsageMutex()
+{
+    return &m_d->asyncReadbackUsageMutex;
+}
+
+uint8_t *KisCudaContext::acquireAsyncReadbackBuffer(size_t minBytes)
+{
+    // Caller must hold asyncReadbackUsageMutex()
+    if (minBytes <= m_d->asyncReadbackCapacity && m_d->asyncReadbackBuffer) {
+        return m_d->asyncReadbackBuffer;
+    }
+    const size_t allocBytes = std::max<size_t>(minBytes, std::max<size_t>(m_d->asyncReadbackCapacity * 2, 16ull * 1024 * 1024));
+    cudaSetDevice(m_d->primaryDev);
+    if (m_d->asyncReadbackBuffer) {
+        if (m_d->readbackStream) cudaStreamSynchronize(m_d->readbackStream);
+        cudaFreeHost(m_d->asyncReadbackBuffer);
+        m_d->asyncReadbackBuffer = nullptr;
+        m_d->asyncReadbackCapacity = 0;
+    }
+    if (cudaHostAlloc(reinterpret_cast<void **>(&m_d->asyncReadbackBuffer), allocBytes, cudaHostAllocPortable) == cudaSuccess) {
+        m_d->asyncReadbackCapacity = allocBytes;
+    }
+    return m_d->asyncReadbackBuffer;
 }
 
 void *KisCudaContext::acquireDeviceScratch(size_t minBytes)

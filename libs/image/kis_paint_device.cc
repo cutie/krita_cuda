@@ -14,9 +14,14 @@
 #include <QHash>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRunnable>
+#include <QThreadPool>
+#include <QWaitCondition>
 #include <QIODevice>
 #include <qmath.h>
 #include <KisRegion.h>
+#include <limits>
+#include <vector>
 
 #include <klocalizedstring.h>
 
@@ -1899,20 +1904,131 @@ inline bool moveBy(KisSequentialConstIterator& iter, int numPixels)
 static KisPaintDeviceSP createThumbnailDeviceInternal(const KisPaintDevice* srcDev, qint32 srcX0, qint32 srcY0, qint32 srcWidth, qint32 srcHeight, qint32 w, qint32 h, QRect outputRect)
 {
     KisPaintDeviceSP thumbnail = new KisPaintDevice(srcDev->colorSpace());
-    qint32 pixelSize = srcDev->pixelSize();
-
-    KisRandomConstAccessorSP srcIter = srcDev->createRandomConstAccessorNG();
-    KisRandomAccessorSP dstIter = thumbnail->createRandomAccessorNG();
-
-    for (qint32 y = outputRect.y(); y < outputRect.y() + outputRect.height(); ++y) {
-        qint32 iY = srcY0 + (y * srcHeight) / h;
-        for (qint32 x = outputRect.x(); x < outputRect.x() + outputRect.width(); ++x) {
-            qint32 iX = srcX0 + (x * srcWidth) / w;
-            srcIter->moveTo(iX, iY);
-            dstIter->moveTo(x,  y);
-            memcpy(dstIter->rawData(), srcIter->rawDataConst(), pixelSize);
-        }
+    const qint32 outW = outputRect.width();
+    const qint32 outH = outputRect.height();
+    if (outW <= 0 || outH <= 0) {
+        return thumbnail;
     }
+
+    const qint32 pixelSize = srcDev->pixelSize();
+    const qint32 outX0 = outputRect.x();
+    const qint32 outY0 = outputRect.y();
+    const size_t rowBytes = size_t(outW) * size_t(pixelSize);
+
+    std::vector<qint32> srcXs(static_cast<size_t>(outW));
+    for (qint32 lx = 0; lx < outW; ++lx) {
+        srcXs[size_t(lx)] = srcX0 + ((outX0 + lx) * srcWidth) / w;
+    }
+
+    std::vector<quint8> buf(size_t(outH) * rowBytes);
+
+    auto processStrip = [&](qint32 ly0, qint32 ly1) {
+        KisRandomConstAccessorSP srcIter = srcDev->createRandomConstAccessorNG();
+        for (qint32 ly = ly0; ly < ly1; ++ly) {
+            const qint32 y = outY0 + ly;
+            const qint32 iY = srcY0 + (y * srcHeight) / h;
+            quint8 *dstRow = buf.data() + size_t(ly) * rowBytes;
+
+            qint32 curTileBaseX = 0;
+            qint32 curTileEndX = std::numeric_limits<qint32>::min();
+            const quint8 *curTilePtr = nullptr;
+
+            if (pixelSize == 4) {
+                uint32_t *dst32 = reinterpret_cast<uint32_t *>(dstRow);
+                for (qint32 lx = 0; lx < outW; ++lx) {
+                    const qint32 iX = srcXs[size_t(lx)];
+                    if (iX >= curTileEndX || iX < curTileBaseX) {
+                        srcIter->moveTo(iX, iY);
+                        curTileBaseX = iX;
+                        curTileEndX = iX + srcIter->numContiguousColumns(iX);
+                        curTilePtr = srcIter->rawDataConst();
+                    }
+                    uint32_t px;
+                    memcpy(&px, curTilePtr + size_t(iX - curTileBaseX) * 4, 4);
+                    dst32[lx] = px;
+                }
+            } else {
+                for (qint32 lx = 0; lx < outW; ++lx) {
+                    const qint32 iX = srcXs[size_t(lx)];
+                    if (iX >= curTileEndX || iX < curTileBaseX) {
+                        srcIter->moveTo(iX, iY);
+                        curTileBaseX = iX;
+                        curTileEndX = iX + srcIter->numContiguousColumns(iX);
+                        curTilePtr = srcIter->rawDataConst();
+                    }
+                    memcpy(dstRow + size_t(lx) * size_t(pixelSize),
+                           curTilePtr + size_t(iX - curTileBaseX) * size_t(pixelSize),
+                           size_t(pixelSize));
+                }
+            }
+        }
+    };
+
+    const int64_t totalOutPixels = int64_t(outW) * int64_t(outH);
+    if (totalOutPixels >= 16384 && outH >= 32) {
+        const qint32 stripH = std::max<qint32>(16, (outH + 15) / 16);
+        std::atomic<qint32> nextLy{0};
+        QMutex doneMutex;
+        QWaitCondition doneCond;
+        int runningWorkers = 0;
+
+        auto workLoop = [&]() {
+            for (;;) {
+                const qint32 ly0 = nextLy.fetch_add(stripH, std::memory_order_relaxed);
+                if (ly0 >= outH) break;
+                processStrip(ly0, std::min(outH, ly0 + stripH));
+            }
+        };
+
+        class ThumbWorker : public QRunnable
+        {
+        public:
+            std::function<void()> fn;
+            QMutex *doneMutex;
+            QWaitCondition *doneCond;
+            int *runningWorkers;
+            void run() override
+            {
+                fn();
+                QMutexLocker l(doneMutex);
+                if (--(*runningWorkers) == 0) {
+                    doneCond->wakeAll();
+                }
+            }
+        };
+
+        QThreadPool *pool = QThreadPool::globalInstance();
+        const int maxHelpers = std::min(7, std::max(0, pool->maxThreadCount() - 1));
+        for (int i = 0; i < maxHelpers; ++i) {
+            auto *worker = new ThumbWorker();
+            worker->fn = workLoop;
+            worker->doneMutex = &doneMutex;
+            worker->doneCond = &doneCond;
+            worker->runningWorkers = &runningWorkers;
+            worker->setAutoDelete(true);
+            {
+                QMutexLocker l(&doneMutex);
+                ++runningWorkers;
+            }
+            if (!pool->tryStart(worker)) {
+                delete worker;
+                QMutexLocker l(&doneMutex);
+                --runningWorkers;
+                break;
+            }
+        }
+
+        workLoop();
+
+        QMutexLocker l(&doneMutex);
+        while (runningWorkers > 0) {
+            doneCond.wait(&doneMutex);
+        }
+    } else {
+        processStrip(0, outH);
+    }
+
+    thumbnail->writeBytes(buf.data(), outputRect);
     return thumbnail;
 }
 

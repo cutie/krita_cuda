@@ -1541,17 +1541,14 @@ __global__ void floodFillFinalizeMaskKernel(const uint8_t *match,
 }
 
 template <int FMT>
-__global__ void floodFillCompositeColorKernel(uint8_t *dst,
-                                              const uint8_t *mask,
-                                              int count,
-                                              float4 fillC,
-                                              float opacity,
-                                              int copyMode,
-                                              int channelMask)
+__device__ __forceinline__ void floodFillCompositePixel(uint8_t *dst,
+                                                        int idx,
+                                                        uint8_t m,
+                                                        float4 fillC,
+                                                        float opacity,
+                                                        int copyMode,
+                                                        int channelMask)
 {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count) return;
-    const uint8_t m = mask[idx];
     if (m == 0) return;
 
     const float w = (float(m) * (1.0f / 255.0f)) * opacity;
@@ -1610,6 +1607,40 @@ __global__ void floodFillCompositeColorKernel(uint8_t *dst,
     if (!(channelMask & 2)) out.y = d.y;
     if (!(channelMask & 4)) out.z = d.z;
     storeRawPx<FMT>(dst, idx, out);
+}
+
+template <int FMT>
+__global__ void floodFillCompositeColorKernel(uint8_t *dst,
+                                              const uint8_t *mask,
+                                              int count,
+                                              float4 fillC,
+                                              float opacity,
+                                              int copyMode,
+                                              int channelMask)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    floodFillCompositePixel<FMT>(dst, idx, mask[idx], fillC, opacity, copyMode, channelMask);
+}
+
+template <int FMT>
+__global__ void floodFillCompositeColor2DKernel(uint8_t *dst,
+                                                const uint8_t *fullMask,
+                                                int fullW,
+                                                int ex,
+                                                int ey,
+                                                int ew,
+                                                int eh,
+                                                float4 fillC,
+                                                float opacity,
+                                                int copyMode,
+                                                int channelMask)
+{
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= ew || ly >= eh) return;
+    const uint8_t m = fullMask[(ey + ly) * fullW + (ex + lx)];
+    floodFillCompositePixel<FMT>(dst, ly * ew + lx, m, fillC, opacity, copyMode, channelMask);
 }
 
 } // namespace
@@ -2052,6 +2083,33 @@ void launchFloodFillCompositeColor(uint8_t *d_dst,
     case FmtBGRA16:  floodFillCompositeColorKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
     case FmtRGBA16F: floodFillCompositeColorKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
     case FmtRGBA32F: floodFillCompositeColorKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_dst, d_mask, count, fc, opacity, copyMode, channelMask); break;
+    default: break;
+    }
+}
+
+void launchFloodFillCompositeColor2D(uint8_t *d_dst,
+                                     const uint8_t *d_fullMask,
+                                     int fullW,
+                                     int ex,
+                                     int ey,
+                                     int ew,
+                                     int eh,
+                                     int colorFmt,
+                                     const float fillRgba[4],
+                                     float opacity,
+                                     int copyMode,
+                                     cudaStream_t stream,
+                                     int channelMask)
+{
+    if (ew <= 0 || eh <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((ew + 15) / 16, (eh + 15) / 16, 1);
+    const float4 fc = make_float4(fillRgba[0], fillRgba[1], fillRgba[2], fillRgba[3]);
+    switch (colorFmt) {
+    case FmtBGRA8:   floodFillCompositeColor2DKernel<FmtBGRA8><<<grid, block, 0, stream>>>(d_dst, d_fullMask, fullW, ex, ey, ew, eh, fc, opacity, copyMode, channelMask); break;
+    case FmtBGRA16:  floodFillCompositeColor2DKernel<FmtBGRA16><<<grid, block, 0, stream>>>(d_dst, d_fullMask, fullW, ex, ey, ew, eh, fc, opacity, copyMode, channelMask); break;
+    case FmtRGBA16F: floodFillCompositeColor2DKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(d_dst, d_fullMask, fullW, ex, ey, ew, eh, fc, opacity, copyMode, channelMask); break;
+    case FmtRGBA32F: floodFillCompositeColor2DKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(d_dst, d_fullMask, fullW, ex, ey, ew, eh, fc, opacity, copyMode, channelMask); break;
     default: break;
     }
 }

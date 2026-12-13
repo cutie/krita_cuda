@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <mutex>
 
 class QMutex;
 
@@ -52,6 +53,10 @@ public:
     // Reusable pinned host staging buffer (grows monotonically on demand, zero runtime churn)
     uint8_t *acquireStagingBuffer(size_t minBytes);
     QMutex *stagingUsageMutex();
+
+    // Dedicated reusable pinned readback buffer for async projection flushes (zero page-faults/memcpy)
+    uint8_t *acquireAsyncReadbackBuffer(size_t minBytes);
+    std::mutex *asyncReadbackUsageMutex();
 
     // Reusable device job buffer for kernel dispatch metadata
     void *acquireDeviceScratch(size_t minBytes);

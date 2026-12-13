@@ -7,6 +7,7 @@
 #include "kritagpu_export.h"
 #include "KisCudaKernels.h"
 
+#include <QPair>
 #include <QPointF>
 #include <QRect>
 #include <QVector>
@@ -89,6 +90,7 @@ public:
 
     // Mark intersecting macro-tiles as modified on GPU (CPU copy now stale until flushed).
     void markGpuDirty(const QRect &rect);
+    void markTilesGpuDirty(const QVector<QPair<int, int>> &coords);
 
     // Mark intersecting macro-tiles as modified on CPU (VRAM copy will re-upload on next ensureGpuValid).
     void invalidateFromCpu(const QRect &rect);

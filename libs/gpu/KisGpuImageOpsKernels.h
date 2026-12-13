@@ -373,6 +373,20 @@ void launchFloodFillCompositeColor(uint8_t *d_dst,
                                    cudaStream_t stream,
                                    int channelMask = 0x0F);   // bit0 R, bit1 G, bit2 B, bit3 A
 
+void launchFloodFillCompositeColor2D(uint8_t *d_dst,
+                                     const uint8_t *d_fullMask,
+                                     int fullW,
+                                     int ex,
+                                     int ey,
+                                     int ew,
+                                     int eh,
+                                     int colorFmt,
+                                     const float fillRgba[4],
+                                     float opacity,
+                                     int copyMode,
+                                     cudaStream_t stream,
+                                     int channelMask = 0x0F);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

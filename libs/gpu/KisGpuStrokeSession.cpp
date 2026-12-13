@@ -318,15 +318,50 @@ static QHash<const KisPaintDevice *, QVector<std::weak_ptr<GpuImageResidency>>> 
     return s_map;
 }
 
+struct BackdropLayerKey {
+    const KisPaintDevice *dev = nullptr;
+    int seqNo = 0;
+    int offX = 0;
+    int offY = 0;
+    const KisPaintDevice *tmDev = nullptr;
+    int tmSeqNo = 0;
+    int tmOffX = 0;
+    int tmOffY = 0;
+    int blendMode = 0;
+    float opacity = 1.0f;
+    uint8_t channelMask = 0;
+
+    bool operator==(const BackdropLayerKey &o) const
+    {
+        return dev == o.dev && seqNo == o.seqNo && offX == o.offX && offY == o.offY &&
+               tmDev == o.tmDev && tmSeqNo == o.tmSeqNo && tmOffX == o.tmOffX && tmOffY == o.tmOffY &&
+               blendMode == o.blendMode && opacity == o.opacity && channelMask == o.channelMask;
+    }
+};
+
 struct GpuImageResidency : public std::enable_shared_from_this<GpuImageResidency> {
     QMutex mutex;
     const KoColorSpace *colorSpace = nullptr;
     std::unique_ptr<KisGpuLayerMirror> projectionMirror;
     QHash<const KisPaintDevice *, std::shared_ptr<KisGpuLayerMirror>> deviceMirrors;
+    std::shared_ptr<KisGpuLayerMirror> cachedBackdropMirror;
+    QVector<BackdropLayerKey> cachedBackdropKey;
+    QByteArray cachedBackdropBg;
+    QSet<uint64_t> cachedBakedBackdropTiles;
     std::weak_ptr<KisGpuStrokeSession> activeSession;
     QRegion validGpuProjectionRegion;
     QRegion dirtyGpuToCpuRegion;
     std::future<void> pendingProjFlush;
+
+    void clearBackdropCache()
+    {
+        cachedBackdropKey.clear();
+        cachedBackdropBg.clear();
+        cachedBakedBackdropTiles.clear();
+        if (cachedBackdropMirror) {
+            cachedBackdropMirror->releaseAllTiles();
+        }
+    }
 
     static bool regionContainsRect(const QRegion &region, const QRect &rect)
     {
@@ -439,6 +474,8 @@ public:
             (*it)->colorSpace = image->colorSpace();
             (*it)->projectionMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
             (*it)->deviceMirrors.clear();
+            (*it)->clearBackdropCache();
+            (*it)->cachedBackdropMirror.reset();
             (*it)->validGpuProjectionRegion = QRegion();
             (*it)->dirtyGpuToCpuRegion = QRegion();
         }
@@ -455,7 +492,15 @@ public:
         if (!image->projection() || image->projection()->defaultPixel().opacityU8() != 0) return false;
 
         const QRect clipped = changeRect & image->bounds();
-        if (clipped.isEmpty() || int64_t(clipped.width()) * int64_t(clipped.height()) < 1048576) return false;
+        if (clipped.isEmpty()) return false;
+        bool hasHotResidency = false;
+        {
+            QMutexLocker l(&reg->mutex);
+            hasHotResidency = reg->images.contains(image);
+        }
+        const int64_t imageArea = int64_t(image->width()) * int64_t(image->height());
+        const int64_t minArea = (hasHotResidency && imageArea >= 1048576) ? 65536 : 1048576;
+        if (int64_t(clipped.width()) * int64_t(clipped.height()) < minArea) return false;
 
         const int cudaFmt = toCudaColorFmt(kisGpuFormatFromColorSpace(image->colorSpace()));
         if (cudaFmt < 0) return false;
@@ -779,6 +824,12 @@ public:
                 if (m) {
                     dropped.append(std::move(m));
                 }
+                for (const BackdropLayerKey &bk : res->cachedBackdropKey) {
+                    if (bk.dev == device || bk.tmDev == device) {
+                        res->clearBackdropCache();
+                        break;
+                    }
+                }
             }
         }
         dropped.clear(); // frees tiles outside res->mutex
@@ -828,6 +879,9 @@ public:
         for (const auto &res : allRes) {
             QMutexLocker rl(&res->mutex);
             if (!res->activeSession.expired()) continue;
+            if (res->cachedBackdropMirror && res->cachedBackdropMirror->residentTileCount() > 0) {
+                res->clearBackdropCache();
+            }
             for (auto it = res->deviceMirrors.constBegin(); it != res->deviceMirrors.constEnd(); ++it) {
                 if (it.value() && it.value()->residentTileCount() > 0) {
                     candidates.append({it.value()->lastUsedStamp(), it.value()});
@@ -1121,7 +1175,10 @@ struct KisGpuStrokeSession::Private {
     std::unique_ptr<KisGpuLayerMirror> indirectMirror;
     std::unique_ptr<KisGpuLayerMirror> maskingBrushMirror;
     int maskingBrushOp = KisCuda::MaskingNone;
-    std::unique_ptr<KisGpuLayerMirror> backdropMirror;                       // level 0
+    std::shared_ptr<KisGpuLayerMirror> backdropMirror;                       // level 0 (shared with GpuImageResidency when cached)
+    QVector<BackdropLayerKey> backdropCacheKey;
+    QByteArray backdropCacheBg;
+    bool usesCachedBackdrop = false;
     std::vector<std::unique_ptr<KisGpuLayerMirror>> groupBackdropMirrors;     // levels 1..N (transparent base)
     KisPaintDeviceSP onionDev;
     std::shared_ptr<KisGpuLayerMirror> onionMirror;
@@ -1154,6 +1211,17 @@ struct KisGpuStrokeSession::Private {
     int smudgeCarryW = 0;
     int smudgeCarryH = 0;
     bool smudgeInitialized = false;
+
+    void persistBakedBackdropTiles()
+    {
+        if (usesCachedBackdrop && imgRes) {
+            QMutexLocker rl(&imgRes->mutex);
+            if (imgRes->cachedBackdropKey == backdropCacheKey &&
+                imgRes->cachedBackdropBg == backdropCacheBg) {
+                imgRes->cachedBakedBackdropTiles = bakedBackdropTiles;
+            }
+        }
+    }
 
     ~Private()
     {
@@ -2369,7 +2437,59 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
         d->maskingBrushOp = mapMaskingBrushOp(maskingCompositeOp);
     }
     if (!belowByLevel[0].isEmpty()) {
-        d->backdropMirror = std::make_unique<KisGpuLayerMirror>(image->colorSpace());
+        const bool singleOpaqueBelowShortcut =
+            (belowByLevel.size() == 1 &&
+             belowByLevel[0].size() == 1 &&
+             belowByLevel[0][0].blendMode == KisCuda::BlendOver &&
+             belowByLevel[0][0].opacity >= 0.9999f &&
+             belowByLevel[0][0].channelMask == KisCuda::CHANNEL_MASK_ALL &&
+             !belowByLevel[0][0].transMaskDev &&
+             image->projection()->defaultPixel().opacityU8() == 0);
+
+        if (belowByLevel.size() == 1 && !singleOpaqueBelowShortcut) {
+            QVector<BackdropLayerKey> key;
+            key.reserve(belowByLevel[0].size());
+            for (const LayerStackEntry &bl : belowByLevel[0]) {
+                BackdropLayerKey k;
+                k.dev = bl.device.data();
+                k.seqNo = bl.device ? bl.device->sequenceNumber() : 0;
+                k.offX = bl.device ? bl.device->x() : 0;
+                k.offY = bl.device ? bl.device->y() : 0;
+                k.tmDev = bl.transMaskDev.data();
+                k.tmSeqNo = bl.transMaskDev ? bl.transMaskDev->sequenceNumber() : 0;
+                k.tmOffX = bl.transMaskDev ? bl.transMaskDev->x() : 0;
+                k.tmOffY = bl.transMaskDev ? bl.transMaskDev->y() : 0;
+                k.blendMode = int(bl.blendMode);
+                k.opacity = bl.opacity;
+                k.channelMask = bl.channelMask;
+                key.append(k);
+            }
+            const QByteArray bgBytes(reinterpret_cast<const char *>(image->projection()->defaultPixel().data()),
+                                     int(image->colorSpace()->pixelSize()));
+            QMutexLocker rl(&imgRes->mutex);
+            if (imgRes->cachedBackdropMirror &&
+                imgRes->cachedBackdropMirror->format() == gpuFmt &&
+                imgRes->cachedBackdropKey == key &&
+                imgRes->cachedBackdropBg == bgBytes) {
+                d->backdropMirror = imgRes->cachedBackdropMirror;
+                d->bakedBackdropTiles = imgRes->cachedBakedBackdropTiles;
+            } else {
+                if (!imgRes->cachedBackdropMirror || imgRes->cachedBackdropMirror->format() != gpuFmt) {
+                    imgRes->cachedBackdropMirror = std::make_shared<KisGpuLayerMirror>(image->colorSpace());
+                } else {
+                    imgRes->cachedBackdropMirror->releaseAllTiles();
+                }
+                imgRes->cachedBackdropKey = key;
+                imgRes->cachedBackdropBg = bgBytes;
+                imgRes->cachedBakedBackdropTiles.clear();
+                d->backdropMirror = imgRes->cachedBackdropMirror;
+            }
+            d->backdropCacheKey = std::move(key);
+            d->backdropCacheBg = bgBytes;
+            d->usesCachedBackdrop = true;
+        } else {
+            d->backdropMirror = std::make_shared<KisGpuLayerMirror>(image->colorSpace());
+        }
     }
     for (int l = 1; l < belowByLevel.size(); ++l) {
         d->groupBackdropMirrors.push_back(std::make_unique<KisGpuLayerMirror>(image->colorSpace()));
@@ -2911,6 +3031,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     if (dirty.isEmpty()) {
         m_d->active = false;
         unregisterSession();
+        m_d->persistBakedBackdropTiles();
         if (m_d->indirectMirror) {
             m_d->indirectMirror->releaseAllTiles();
         }
@@ -2934,7 +3055,10 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         const int r1 = KisGpuLayerMirror::pixelToMacroCoord(dirty.bottom());
 
         QVector<KisCuda::GpuCommitIndirectJob> jobs;
-        jobs.reserve((c1 - c0 + 1) * (r1 - r0 + 1));
+        QVector<QPair<int, int>> dirtyCoords;
+        const int maxTiles = (c1 - c0 + 1) * (r1 - r0 + 1);
+        jobs.reserve(maxTiles);
+        dirtyCoords.reserve(maxTiles);
         for (int r = r0; r <= r1; ++r) {
             for (int c = c0; c <= c1; ++c) {
                 uint8_t *ind = m_d->indirectMirror->tileDevicePtr(c, r);
@@ -2946,6 +3070,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
                     j.maskingBrushTile = m_d->maskingBrushMirror ? m_d->maskingBrushMirror->tileDevicePtr(c, r) : nullptr;
                     j.selectionTile = m_d->selectionMirror ? m_d->selectionMirror->tileDevicePtr(c, r) : nullptr;
                     jobs.append(j);
+                    dirtyCoords.append({c, r});
                 }
             }
         }
@@ -2957,7 +3082,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
                 reinterpret_cast<const KisCuda::GpuCommitIndirectJob *>(d_jobs),
                 jobs.size(), m_d->cudaColorFmt, m_d->strokeBlendMode, m_d->strokeOpacity, m_d->strokeChannelMask,
                 m_d->maskingBrushOp, st);
-            m_d->activeMirror->markGpuDirty(dirty);
+            m_d->activeMirror->markTilesGpuDirty(dirtyCoords);
         }
 
         std::unique_ptr<KisTransaction> layerTrans;
@@ -3006,6 +3131,7 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         // so Krita's Layer Style projection plane (whose Blur & Dilate run on CUDA) renders the style safely.
         m_d->active = false;
         unregisterSession();
+        m_d->persistBakedBackdropTiles();
         {
             QMutexLocker rl(&m_d->imgRes->mutex);
             m_d->imgRes->validGpuProjectionRegion = QRegion();
@@ -3040,6 +3166,11 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
     {
         QMutexLocker rl(&m_d->imgRes->mutex);
         m_d->imgRes->dirtyGpuToCpuRegion -= dirty;
+        if (m_d->usesCachedBackdrop &&
+            m_d->imgRes->cachedBackdropKey == m_d->backdropCacheKey &&
+            m_d->imgRes->cachedBackdropBg == m_d->backdropCacheBg) {
+            m_d->imgRes->cachedBakedBackdropTiles = m_d->bakedBackdropTiles;
+        }
     }
 
     GpuSessionRegistry::instance()->enforceVramBudget();
@@ -3077,6 +3208,7 @@ void KisGpuStrokeSession::cancelStroke()
         m_d->maskingBrushMirror->releaseAllTiles();
     }
     if (m_d->imgRes) {
+        m_d->persistBakedBackdropTiles();
         QMutexLocker rl(&m_d->imgRes->mutex);
         m_d->imgRes->validGpuProjectionRegion = QRegion();
         m_d->imgRes->dirtyGpuToCpuRegion = QRegion();

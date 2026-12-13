@@ -68,22 +68,24 @@ void parallelWriteBytes(KisPaintDeviceSP dev, const uint8_t *src, const QRect &r
     const int w = rect.width();
     const int h = rect.height();
     if (w <= 0 || h <= 0) return;
-    if (h < 256 || int64_t(w) * int64_t(h) < 262144) {
+    if (h < 128 || int64_t(w) * int64_t(h) < 131072) {
         dev->writeBytes(src, rect.x(), rect.y(), w, h);
         return;
     }
-    // Align strips to 64px tile rows so concurrent threads touch strictly disjoint tiles
+    // Align strips to 64px tile rows (accounting for device offset) so concurrent
+    // KisRandomAccessorNG writers touch strictly disjoint 64x64 tiles without
+    // serializing on KisTiledDataManager::m_lock (which writeBytes() locks exclusively).
     const size_t rowBytes = size_t(w) * size_t(bpp);
     const int y0 = rect.y();
     const int yEnd = rect.y() + h;
+    const int devY = dev->y();
     const int targetStrip = std::max(64, ((h + 15) / 16 + 63) & ~63);
     QVector<StripJob> strips;
     int curY = y0;
     while (curY < yEnd) {
         int nextY = curY + targetStrip;
-        // Snap nextY up to a 64px tile boundary
         if (nextY < yEnd) {
-            const int rem = ((nextY % 64) + 64) % 64;
+            const int rem = (((nextY - devY) % 64) + 64) % 64;
             if (rem != 0) nextY += (64 - rem);
             if (nextY > yEnd) nextY = yEnd;
         } else {
@@ -94,8 +96,34 @@ void parallelWriteBytes(KisPaintDeviceSP dev, const uint8_t *src, const QRect &r
     }
     const int rx = rect.x();
     KisPaintDevice *rawDev = dev.data();
-    QtConcurrent::blockingMap(strips, [rawDev, src, rx, w](const StripJob &s) {
-        rawDev->writeBytes(src + s.byteOffset, rx, s.y, w, s.h);
+    QtConcurrent::blockingMap(strips, [rawDev, src, rx, w, bpp, rowBytes](const StripJob &s) {
+        KisRandomAccessorSP acc = rawDev->createRandomAccessorNG();
+        const uint8_t *stripSrc = src + s.byteOffset;
+        int y = s.y;
+        int rowsLeft = s.h;
+        while (rowsLeft > 0) {
+            acc->moveTo(rx, y);
+            const int numRows = std::min(rowsLeft, acc->numContiguousRows(y));
+            int x = rx;
+            int colsLeft = w;
+            while (colsLeft > 0) {
+                acc->moveTo(x, y);
+                const int numCols = std::min(colsLeft, acc->numContiguousColumns(x));
+                const int dstStride = acc->rowStride(x, y);
+                uint8_t *dstPtr = acc->rawData();
+                const uint8_t *srcPtr = stripSrc + size_t(y - s.y) * rowBytes + size_t(x - rx) * size_t(bpp);
+                const size_t copyBytes = size_t(numCols) * size_t(bpp);
+                for (int row = 0; row < numRows; ++row) {
+                    std::memcpy(dstPtr + size_t(row) * size_t(dstStride),
+                                srcPtr + size_t(row) * rowBytes,
+                                copyBytes);
+                }
+                x += numCols;
+                colsLeft -= numCols;
+            }
+            y += numRows;
+            rowsLeft -= numRows;
+        }
     });
 }
 
@@ -613,7 +641,7 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     // Fast path for heavy thumbnail downscales (e.g. 4399x4730 -> 240x258):
     // sample only the few needed source pixels directly in parallel on CPU without
     // acquiring s_opsMutex, reading 167 MB, or allocating 333-670 MB of GPU cudaArray VRAM!
-    if (!allowCache && dstPixels <= 262144 && srcPixels >= dstPixels * 8 && cudaFmt != KisCuda::FmtRGBA16F) {
+    if (!allowCache && dstPixels <= 262144 && srcPixels >= dstPixels * 4 && cudaFmt != KisCuda::FmtRGBA16F) {
         fastCpuSparseDownscaleTransform(srcDevice, dstDevice, dstBounds, p, bpp);
         if (prof) {
             KisGpuProfiler::log("TRANSFORM_CPU_THUMB src=%dx%d dst=%dx%d ms=%.2fms",
@@ -2012,36 +2040,131 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
             quint16 warm[4];
             srcCs->toLabA16(refPixel, reinterpret_cast<quint8 *>(warm), 1);
         }
-        QVector<int> rows(h);
-        for (int y = 0; y < h; ++y) rows[y] = y;
-        QtConcurrent::blockingMap(rows, [&](int y) {
-            quint8 *r = raw + size_t(y) * size_t(w) * size_t(ps);
-            quint16 *labRow = lab + size_t(y) * size_t(w) * 4;
-            srcCs->copyOpacityU8(r, opac + size_t(y) * size_t(w), w);
-            // Convert run heads only (flat art is long runs of one colour),
-            // then expand: the same LCMS transform per distinct pixel, so
-            // the result is identical to converting every pixel.
-            std::vector<int> heads;
-            heads.reserve(64);
-            for (int x = 0; x < w; ++x) {
-                if (x == 0 || std::memcmp(r + size_t(x) * size_t(ps), r + size_t(x - 1) * size_t(ps), size_t(ps)) != 0) {
-                    heads.push_back(x);
+        // Batch rows into ~64 strips so each worker reuses scratch vectors and (for 4-byte
+        // formats like BGRA8/RGBA8) an L2-resident exact pixel->LabA16 cache backed by LCMS.
+        // Every converted pixel still comes from srcCs->toLabA16 (byte-for-byte identical).
+        struct RowStrip { int y0; int y1; };
+        const int stripH = std::max(16, (h + 63) / 64);
+        QVector<RowStrip> rowStrips;
+        rowStrips.reserve((h + stripH - 1) / stripH);
+        for (int y = 0; y < h; y += stripH) {
+            rowStrips.append({y, std::min(h, y + stripH)});
+        }
+        QtConcurrent::blockingMap(rowStrips, [&](const RowStrip &stRange) {
+            if (ps == 4) {
+                static constexpr uint32_t kCacheSize = 4096;
+                static constexpr uint32_t kCacheMask = kCacheSize - 1;
+                std::vector<uint32_t> cKey(kCacheSize, 0);
+                std::vector<uint64_t> cVal(kCacheSize, 0);
+                std::vector<uint8_t> cValid(kCacheSize, 0);
+                std::vector<uint32_t> missPx;
+                std::vector<int> missX;
+                std::vector<uint64_t> missLab;
+                missPx.reserve(256);
+                missX.reserve(256);
+                missLab.reserve(256);
+
+                for (int y = stRange.y0; y < stRange.y1; ++y) {
+                    quint8 *rawRow = raw + size_t(y) * size_t(w) * 4;
+                    const uint32_t *r32 = reinterpret_cast<const uint32_t *>(rawRow);
+                    uint64_t *lab64 = reinterpret_cast<uint64_t *>(lab + size_t(y) * size_t(w) * 4);
+                    srcCs->copyOpacityU8(rawRow, opac + size_t(y) * size_t(w), w);
+
+                    missPx.clear();
+                    missX.clear();
+                    uint32_t prevPx = 0;
+                    uint64_t prevLab = 0;
+                    bool prevResolved = false;
+
+                    auto flushMisses = [&]() {
+                        const size_t n = missPx.size();
+                        if (n == 0) return;
+                        missLab.resize(n);
+                        srcCs->toLabA16(reinterpret_cast<const quint8 *>(missPx.data()),
+                                        reinterpret_cast<quint8 *>(missLab.data()),
+                                        quint32(n));
+                        for (size_t i = 0; i < n; ++i) {
+                            const uint32_t px = missPx[i];
+                            const uint64_t lv = missLab[i];
+                            const uint32_t slot = ((px * 2654435761u) >> 20) & kCacheMask;
+                            cKey[slot] = px;
+                            cVal[slot] = lv;
+                            cValid[slot] = 1;
+                            const int mx = missX[i];
+                            // Fill this pixel and any immediately following run of identical pixels
+                            int rx = mx;
+                            while (rx < w && r32[rx] == px) {
+                                lab64[rx] = lv;
+                                ++rx;
+                                if (i + 1 < n && rx == missX[i + 1]) break;
+                            }
+                        }
+                        missPx.clear();
+                        missX.clear();
+                    };
+
+                    for (int x = 0; x < w; ++x) {
+                        const uint32_t px = r32[x];
+                        if (x > 0 && px == prevPx) {
+                            if (prevResolved) {
+                                lab64[x] = prevLab;
+                            }
+                            continue;
+                        }
+                        prevPx = px;
+                        const uint32_t slot = ((px * 2654435761u) >> 20) & kCacheMask;
+                        if (cValid[slot] && cKey[slot] == px) {
+                            prevLab = cVal[slot];
+                            lab64[x] = prevLab;
+                            prevResolved = true;
+                        } else {
+                            missPx.push_back(px);
+                            missX.push_back(x);
+                            prevResolved = false;
+                            if (missPx.size() >= 1024) {
+                                flushMisses();
+                                const uint32_t s2 = ((px * 2654435761u) >> 20) & kCacheMask;
+                                if (cValid[s2] && cKey[s2] == px) {
+                                    prevLab = cVal[s2];
+                                    prevResolved = true;
+                                }
+                            }
+                        }
+                    }
+                    flushMisses();
                 }
-            }
-            if (int(heads.size()) * 2 > w) {         // busy row: convert directly
-                srcCs->toLabA16(r, reinterpret_cast<quint8 *>(labRow), quint32(w));
                 return;
             }
-            std::vector<quint8> headPx(heads.size() * size_t(ps));
-            std::vector<quint16> headLab(heads.size() * 4);
-            for (size_t k = 0; k < heads.size(); ++k) {
-                std::memcpy(headPx.data() + k * size_t(ps), r + size_t(heads[k]) * size_t(ps), size_t(ps));
-            }
-            srcCs->toLabA16(headPx.data(), reinterpret_cast<quint8 *>(headLab.data()), quint32(heads.size()));
-            size_t k = 0;
-            for (int x = 0; x < w; ++x) {
-                if (k + 1 < heads.size() && heads[k + 1] == x) ++k;
-                std::memcpy(labRow + size_t(x) * 4, headLab.data() + k * 4, 4 * sizeof(quint16));
+
+            std::vector<int> heads;
+            std::vector<quint8> headPx;
+            std::vector<quint16> headLab;
+            heads.reserve(256);
+            for (int y = stRange.y0; y < stRange.y1; ++y) {
+                quint8 *r = raw + size_t(y) * size_t(w) * size_t(ps);
+                quint16 *labRow = lab + size_t(y) * size_t(w) * 4;
+                srcCs->copyOpacityU8(r, opac + size_t(y) * size_t(w), w);
+                heads.clear();
+                for (int x = 0; x < w; ++x) {
+                    if (x == 0 || std::memcmp(r + size_t(x) * size_t(ps), r + size_t(x - 1) * size_t(ps), size_t(ps)) != 0) {
+                        heads.push_back(x);
+                    }
+                }
+                if (int(heads.size()) * 2 > w) {         // busy row: convert directly
+                    srcCs->toLabA16(r, reinterpret_cast<quint8 *>(labRow), quint32(w));
+                    continue;
+                }
+                headPx.resize(heads.size() * size_t(ps));
+                headLab.resize(heads.size() * 4);
+                for (size_t k = 0; k < heads.size(); ++k) {
+                    std::memcpy(headPx.data() + k * size_t(ps), r + size_t(heads[k]) * size_t(ps), size_t(ps));
+                }
+                srcCs->toLabA16(headPx.data(), reinterpret_cast<quint8 *>(headLab.data()), quint32(heads.size()));
+                size_t k = 0;
+                for (int x = 0; x < w; ++x) {
+                    if (k + 1 < heads.size() && heads[k + 1] == x) ++k;
+                    std::memcpy(labRow + size_t(x) * 4, headLab.data() + k * 4, 4 * sizeof(quint16));
+                }
             }
         });
         const double tConv = tStage.nsecsElapsed() * 1e-6;
@@ -2116,31 +2239,32 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
     const int ew = fillExt.width();
     const int eh = fillExt.height();
     const size_t extPixels = size_t(ew) * size_t(eh);
-    std::vector<quint8> extMask(extPixels);
-    cudaMemcpy2DAsync(extMask.data(), size_t(ew), d_outMask + size_t(ey) * size_t(w) + size_t(ex), size_t(w),
-                      size_t(ew), size_t(eh), cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
 
     if (dstFillDevice && fillRgba4) {
-        uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufB, pool->capB, extPixels * size_t(dstBpp)));
-        uint8_t *d_extMask = reinterpret_cast<uint8_t *>(GpuScratchPool::instance()->ensureRaw(extPixels));
-        if (!d_dst || !d_extMask) return false;
-        std::vector<quint8> dstHost(extPixels * size_t(dstBpp));
-        parallelReadBytes(dstFillDevice, dstHost.data(), fillExt, dstBpp);
-        cudaMemcpyAsync(d_dst, dstHost.data(), dstHost.size(), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync(d_extMask, extMask.data(), extPixels, cudaMemcpyHostToDevice, st);
-        KisCuda::launchFloodFillCompositeColor(d_dst, d_extMask, int(extPixels), dstCudaFmt,
-                                               fillRgba4, opacity, copyMode ? 1 : 0, st, channelMask);
-        cudaMemcpyAsync(dstHost.data(), d_dst, dstHost.size(), cudaMemcpyDeviceToHost, st);
+        const size_t dstBytes = extPixels * size_t(dstBpp);
+        uint8_t *d_dst = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->bufB, pool->capB, dstBytes));
+        uint8_t *dstHost = pool->ensureHost(dstBytes);
+        if (!d_dst || !dstHost) return false;
+        parallelReadBytes(dstFillDevice, dstHost, fillExt, dstBpp);
+        cudaMemcpyAsync(d_dst, dstHost, dstBytes, cudaMemcpyHostToDevice, st);
+        // Composite directly from d_outMask on GPU — avoids D2H + H2D round-trip of extMask
+        KisCuda::launchFloodFillCompositeColor2D(d_dst, d_outMask, w, ex, ey, ew, eh, dstCudaFmt,
+                                                 fillRgba4, opacity, copyMode ? 1 : 0, st, channelMask);
+        cudaMemcpyAsync(dstHost, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
-        parallelWriteBytes(dstFillDevice, dstHost.data(), fillExt, dstBpp);
+        parallelWriteBytes(dstFillDevice, dstHost, fillExt, dstBpp);
     }
 
     if (outSelection) {
         // Like the CPU scanline: only reached pixels are written, the rest of
         // the selection is left as it was.
+        uint8_t *extMask = pool->ensureHost(extPixels);
+        if (!extMask) return false;
+        cudaMemcpy2DAsync(extMask, size_t(ew), d_outMask + size_t(ey) * size_t(w) + size_t(ex), size_t(w),
+                          size_t(ew), size_t(eh), cudaMemcpyDeviceToHost, st);
         std::vector<quint8> cur(extPixels);
-        outSelection->readBytes(cur.data(), fillExt);
+        parallelReadBytes(outSelection, cur.data(), fillExt, 1);
+        cudaStreamSynchronize(st);
         for (size_t k = 0; k < extPixels; ++k) {
             if (extMask[k]) cur[k] = extMask[k];
         }
