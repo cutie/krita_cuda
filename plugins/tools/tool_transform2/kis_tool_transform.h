@@ -17,6 +17,7 @@
 #include <QPointF>
 #include <QVector2D>
 #include <QVector3D>
+#include <QElapsedTimer>
 #include <QButtonGroup>
 #include <QPointer>
 
@@ -322,6 +323,7 @@ private:
     QPainterPath m_cursorOutline;
 
     KisAsynchronousStrokeUpdateHelper m_asyncUpdateHelper;
+    QElapsedTimer m_optionWidgetUpdateTimer;
 
 private Q_SLOTS:
     void slotTrackerChangedConfig(KisToolChangesTrackerDataSP status);

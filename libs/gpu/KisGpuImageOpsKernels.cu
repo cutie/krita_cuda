@@ -110,14 +110,60 @@ __device__ __forceinline__ void storeRawPx<FmtAlpha8Op>(uint8_t *buf, int idx, f
 template<int FMT>
 __global__ void projectiveTransformKernel(cudaTextureObject_t srcPremulTex,
                                           uint8_t *dst,
-                                          ProjectiveTransformParams p)
+                                          ProjectiveTransformParams p,
+                                          uint8_t *activeTiles,
+                                          int tileCols)
 {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
-    if (lx >= p.dstW || ly >= p.dstH) return;
+    const bool inBounds = (lx < p.dstW && ly < p.dstH);
 
-    const float dx = float(p.dstOriginX + lx) + 0.5f;
-    const float dy = float(p.dstOriginY + ly) + 0.5f;
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (inBounds) {
+        const float dx = float(p.dstOriginX + lx) + 0.5f;
+        const float dy = float(p.dstOriginY + ly) + 0.5f;
+
+        const float w = p.invM[6] * dx + p.invM[7] * dy + p.invM[8];
+        if (fabsf(w) > 1e-7f) {
+            const float invW = 1.0f / w;
+            const float sx = (p.invM[0] * dx + p.invM[1] * dy + p.invM[2]) * invW - float(p.srcOriginX);
+            const float sy = (p.invM[3] * dx + p.invM[4] * dy + p.invM[5]) * invW - float(p.srcOriginY);
+            if (sx >= 0.0f && sy >= 0.0f && sx < float(p.srcW) && sy < float(p.srcH)) {
+                const float u = p.nearestNeighbor ? (floorf(sx) + 0.5f) : sx;
+                const float v = p.nearestNeighbor ? (floorf(sy) + 0.5f) : sy;
+                const float4 pm = tex2D<float4>(srcPremulTex, u, v);
+                if (pm.w > 1e-6f) {
+                    const float invA = 1.0f / pm.w;
+                    out = make_float4(pm.x * invA, pm.y * invA, pm.z * invA, pm.w);
+                }
+            }
+        }
+        storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+    }
+
+    if (activeTiles) {
+        const bool nonZero = inBounds && (out.w > 0.0f);
+        if (__syncthreads_or(nonZero)) {
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                const int tc = (blockIdx.x * 16) >> 6;
+                const int tr = (blockIdx.y * 16) >> 6;
+                activeTiles[tr * tileCols + tc] = 1;
+            }
+        }
+    }
+}
+
+template<int FMT>
+__global__ void projectiveTransformMacroTilesKernel(cudaTextureObject_t srcPremulTex,
+                                                    const GpuMacroTileTransformJob *jobs,
+                                                    ProjectiveTransformParams p)
+{
+    const GpuMacroTileTransformJob &job = jobs[blockIdx.z];
+    const int tx = blockIdx.x * 16 + threadIdx.x;
+    const int ty = blockIdx.y * 16 + threadIdx.y;
+
+    const float dx = float(job.originX + tx) + 0.5f;
+    const float dy = float(job.originY + ty) + 0.5f;
 
     const float w = p.invM[6] * dx + p.invM[7] * dy + p.invM[8];
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -136,7 +182,7 @@ __global__ void projectiveTransformKernel(cudaTextureObject_t srcPremulTex,
             }
         }
     }
-    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+    storeRawPx<FMT>(job.dstTile, ty * 256 + tx, out);
 }
 
 template<int FMT>
@@ -709,14 +755,56 @@ __device__ __forceinline__ void evalMlsWarpDev(float vx, float vy, const GpuWarp
 template<int FMT>
 __global__ void warpTransformKernel(cudaTextureObject_t srcPremulTex,
                                     uint8_t *dst,
-                                    GpuWarpParams p)
+                                    GpuWarpParams p,
+                                    uint8_t *activeTiles,
+                                    int tileCols)
 {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
-    if (lx >= p.dstW || ly >= p.dstH) return;
+    const bool inBounds = (lx < p.dstW && ly < p.dstH);
 
-    const float dx = float(p.dstOriginX + lx) + 0.5f;
-    const float dy = float(p.dstOriginY + ly) + 0.5f;
+    float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (inBounds) {
+        const float dx = float(p.dstOriginX + lx) + 0.5f;
+        const float dy = float(p.dstOriginY + ly) + 0.5f;
+        float sxWorld, syWorld;
+        evalMlsWarpDev(dx, dy, p, sxWorld, syWorld);
+
+        const float sx = sxWorld - float(p.srcOriginX);
+        const float sy = syWorld - float(p.srcOriginY);
+        if (sx >= 0.0f && sy >= 0.0f && sx < float(p.srcW) && sy < float(p.srcH)) {
+            const float4 pm = tex2D<float4>(srcPremulTex, sx, sy);
+            if (pm.w > 1e-6f) {
+                const float invA = 1.0f / pm.w;
+                out = make_float4(pm.x * invA, pm.y * invA, pm.z * invA, pm.w);
+            }
+        }
+        storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+    }
+
+    if (activeTiles) {
+        const bool nonZero = inBounds && (out.w > 0.0f);
+        if (__syncthreads_or(nonZero)) {
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                const int tc = (blockIdx.x * 16) >> 6;
+                const int tr = (blockIdx.y * 16) >> 6;
+                activeTiles[tr * tileCols + tc] = 1;
+            }
+        }
+    }
+}
+
+template<int FMT>
+__global__ void warpTransformMacroTilesKernel(cudaTextureObject_t srcPremulTex,
+                                              const GpuMacroTileTransformJob *jobs,
+                                              GpuWarpParams p)
+{
+    const GpuMacroTileTransformJob &job = jobs[blockIdx.z];
+    const int tx = blockIdx.x * 16 + threadIdx.x;
+    const int ty = blockIdx.y * 16 + threadIdx.y;
+
+    const float dx = float(job.originX + tx) + 0.5f;
+    const float dy = float(job.originY + ty) + 0.5f;
     float sxWorld, syWorld;
     evalMlsWarpDev(dx, dy, p, sxWorld, syWorld);
 
@@ -730,7 +818,7 @@ __global__ void warpTransformKernel(cudaTextureObject_t srcPremulTex,
             out = make_float4(pm.x * invA, pm.y * invA, pm.z * invA, pm.w);
         }
     }
-    storeRawPx<FMT>(dst, ly * p.dstW + lx, out);
+    storeRawPx<FMT>(job.dstTile, ty * 256 + tx, out);
 }
 
 __global__ void convolution2DKernel(const float4 *src,
@@ -1973,17 +2061,42 @@ __global__ void floodFillCompositeColor2DKernel(uint8_t *dst,
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
                                uint8_t *d_dst,
                                const ProjectiveTransformParams &params,
-                               cudaStream_t stream)
+                               cudaStream_t stream,
+                               uint8_t *d_activeTiles,
+                               int tileCols)
 {
     if (params.dstW <= 0 || params.dstH <= 0) return;
+    if (d_activeTiles && tileCols > 0) {
+        const int tileRows = (params.dstH + 63) / 64;
+        cudaMemsetAsync(d_activeTiles, 0, size_t(tileCols) * size_t(tileRows), stream);
+    }
     const dim3 block(16, 16, 1);
     const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
     switch (params.colorFmt) {
-    case FmtBGRA8:   projectiveTransformKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtBGRA16:  projectiveTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtRGBA16F: projectiveTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtRGBA32F: projectiveTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtAlpha8Op: projectiveTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtBGRA8:    projectiveTransformKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtBGRA16:   projectiveTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtRGBA16F:  projectiveTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtRGBA32F:  projectiveTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtAlpha8Op: projectiveTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    default: break;
+    }
+}
+
+void launchProjectiveTransformMacroTiles(cudaTextureObject_t srcPremulTex,
+                                         const GpuMacroTileTransformJob *d_jobs,
+                                         int numJobs,
+                                         const ProjectiveTransformParams &params,
+                                         cudaStream_t stream)
+{
+    if (numJobs <= 0 || !d_jobs) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid(16, 16, numJobs); // 16x16 blocks of 16x16 = 256x256 macro-tile
+    switch (params.colorFmt) {
+    case FmtBGRA8:    projectiveTransformMacroTilesKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtBGRA16:   projectiveTransformMacroTilesKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtRGBA16F:  projectiveTransformMacroTilesKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtRGBA32F:  projectiveTransformMacroTilesKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtAlpha8Op: projectiveTransformMacroTilesKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
     default: break;
     }
 }
@@ -2124,17 +2237,42 @@ void launchChannelLutFilter(uint8_t *d_pixels,
 void launchWarpTransform(cudaTextureObject_t srcPremulTex,
                          uint8_t *d_dst,
                          const GpuWarpParams &params,
-                         cudaStream_t stream)
+                         cudaStream_t stream,
+                         uint8_t *d_activeTiles,
+                         int tileCols)
 {
     if (params.dstW <= 0 || params.dstH <= 0 || params.numPoints <= 0) return;
+    if (d_activeTiles && tileCols > 0) {
+        const int tileRows = (params.dstH + 63) / 64;
+        cudaMemsetAsync(d_activeTiles, 0, size_t(tileCols) * size_t(tileRows), stream);
+    }
     const dim3 block(16, 16, 1);
     const dim3 grid((params.dstW + 15) / 16, (params.dstH + 15) / 16, 1);
     switch (params.colorFmt) {
-    case FmtBGRA8:    warpTransformKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtBGRA16:   warpTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtRGBA16F:  warpTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtRGBA32F:  warpTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
-    case FmtAlpha8Op: warpTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params); break;
+    case FmtBGRA8:    warpTransformKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtBGRA16:   warpTransformKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtRGBA16F:  warpTransformKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtRGBA32F:  warpTransformKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    case FmtAlpha8Op: warpTransformKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_dst, params, d_activeTiles, tileCols); break;
+    default: break;
+    }
+}
+
+void launchWarpTransformMacroTiles(cudaTextureObject_t srcPremulTex,
+                                   const GpuMacroTileTransformJob *d_jobs,
+                                   int numJobs,
+                                   const GpuWarpParams &params,
+                                   cudaStream_t stream)
+{
+    if (numJobs <= 0 || !d_jobs || params.numPoints <= 0) return;
+    const dim3 block(16, 16, 1);
+    const dim3 grid(16, 16, numJobs);
+    switch (params.colorFmt) {
+    case FmtBGRA8:    warpTransformMacroTilesKernel<FmtBGRA8><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtBGRA16:   warpTransformMacroTilesKernel<FmtBGRA16><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtRGBA16F:  warpTransformMacroTilesKernel<FmtRGBA16F><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtRGBA32F:  warpTransformMacroTilesKernel<FmtRGBA32F><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
+    case FmtAlpha8Op: warpTransformMacroTilesKernel<FmtAlpha8Op><<<grid, block, 0, stream>>>(srcPremulTex, d_jobs, params); break;
     default: break;
     }
 }

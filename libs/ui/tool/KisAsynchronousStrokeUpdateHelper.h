@@ -82,6 +82,7 @@ public:
     bool isActive() const;
 
     void setCustomUpdateDataFactory(UpdateDataFactory factory);
+    void setUpdateInterval(int msec);
 
 private Q_SLOTS:
     void slotAsyncUpdateCame(bool forceUpdate = false);

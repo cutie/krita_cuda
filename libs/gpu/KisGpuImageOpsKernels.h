@@ -31,10 +31,24 @@ struct ProjectiveTransformParams {
     float invM[9];
 };
 
+struct GpuMacroTileTransformJob {
+    uint8_t *dstTile;
+    int originX;
+    int originY;
+};
+
 void launchProjectiveTransform(cudaTextureObject_t srcPremulTex,
                                uint8_t *d_dst,
                                const ProjectiveTransformParams &params,
-                               cudaStream_t stream);
+                               cudaStream_t stream,
+                               uint8_t *d_activeTiles = nullptr,
+                               int tileCols = 0);
+
+void launchProjectiveTransformMacroTiles(cudaTextureObject_t srcPremulTex,
+                                         const GpuMacroTileTransformJob *d_jobs,
+                                         int numJobs,
+                                         const ProjectiveTransformParams &params,
+                                         cudaStream_t stream);
 
 void launchProjectiveTransformRaw(const uint8_t *d_srcRaw,
                                   uint8_t *d_dst,
@@ -145,7 +159,15 @@ struct GpuWarpParams {
 void launchWarpTransform(cudaTextureObject_t srcPremulTex,
                          uint8_t *d_dst,
                          const GpuWarpParams &params,
-                         cudaStream_t stream);
+                         cudaStream_t stream,
+                         uint8_t *d_activeTiles = nullptr,
+                         int tileCols = 0);
+
+void launchWarpTransformMacroTiles(cudaTextureObject_t srcPremulTex,
+                                   const GpuMacroTileTransformJob *d_jobs,
+                                   int numJobs,
+                                   const GpuWarpParams &params,
+                                   cudaStream_t stream);
 
 void launchConvolution2D(const float4 *d_srcPremul,
                          float4 *d_dstPremul,

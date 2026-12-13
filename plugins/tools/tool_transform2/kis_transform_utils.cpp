@@ -614,6 +614,16 @@ void KisTransformUtils::transformAndMergeDevice(const ToolTransformArgs &config,
                                                 KisPaintDeviceSP dst,
                                                 KisProcessingVisitor::ProgressHelper *helper)
 {
+    // Fast path: when dst is completely empty (whole-layer transform after clear()),
+    // transform directly into dst — avoids temporary device allocation & single-threaded CPU bitBlt.
+    if (dst && src &&
+        dst->extent().isEmpty() &&
+        dst->x() == src->x() && dst->y() == src->y() &&
+        dst->colorSpace()->opacityU8(dst->defaultPixel().data()) == OPACITY_TRANSPARENT_U8) {
+        KisTransformUtils::transformDevice(config, src, dst, helper);
+        return;
+    }
+
     KoUpdaterPtr mergeUpdater = helper->updater();
 
     KisPaintDeviceSP tmp = new KisPaintDevice(src->colorSpace());

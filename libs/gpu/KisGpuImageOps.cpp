@@ -345,6 +345,20 @@ public:
         }
     }
 
+    bool lookupCachedBounds(KisPaintDeviceSP srcDevice, QRect *outBounds)
+    {
+        if (!srcDevice || !outBounds) return false;
+        QMutexLocker lock(&m_mutex);
+        drainPendingEvictionsLocked();
+        const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
+        auto it = m_entries.find(key);
+        if (it != m_entries.end() && it->seqNo == srcDevice->sequenceNumber() && it->cs == srcDevice->colorSpace()) {
+            *outBounds = it->bounds;
+            return true;
+        }
+        return false;
+    }
+
     cudaTextureObject_t getOrUpload(KisPaintDeviceSP srcDevice, const QRect &srcBounds, int cudaFmt,
                                     bool allowCache = true, cudaArray_t *outUncachedArray = nullptr)
     {
@@ -618,7 +632,43 @@ bool fastCpuSparseDownscaleTransform(KisPaintDeviceSP srcDevice,
     return true;
 }
 
+void sparseParallelWriteBytes(KisPaintDeviceSP dev,
+                              const uint8_t *src,
+                              const QRect &fillExt,
+                              const QRect &boundingRect,
+                              const uint8_t *activeTiles,
+                              int tileCols,
+                              int bpp);
+
 } // namespace
+
+bool KisGpuImageOps::acquireTransformSourceTex(KisPaintDeviceSP srcDevice,
+                                               int cudaFmt,
+                                               QRect *outSrcBounds,
+                                               quint64 *outTexObj)
+{
+    if (outSrcBounds) *outSrcBounds = QRect();
+    if (outTexObj) *outTexObj = 0;
+    if (!srcDevice || !KisCudaContext::instance()->isAvailable()) return false;
+
+    QRect srcBounds;
+    if (!TransformSourceTexCache::instance()->lookupCachedBounds(srcDevice, &srcBounds)) {
+        srcBounds = srcDevice->exactBounds();
+    }
+    if (outSrcBounds) *outSrcBounds = srcBounds;
+    if (srcBounds.isEmpty()) {
+        return true;
+    }
+    if (srcBounds.width() > 16384 || srcBounds.height() > 16384) return false;
+
+    QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
+    cudaTextureObject_t tex = TransformSourceTexCache::instance()->getOrUpload(
+        srcDevice, srcBounds, cudaFmt, /*allowCache=*/true, nullptr);
+    if (!tex) return false;
+    if (outTexObj) *outTexObj = static_cast<quint64>(tex);
+    return true;
+}
 
 bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
                                                KisPaintDeviceSP dstDevice,
@@ -633,7 +683,11 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     const int cudaFmt = toCudaFmt(fmt);
     if (cudaFmt < 0) return false;
 
-    const QRect srcBounds = srcDevice->exactBounds();
+    const bool allowCache = (srcDevice.data() != dstDevice.data());
+    QRect srcBounds;
+    if (!allowCache || !TransformSourceTexCache::instance()->lookupCachedBounds(srcDevice, &srcBounds)) {
+        srcBounds = srcDevice->exactBounds();
+    }
     if (srcBounds.isEmpty()) {
         dstDevice->clear();
         return true;
@@ -676,7 +730,6 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     p.invM[3] = float(inv.m12()); p.invM[4] = float(inv.m22()); p.invM[5] = float(inv.m32());
     p.invM[6] = float(inv.m13()); p.invM[7] = float(inv.m23()); p.invM[8] = float(inv.m33());
 
-    const bool allowCache = (srcDevice.data() != dstDevice.data());
     const int64_t srcPixels = int64_t(srcBounds.width()) * int64_t(srcBounds.height());
     const int64_t dstPixels = int64_t(dstBounds.width()) * int64_t(dstBounds.height());
 
@@ -695,6 +748,7 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
     }
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
@@ -725,16 +779,23 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
             srcDevice, srcBounds, cudaFmt, /*allowCache=*/true, nullptr);
         if (!srcTex) return false;
 
+        const int tileCols = (dstBounds.width() + 63) / 64;
+        const int tileRows = (dstBounds.height() + 63) / 64;
+        const size_t tileBitmapBytes = size_t(tileCols) * size_t(tileRows);
+
         void *d_dst = pool->ensureRaw(dstBytes);
         uint8_t *h_dst = pool->ensureHost(dstBytes);
-        if (!d_dst || !h_dst) return false;
+        uint8_t *d_activeTiles = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->wH, pool->capWH, tileBitmapBytes));
+        if (!d_dst || !h_dst || !d_activeTiles) return false;
 
-        KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st);
+        KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st, d_activeTiles, tileCols);
+        std::vector<uint8_t> h_activeTiles(tileBitmapBytes);
         cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_activeTiles.data(), d_activeTiles, tileBitmapBytes, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
 
         dstDevice->clear();
-        parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
+        sparseParallelWriteBytes(dstDevice, h_dst, dstBounds, dstBounds, h_activeTiles.data(), tileCols, bpp);
     }
 
     if (prof) {
@@ -765,7 +826,10 @@ bool KisGpuImageOps::transformDeviceWarp(KisPaintDeviceSP srcDevice,
     const int cudaFmt = toCudaFmt(fmt);
     if (cudaFmt < 0) return false;
 
-    const QRect srcBounds = srcDevice->exactBounds();
+    QRect srcBounds;
+    if (srcDevice.data() == dstDevice.data() || !TransformSourceTexCache::instance()->lookupCachedBounds(srcDevice, &srcBounds)) {
+        srcBounds = srcDevice->exactBounds();
+    }
     if (srcBounds.isEmpty()) {
         dstDevice->clear();
         return true;
@@ -799,18 +863,25 @@ bool KisGpuImageOps::transformDeviceWarp(KisPaintDeviceSP srcDevice,
     if (prof) tOp.start();
 
     QMutexLocker opsLock(&s_opsMutex);
+    drainPendingFloodEvictsLocked();
     cudaTextureObject_t srcTex = TransformSourceTexCache::instance()->getOrUpload(srcDevice, srcBounds, cudaFmt);
     if (!srcTex) return false;
 
     KisCudaContext *ctx = KisCudaContext::instance();
     cudaSetDevice(ctx->primaryDevice());
-    cudaStream_t st = GpuScratchPool::instance()->stream();
+    GpuScratchPool *pool = GpuScratchPool::instance();
+    cudaStream_t st = pool->stream();
 
     const int bpp = kisGpuBytesPerPixel(fmt);
     const size_t dstBytes = size_t(dstBounds.width()) * size_t(dstBounds.height()) * size_t(bpp);
-    void *d_dst = GpuScratchPool::instance()->ensureRaw(dstBytes);
-    uint8_t *h_dst = GpuScratchPool::instance()->ensureHost(dstBytes);
-    if (!d_dst || !h_dst) return false;
+    const int tileCols = (dstBounds.width() + 63) / 64;
+    const int tileRows = (dstBounds.height() + 63) / 64;
+    const size_t tileBitmapBytes = size_t(tileCols) * size_t(tileRows);
+
+    void *d_dst = pool->ensureRaw(dstBytes);
+    uint8_t *h_dst = pool->ensureHost(dstBytes);
+    uint8_t *d_activeTiles = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->wH, pool->capWH, tileBitmapBytes));
+    if (!d_dst || !h_dst || !d_activeTiles) return false;
 
     KisCuda::GpuWarpParams p{};
     p.colorFmt = cudaFmt;
@@ -832,12 +903,14 @@ bool KisGpuImageOps::transformDeviceWarp(KisPaintDeviceSP srcDevice,
         p.srcPtsY[i] = float(origPoints[i].y());
     }
 
-    KisCuda::launchWarpTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st);
+    KisCuda::launchWarpTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st, d_activeTiles, tileCols);
+    std::vector<uint8_t> h_activeTiles(tileBitmapBytes);
     cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
+    cudaMemcpyAsync(h_activeTiles.data(), d_activeTiles, tileBitmapBytes, cudaMemcpyDeviceToHost, st);
     cudaStreamSynchronize(st);
 
     dstDevice->clear();
-    parallelWriteBytes(dstDevice, h_dst, dstBounds, bpp);
+    sparseParallelWriteBytes(dstDevice, h_dst, dstBounds, dstBounds, h_activeTiles.data(), tileCols, bpp);
 
     if (prof) {
         KisGpuProfiler::log("WARP_GPU type=%d pts=%d dst=%dx%d ms=%.2fms",

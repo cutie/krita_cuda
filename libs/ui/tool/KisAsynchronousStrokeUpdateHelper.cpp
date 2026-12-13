@@ -67,6 +67,11 @@ void KisAsynchronousStrokeUpdateHelper::setCustomUpdateDataFactory(KisAsynchrono
     m_customUpdateFactory = factory;
 }
 
+void KisAsynchronousStrokeUpdateHelper::setUpdateInterval(int msec)
+{
+    m_updateThresholdTimer.setInterval(qMax(1, msec));
+}
+
 void KisAsynchronousStrokeUpdateHelper::slotAsyncUpdateCame(bool forceUpdate)
 {
     if (!m_strokeId || !m_strokesFacade) return;

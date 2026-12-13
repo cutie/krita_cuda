@@ -195,6 +195,16 @@ public:
                           int featherPx = 0);
 
     /**
+     * Acquire (or upload & cache) a premultiplied float4 CUDA texture object for @p srcDevice
+     * together with its cached exactBounds (avoiding per-frame exactBounds() CPU scans during
+     * live interactive transforms). Returns true on success (outTexObj == 0 if srcDevice is empty).
+     */
+    static bool acquireTransformSourceTex(KisPaintDeviceSP srcDevice,
+                                          int cudaFmt,
+                                          QRect *outSrcBounds,
+                                          quint64 *outTexObj);
+
+    /**
      * Evict any cached GPU textures / scratch references belonging to a destroyed KisPaintDevice.
      */
     static void notifyDeviceDestroyed(const KisPaintDevice *device);

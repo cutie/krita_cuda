@@ -386,7 +386,12 @@ void KisToolTransform::continueActionImpl(KoPointerEvent *event, bool usePrimary
         currentStrategy()->continueAlternateAction(event, action);
     }
 
-    updateOptionWidget();
+    // Throttle Tool Options widget updates to ~20 Hz while dragging (avoids 250 Hz
+    // QSpinBox / KisAngleGauge repaint storms on the main thread; endActionImpl updates immediately).
+    if (!m_optionWidgetUpdateTimer.isValid() || m_optionWidgetUpdateTimer.elapsed() >= 50) {
+        updateOptionWidget();
+        m_optionWidgetUpdateTimer.restart();
+    }
     outlineChanged();
 }
 
@@ -1049,6 +1054,7 @@ void KisToolTransform::startStroke(ToolTransformArgs::TransformMode mode, bool f
     m_strokeId = image()->startStroke(strategy);
 
     if (!m_currentlyUsingOverlayPreviewStyle) {
+        m_asyncUpdateHelper.setUpdateInterval(16);
         m_asyncUpdateHelper.initUpdateStreamLowLevel(image().data(), m_strokeId);
     }
 

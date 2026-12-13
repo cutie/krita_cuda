@@ -62,6 +62,10 @@
 #include "kis_image_animation_interface.h"
 #include "KisAnimAutoKey.h"
 #include "krita_utils.h"
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuStrokeSession.h>
+#include <memory>
+#endif
 
 
 namespace {
@@ -165,7 +169,13 @@ struct InplaceTransformStrokeStrategy::Private
     // data for asynchronous updates
     boost::optional<ToolTransformArgs> pendingUpdateArgs;
     QElapsedTimer updateTimer;
-    const int updateInterval = 30;
+    const int updateInterval = 6; // ~160 Hz cap (was 30 ms / 33 FPS)
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    bool useGpuPreview = false;
+    std::shared_ptr<KisGpuStrokeSession> gpuPreviewSession;
+    QRect gpuPreviewTotalDirtyRect;
+#endif
 
     // temporary variable to share data between jobs at the initialization phase
     QVector<KisDecoratedNodeInterface*> disabledDecoratedNodes;
@@ -278,8 +288,17 @@ void InplaceTransformStrokeStrategy::tryPostUpdateJob(bool forceUpdate)
 {
     if (!m_d->pendingUpdateArgs) return;
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_d->gpuPreviewSession && m_d->gpuPreviewSession->isActive()) {
+        if (forceUpdate || m_d->updateTimer.elapsed() >= m_d->updateInterval) {
+            addMutatedJob(new BarrierUpdateData(forceUpdate));
+        }
+        return;
+    }
+#endif
+
     if (forceUpdate ||
-        (m_d->updateTimer.elapsed() > m_d->updateInterval &&
+        (m_d->updateTimer.elapsed() >= m_d->updateInterval &&
          !m_d->updatesFacade->hasUpdatesRunning())) {
 
         addMutatedJob(new BarrierUpdateData(forceUpdate));
@@ -289,6 +308,64 @@ void InplaceTransformStrokeStrategy::tryPostUpdateJob(bool forceUpdate)
 void InplaceTransformStrokeStrategy::doCanvasUpdate(bool forceUpdate)
 {
     if (!m_d->pendingUpdateArgs) return;
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_d->gpuPreviewSession && m_d->gpuPreviewSession->isActive()) {
+        if (!forceUpdate && m_d->updateTimer.elapsed() < m_d->updateInterval) {
+            return;
+        }
+        ToolTransformArgs args = *m_d->pendingUpdateArgs;
+        m_d->pendingUpdateArgs = boost::none;
+
+        bool gpuOk = false;
+        QRect dirty;
+        if (args.mode() == ToolTransformArgs::FREE_TRANSFORM ||
+            args.mode() == ToolTransformArgs::PERSPECTIVE_4POINT) {
+            const KisTransformUtils::MatricesPack m(args);
+            const QTransform forward = m.finalTransform();
+            const bool perspSafe =
+                (args.mode() != ToolTransformArgs::FREE_TRANSFORM) ||
+                (qFuzzyIsNull(args.aX()) && qFuzzyIsNull(args.aY())) ||
+                !KisTransformUtils::checkImageTooBig(
+                    m_d->devicesCacheHash.isEmpty() ? QRect() : m_d->devicesCacheHash.constBegin().value()->extent(),
+                    m, args.cameraPos().z());
+            if (perspSafe && forward.isInvertible()) {
+                const bool nearest = (args.filterId() == QLatin1String("NearestNeighbor"));
+                gpuOk = m_d->gpuPreviewSession->updateTransformProjective(forward, nearest, &dirty);
+            }
+        } else if (args.mode() == ToolTransformArgs::WARP) {
+            const int gpuWarpType =
+                (args.warpType() == KisWarpTransformWorker::AFFINE_TRANSFORM) ? 0 :
+                (args.warpType() == KisWarpTransformWorker::RIGID_TRANSFORM) ? 1 :
+                (args.warpType() == KisWarpTransformWorker::SIMILITUDE_TRANSFORM) ? 2 : -1;
+            if (gpuWarpType >= 0) {
+                gpuOk = m_d->gpuPreviewSession->updateTransformWarp(
+                    gpuWarpType, args.origPoints(), args.transfPoints(), args.alpha(), &dirty);
+            }
+        }
+
+        if (gpuOk) {
+            m_d->currentTransformArgs = args;
+            m_d->updateTimer.restart();
+            if (!dirty.isEmpty()) {
+                m_d->gpuPreviewTotalDirtyRect |= dirty;
+                m_d->updatesFacade->notifyUIUpdateCompleted(dirty);
+            }
+            return;
+        }
+
+        // User switched to Cage/Mesh/Liquify or an unsupported perspective mid-stroke:
+        // tear down GPU preview cleanly and fall back seamlessly to standard reapplyTransform.
+        m_d->gpuPreviewSession->endTransformPreview(true);
+        m_d->gpuPreviewSession.reset();
+        m_d->useGpuPreview = false;
+        if (!m_d->gpuPreviewTotalDirtyRect.isEmpty() && m_d->processedNodes.size() == 1) {
+            addDirtyRect(m_d->processedNodes.first(), m_d->gpuPreviewTotalDirtyRect, 0);
+            m_d->gpuPreviewTotalDirtyRect = QRect();
+        }
+        m_d->pendingUpdateArgs = args;
+    }
+#endif
 
     if (!forceUpdate &&
             (m_d->updateTimer.elapsed() < m_d->updateInterval ||
@@ -307,8 +384,11 @@ void InplaceTransformStrokeStrategy::doCanvasUpdate(bool forceUpdate)
     KritaUtils::addJobBarrier(jobs, [this, args]() {
         m_d->currentTransformArgs = args;
         m_d->updateTimer.restart();
-        // sanity check that no job has been squeezed in between
-        KIS_SAFE_ASSERT_RECOVER_RETURN(!m_d->pendingUpdateArgs);
+        // If newer drag args arrived while this update ran, immediately schedule the next frame
+        // instead of waiting for the fallback timer.
+        if (m_d->pendingUpdateArgs) {
+            tryPostUpdateJob(false);
+        }
     });
 
     addMutatedJobs(jobs);
@@ -631,6 +711,21 @@ void InplaceTransformStrokeStrategy::initStrokeCallback()
         for (KisNodeSP node : m_d->processedNodes) {
             if (animatedSprite(node)) m_d->previewLevelOfDetail = -1;
         }
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        // When single-layer Free/Perspective/Warp transform can run 100% in VRAM at full
+        // resolution (zero PCIe readback, zero CPU compositing), skip LoD preview completely!
+        if (m_d->processedNodes.size() == 1 &&
+            (m_d->mode == ToolTransformArgs::FREE_TRANSFORM ||
+             m_d->mode == ToolTransformArgs::PERSPECTIVE_4POINT ||
+             m_d->mode == ToolTransformArgs::WARP)) {
+            KisNodeSP targetNode = m_d->processedNodes.first();
+            KisImageSP img = m_d->imageRoot ? KisImageSP(m_d->imageRoot->image()) : KisImageSP();
+            if (img && KisGpuStrokeSession::canAccelerateTransform(img, targetNode)) {
+                m_d->useGpuPreview = true;
+                m_d->previewLevelOfDetail = -1;
+            }
+        }
+#endif
 
         if (m_d->previewLevelOfDetail > 0) {
             for (auto it = m_d->prevDirtyRects.begin(); it != m_d->prevDirtyRects.end(); ++it) {
@@ -663,11 +758,70 @@ void InplaceTransformStrokeStrategy::initStrokeCallback()
     }
 
     KritaUtils::addJobBarrier(extraInitJobs, [this]() {
-        QMutexLocker l(&m_d->dirtyRectsMutex);
-
-        executeAndAddCommand(new KisDisableDirtyRequestsCommand(m_d->updatesFacade, KisDisableDirtyRequestsCommand::FINALIZING), Clear, KisStrokeJobData::BARRIER);
+        {
+            QMutexLocker l(&m_d->dirtyRectsMutex);
+            executeAndAddCommand(new KisDisableDirtyRequestsCommand(m_d->updatesFacade, KisDisableDirtyRequestsCommand::FINALIZING), Clear, KisStrokeJobData::BARRIER);
+        }
 
         m_d->updateTimer.start();
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        if (m_d->useGpuPreview && m_d->processedNodes.size() == 1) {
+            KisNodeSP targetNode = m_d->processedNodes.first();
+            KisPaintDeviceSP dev = targetNode->paintDevice();
+            KisPaintDeviceSP cachedPortion;
+            {
+                QMutexLocker cl(&m_d->devicesCacheMutex);
+                cachedPortion = dev ? m_d->devicesCacheHash.value(dev.data()) : KisPaintDeviceSP();
+            }
+            KisImageSP img = m_d->imageRoot ? KisImageSP(m_d->imageRoot->image()) : KisImageSP();
+            if (img && cachedPortion) {
+                m_d->gpuPreviewSession = KisGpuStrokeSession::tryBeginTransformPreview(img, targetNode, cachedPortion);
+                if (m_d->gpuPreviewSession) {
+                    // Render initial transform state so the layer stays seamlessly visible in VRAM
+                    m_d->currentTransformArgs = m_d->initialTransformArgs;
+                    QRect dirty;
+                    bool initOk = false;
+                    if (m_d->initialTransformArgs.mode() == ToolTransformArgs::FREE_TRANSFORM ||
+                        m_d->initialTransformArgs.mode() == ToolTransformArgs::PERSPECTIVE_4POINT) {
+                        const KisTransformUtils::MatricesPack m(m_d->initialTransformArgs);
+                        const QTransform forward = m.finalTransform();
+                        if (forward.isInvertible()) {
+                            const bool nearest = (m_d->initialTransformArgs.filterId() == QLatin1String("NearestNeighbor"));
+                            initOk = m_d->gpuPreviewSession->updateTransformProjective(forward, nearest, &dirty);
+                        }
+                    } else if (m_d->initialTransformArgs.mode() == ToolTransformArgs::WARP) {
+                        const int gpuWarpType =
+                            (m_d->initialTransformArgs.warpType() == KisWarpTransformWorker::AFFINE_TRANSFORM) ? 0 :
+                            (m_d->initialTransformArgs.warpType() == KisWarpTransformWorker::RIGID_TRANSFORM) ? 1 :
+                            (m_d->initialTransformArgs.warpType() == KisWarpTransformWorker::SIMILITUDE_TRANSFORM) ? 2 : -1;
+                        if (gpuWarpType >= 0) {
+                            initOk = m_d->gpuPreviewSession->updateTransformWarp(
+                                gpuWarpType,
+                                m_d->initialTransformArgs.origPoints(),
+                                m_d->initialTransformArgs.transfPoints(),
+                                m_d->initialTransformArgs.alpha(),
+                                &dirty);
+                        }
+                    }
+                    if (initOk) {
+                        if (!dirty.isEmpty()) {
+                            m_d->gpuPreviewTotalDirtyRect |= dirty;
+                            m_d->updatesFacade->notifyUIUpdateCompleted(dirty);
+                        }
+                    } else {
+                        m_d->gpuPreviewSession->endTransformPreview(true);
+                        m_d->gpuPreviewSession.reset();
+                        m_d->useGpuPreview = false;
+                    }
+                } else {
+                    m_d->useGpuPreview = false;
+                }
+            } else {
+                m_d->useGpuPreview = false;
+            }
+        }
+#endif
     });
 
     if (!lastCommandUndoJobs.isEmpty()) {
@@ -1119,6 +1273,14 @@ void InplaceTransformStrokeStrategy::repopulateUI(QVector<KisStrokeJobData *> &m
 
 void InplaceTransformStrokeStrategy::finishAction(QVector<KisStrokeJobData *> &mutatedJobs)
 {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    // Capture any pending final drag args before checking isUnchanging()
+    if (m_d->gpuPreviewSession && m_d->pendingUpdateArgs) {
+        m_d->currentTransformArgs = *m_d->pendingUpdateArgs;
+        m_d->pendingUpdateArgs = boost::none;
+    }
+#endif
+
     /**
      * * Forward to cancelling should happen before the guard for
      *   finalizingActionsStarted.
@@ -1134,6 +1296,25 @@ void InplaceTransformStrokeStrategy::finishAction(QVector<KisStrokeJobData *> &m
         return;
     }
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (m_d->gpuPreviewSession) {
+        const QRect previewDirty = m_d->gpuPreviewTotalDirtyRect;
+        KritaUtils::addJobBarrier(mutatedJobs, [this, previewDirty]() {
+            if (m_d->gpuPreviewSession) {
+                m_d->gpuPreviewSession->endTransformPreview(true);
+                m_d->gpuPreviewSession.reset();
+            }
+            m_d->useGpuPreview = false;
+            m_d->gpuPreviewTotalDirtyRect = QRect();
+            if (!previewDirty.isEmpty() && m_d->processedNodes.size() == 1) {
+                QMutexLocker l(&m_d->dirtyRectsMutex);
+                m_d->prevDirtyRects.addUpdate(m_d->processedNodes.first(), previewDirty);
+            }
+        });
+
+        reapplyTransform(m_d->currentTransformArgs, mutatedJobs, 0, true);
+    } else
+#endif
     if (m_d->previewLevelOfDetail > 0) {
         /**
          * Update jobs from level of detail updates may cause dirtying
@@ -1207,6 +1388,20 @@ void InplaceTransformStrokeStrategy::cancelAction(QVector<KisStrokeJobData *> &m
      */
     if (m_d->strokeCompletionHasBeenStarted) return;
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    const QRect gpuCancelDirty = m_d->gpuPreviewTotalDirtyRect;
+    if (m_d->gpuPreviewSession) {
+        KritaUtils::addJobBarrier(mutatedJobs, [this]() {
+            if (m_d->gpuPreviewSession) {
+                m_d->gpuPreviewSession->endTransformPreview(true);
+                m_d->gpuPreviewSession.reset();
+            }
+            m_d->useGpuPreview = false;
+            m_d->gpuPreviewTotalDirtyRect = QRect();
+        });
+    }
+#endif
+
 
     KIS_SAFE_ASSERT_RECOVER_NOOP(m_d->transformMaskCacheHash.isEmpty() ||
                                  (m_d->transformMaskCacheHash.size() == 1 && m_d->processedNodes.size() == 1));
@@ -1236,6 +1431,12 @@ void InplaceTransformStrokeStrategy::cancelAction(QVector<KisStrokeJobData *> &m
             KritaUtils::addJobBarrier(mutatedJobs, [this]() { Q_UNUSED(this) });
             repopulateUI(mutatedJobs, m_d->updatesFacade, m_d->updatesFacade->bounds());
         }
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        else if (!gpuCancelDirty.isEmpty()) {
+            KritaUtils::addJobBarrier(mutatedJobs, [this]() { Q_UNUSED(this) });
+            repopulateUI(mutatedJobs, m_d->updatesFacade, gpuCancelDirty);
+        }
+#endif
 
         finalizeStrokeImpl(mutatedJobs, false);
 
@@ -1268,6 +1469,12 @@ void InplaceTransformStrokeStrategy::cancelAction(QVector<KisStrokeJobData *> &m
             KritaUtils::addJobBarrier(mutatedJobs, [this]() { Q_UNUSED(this) });
             repopulateUI(mutatedJobs, m_d->updatesFacade, m_d->updatesFacade->bounds());
         }
+#ifdef HAVE_KRITA_CUDA_CANVAS
+        else if (!gpuCancelDirty.isEmpty()) {
+            KritaUtils::addJobBarrier(mutatedJobs, [this]() { Q_UNUSED(this) });
+            repopulateUI(mutatedJobs, m_d->updatesFacade, gpuCancelDirty);
+        }
+#endif
 
         mutatedJobs << new UpdateTransformData(m_d->initialTransformArgs,
                                                UpdateTransformData::SELECTION);

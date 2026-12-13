@@ -22,6 +22,7 @@
 #include "KisGpuImageOps.h"
 #include "KisGpuStrokeSession.h"
 #include "KisCudaContext.h"
+#include <KisGpuMergeHook.h>
 
 class KisGpuImageOpsTest : public QObject
 {
@@ -535,6 +536,116 @@ private Q_SLOTS:
         }
         bigImg->waitForDone();
         qInfo() << "[GPU Stack Merge 5000x5000 3-layer opacity drag avg]" << (sumMs / 5.0) << "ms";
+    }
+
+    void testLiveGpuTransformPreviewAndBenchmark()
+    {
+        if (!KisCudaContext::instance()->isAvailable()) QSKIP("no CUDA");
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+
+        // 1. Accuracy check: 512x512 3-layer image (bg + mid Multiply + top Screen),
+        //    live zero-readback GPU transform preview must match committed GPU transform + stack merge!
+        auto makeStack = [&](int w, int h, KisPaintLayerSP &outMid) {
+            KisImageSP img = new KisImage(nullptr, w, h, cs, "xform_preview_test");
+            KisPaintLayerSP l0 = new KisPaintLayer(img, "bg", 255);
+            l0->paintDevice()->fill(0, 0, w, h, KoColor(QColor(220, 210, 195, 255), cs).data());
+            outMid = new KisPaintLayer(img, "mid", 200);
+            outMid->setCompositeOpId(COMPOSITE_MULT);
+            outMid->paintDevice()->fill(w / 4, h / 4, w / 2, h / 2, KoColor(QColor(80, 150, 240, 255), cs).data());
+            KisPaintLayerSP l2 = new KisPaintLayer(img, "top", 128);
+            l2->setCompositeOpId(COMPOSITE_SCREEN);
+            l2->paintDevice()->fill(w / 3, h / 3, w / 2, h / 2, KoColor(QColor(240, 100, 60, 255), cs).data());
+            img->addNode(l0, img->rootLayer());
+            img->addNode(outMid, img->rootLayer());
+            img->addNode(l2, img->rootLayer());
+            return img;
+        };
+
+        KisPaintLayerSP refMid, liveMid;
+        KisImageSP refImg = makeStack(512, 512, refMid);
+        KisImageSP liveImg = makeStack(512, 512, liveMid);
+
+        QTransform xform;
+        xform.translate(256.0, 256.0);
+        xform.rotate(23.0);
+        xform.scale(1.15, 0.9);
+        xform.translate(-236.0, -246.0);
+
+        // Reference: commit transformDeviceProjective directly to refMid + full stack merge
+        KisPaintDeviceSP refSrc = new KisPaintDevice(*refMid->paintDevice());
+        QVERIFY(KisGpuImageOps::transformDeviceProjective(refSrc, refMid->paintDevice(), xform, QRect(), false));
+        refImg->refreshGraphAsync();
+        refImg->waitForDone();
+        QImage refRes = refImg->convertToQImage(0, 0, 512, 512, nullptr);
+
+        // Live GPU preview: compose initial image (just like a live canvas), clear liveMid
+        // (as InplaceTransformStrokeStrategy does), and preview entirely in VRAM!
+        liveImg->refreshGraphAsync();
+        liveImg->waitForDone();
+        KisPaintDeviceSP liveSrc = new KisPaintDevice(*liveMid->paintDevice());
+        liveMid->paintDevice()->clear();
+        QVERIFY(KisGpuStrokeSession::canAccelerateTransform(liveImg, liveMid));
+        auto session = KisGpuStrokeSession::tryBeginTransformPreview(liveImg, liveMid, liveSrc);
+        QVERIFY(session != nullptr);
+
+        QRect dirty1, dirty2;
+        QTransform dummyStep;
+        dummyStep.translate(40.0, -30.0);
+        QVERIFY(session->updateTransformProjective(dummyStep, false, &dirty1));
+        QVERIFY(session->updateTransformProjective(xform, false, &dirty2));
+        QVERIFY(!dirty2.isEmpty());
+
+        // Flush VRAM projection via convertToQImage (barrier flushes dirtyGpuToCpuRegion!)
+        KisGpuMergeHook::flushImageBarrier(liveImg.data(), false);
+        QImage liveRes = liveImg->convertToQImage(0, 0, 512, 512, nullptr);
+        session->endTransformPreview(true);
+
+        int maxDiff = 0;
+        for (int y = 0; y < 512; ++y) {
+            const QRgb *c = reinterpret_cast<const QRgb *>(refRes.constScanLine(y));
+            const QRgb *g = reinterpret_cast<const QRgb *>(liveRes.constScanLine(y));
+            for (int x = 0; x < 512; ++x) {
+                maxDiff = qMax(maxDiff, std::abs(qRed(c[x]) - qRed(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qGreen(c[x]) - qGreen(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qBlue(c[x]) - qBlue(g[x])));
+                maxDiff = qMax(maxDiff, std::abs(qAlpha(c[x]) - qAlpha(g[x])));
+            }
+        }
+        QVERIFY2(maxDiff <= 1, qPrintable(QString("Live GPU transform preview maxDiff=%1").arg(maxDiff)));
+
+        // 2. Benchmark 4000x4000 3-layer live zero-readback drag (10 frames rotate/translate)
+        KisPaintLayerSP bigMid;
+        KisImageSP bigImg = makeStack(4000, 4000, bigMid);
+        KisPaintDeviceSP bigSrc = new KisPaintDevice(*bigMid->paintDevice());
+        bigMid->paintDevice()->clear();
+
+        QElapsedTimer tInit;
+        tInit.start();
+        auto bigSess = KisGpuStrokeSession::tryBeginTransformPreview(bigImg, bigMid, bigSrc);
+        QVERIFY(bigSess != nullptr);
+        QRect firstDirty;
+        QVERIFY(bigSess->updateTransformProjective(QTransform(), true, &firstDirty));
+        KisCudaContext::instance()->synchronizeCompute();
+        const double initMs = tInit.nsecsElapsed() * 1e-6;
+
+        QElapsedTimer tFrame;
+        double sumMs = 0.0;
+        const int frames = 10;
+        for (int i = 1; i <= frames; ++i) {
+            QTransform f;
+            f.translate(2000.0 + i * 12.0, 2000.0 + i * 8.0);
+            f.rotate(i * 3.5);
+            f.scale(1.0 + i * 0.01, 1.0 - i * 0.005);
+            f.translate(-2000.0, -2000.0);
+            tFrame.restart();
+            QRect d;
+            QVERIFY(bigSess->updateTransformProjective(f, true, &d));
+            KisCudaContext::instance()->synchronizeCompute();
+            sumMs += tFrame.nsecsElapsed() * 1e-6;
+        }
+        bigSess->endTransformPreview(true);
+        qInfo() << "[Live GPU Transform Preview 4000x4000 3-layer] init+first=" << initMs
+                << "ms, steady avg=" << (sumMs / frames) << "ms (" << (1000.0 / (sumMs / frames)) << "FPS)";
     }
 };
 

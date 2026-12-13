@@ -68,6 +68,34 @@ public:
     static bool canAccelerateStroke(KisImageSP image, KisNodeSP targetNode, const QString &paintOpId,
                                     const QString &strokeCompositeOp = QString());
 
+    /// Fast pre-check (ignoring LoD) to decide whether interactive Ctrl+T Transform Preview can run 100% in VRAM at full resolution.
+    static bool canAccelerateTransform(KisImageSP image, KisNodeSP targetNode);
+
+    /**
+     * Start a zero-readback VRAM-authoritative live preview session for the Transform Tool (Ctrl+T).
+     * @p srcDevice is the unmodified source pixels (cached portion of the layer or selection cutout).
+     * Target layer's paintDevice is treated as the stationary base underneath the transformed pixels
+     * (empty for whole-layer transforms, or unselected background pixels for selection cutouts).
+     */
+    static std::shared_ptr<KisGpuStrokeSession> tryBeginTransformPreview(KisImageSP image,
+                                                                         KisNodeSP targetNode,
+                                                                         KisPaintDeviceSP srcDevice);
+
+    /// Update live GPU transform preview with a projective/affine matrix (Free Transform / Perspective).
+    bool updateTransformProjective(const QTransform &forwardTransform,
+                                   bool nearestNeighbor,
+                                   QRect *outDirtyRect);
+
+    /// Update live GPU transform preview with MLS Warp (0=Affine, 1=Rigid, 2=Similitude).
+    bool updateTransformWarp(int warpType,
+                             const QVector<QPointF> &origPoints,
+                             const QVector<QPointF> &transfPoints,
+                             qreal alpha,
+                             QRect *outDirtyRect);
+
+    /// End live GPU transform preview, releasing temporary VRAM tiles and restoring CPU/normal authority.
+    void endTransformPreview(bool invalidateProjection = true);
+
     /**
      * Attempt to activate a VRAM-authoritative GPU stroke for @p targetNode on @p image.
      * Returns nullptr cleanly when any unsupported feature (filter/transform masks, layer styles,

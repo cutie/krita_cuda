@@ -867,7 +867,7 @@ __global__ void stampAndCompositeMacroTilesKernel(const GpuMacroTileStrokeJob *j
     float4 layerEffectivePx = activePx;
 
     if (p.hasIndirect) {
-        float4 indPx = loadPx<FMT>(job.indirectTile, idx);
+        float4 indPx = job.indirectTile ? loadPx<FMT>(job.indirectTile, idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float maskBrushVal = job.maskingBrushTile ? (float(job.maskingBrushTile[idx]) * (1.0f / 255.0f)) : 0.0f;
 
         if (p.dabKind != DabNone) {
