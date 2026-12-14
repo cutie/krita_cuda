@@ -7,6 +7,7 @@
 #ifndef __MOVE_SELECTION_STROKE_STRATEGY_H
 #define __MOVE_SELECTION_STROKE_STRATEGY_H
 
+#include <QVector>
 #include "kis_stroke_strategy_undo_command_based.h"
 #include "kis_types.h"
 #include "kis_selection.h"
@@ -41,6 +42,10 @@ public:
                                 KisSelectionSP selection,
                                 KisUpdatesFacade *updatesFacade,
                                 KisStrokeUndoFacade *undoFacade);
+    MoveSelectionStrokeStrategy(const QVector<KisPaintLayerSP> &paintLayers,
+                                KisSelectionSP selection,
+                                KisUpdatesFacade *updatesFacade,
+                                KisStrokeUndoFacade *undoFacade);
 
     void initStrokeCallback() override;
     void finishStrokeCallback() override;
@@ -57,11 +62,16 @@ private:
     KisStrokeStrategy* createLodClone(int levelOfDetail) override;
 
 private:
-    KisPaintLayerSP m_paintLayer;
+    struct ActiveLayer {
+        KisPaintLayerSP layer;
+        QPoint initialDeviceOffset;
+    };
+
+    QVector<KisPaintLayerSP> m_paintLayers;
+    QVector<ActiveLayer> m_activeLayers;
     KisSelectionSP m_selection;
     KisUpdatesFacade *m_updatesFacade;
     QPoint m_finalOffset;
-    QPoint m_initialDeviceOffset;
     QPoint m_initialSelectionOffset;
 };
 

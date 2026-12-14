@@ -20,6 +20,8 @@
 
 #include "kis_tool_utils.h"
 #include "kis_paint_layer.h"
+#include "kis_group_layer.h"
+#include "kis_layer_utils.h"
 #include "strokes/move_stroke_strategy.h"
 #include "kis_tool_movetooloptionswidget.h"
 #include "strokes/move_selection_stroke_strategy.h"
@@ -38,6 +40,33 @@
 #include "KisMoveBoundsCalculationJob.h"
 #include <KisOptimizedBrushOutline.h>
 
+
+namespace {
+
+/**
+ * Collect all editable paint layers represented by `selectedNodes` (deduplicating
+ * parent/child overlap and expanding selected group layers). Hidden or locked layers
+ * are excluded via `isEditable()`.
+ */
+QVector<KisPaintLayerSP> collectEditablePaintLayers(KisNodeList selectedNodes)
+{
+    KisLayerUtils::filterMergeableNodes(selectedNodes, true);
+
+    QVector<KisPaintLayerSP> result;
+    for (const KisNodeSP &root : selectedNodes) {
+        if (!root) continue;
+        KisLayerUtils::recursiveApplyNodes(root, [&result](KisNodeSP node) {
+            if (KisPaintLayer *pl = dynamic_cast<KisPaintLayer*>(node.data())) {
+                if (pl->isEditable()) {
+                    result.append(KisPaintLayerSP(pl));
+                }
+            }
+        });
+    }
+    return result;
+}
+
+} // namespace
 
 struct KisToolMoveState : KisToolChangesTrackerData, boost::equality_comparable<KisToolMoveState>
 {
@@ -111,16 +140,15 @@ void KisToolMove::resetCursorStyle()
             new KisResourcesSnapshot(this->image(), currentNode(), canvas()->resourceManager());
         KisSelectionSP selection = resources->activeSelection();
 
-        KisPaintLayerSP paintLayer =
-            dynamic_cast<KisPaintLayer*>(this->currentNode().data());
+        const QVector<KisPaintLayerSP> paintLayers = collectEditablePaintLayers(this->selectedNodes());
 
         const bool canUseSelectionMode =
-                paintLayer && selection &&
+                !paintLayers.isEmpty() && selection &&
                 !selection->selectedRect().isEmpty() &&
                 !selection->selectedExactRect().isEmpty();
 
         if (canUseSelectionMode) {
-            canMove = (m_currentMode == MoveSelectedLayer ? paintLayer->isEditable() : true);
+            canMove = true;
         } else {
             KisNodeSelectionRecipe nodeSelection =
                     KisNodeSelectionRecipe(
@@ -150,13 +178,11 @@ bool KisToolMove::startStrokeImpl(MoveToolMode mode, const QPoint *pos)
         new KisResourcesSnapshot(image, currentNode(), canvas()->resourceManager());
     KisSelectionSP selection = resources->activeSelection();
 
-    KisPaintLayerSP paintLayer =
-        dynamic_cast<KisPaintLayer*>(this->currentNode().data());
-
-
+    const KisNodeList rawSelectedNodes = this->selectedNodes();
+    const QVector<KisPaintLayerSP> paintLayers = collectEditablePaintLayers(rawSelectedNodes);
 
     const bool canUseSelectionMode =
-            paintLayer && selection &&
+            !paintLayers.isEmpty() && selection &&
             !selection->selectedRect().isEmpty() &&
             !selection->selectedExactRect().isEmpty();
 
@@ -183,9 +209,7 @@ bool KisToolMove::startStrokeImpl(MoveToolMode mode, const QPoint *pos)
     if (m_strokeId) return true;
 
 
-    if (canUseSelectionMode && !nodeEditable()) {
-        // if there is a selection, it would only use the current layer anyway
-        // if the current layer is not editable, don't continue
+    if (canUseSelectionMode && paintLayers.isEmpty()) {
         return false;
     }
 
@@ -198,7 +222,7 @@ bool KisToolMove::startStrokeImpl(MoveToolMode mode, const QPoint *pos)
         KIS_SAFE_ASSERT_RECOVER_RETURN_VALUE(selection, false);
 
         MoveSelectionStrokeStrategy *moveStrategy =
-            new MoveSelectionStrokeStrategy(paintLayer,
+            new MoveSelectionStrokeStrategy(paintLayers,
                                             selection,
                                             image.data(),
                                             image.data());
@@ -212,7 +236,9 @@ bool KisToolMove::startStrokeImpl(MoveToolMode mode, const QPoint *pos)
 
         strategy = moveStrategy;
         isMoveSelection = true;
-        nodes = {paintLayer};
+        // Keep the raw selected nodes list so tryEndPreviousStroke(selectedNodes())
+        // matches without falsely terminating the stroke on expanded group selections.
+        nodes = rawSelectedNodes;
 
     } else {
         KisNodeSelectionRecipe nodeSelection =
@@ -363,7 +389,7 @@ void KisToolMove::moveDiscrete(MoveDirection direction, bool big)
     if (mode() == KisTool::PAINT_MODE) return;  // Don't interact with dragging
     if (!currentNode()) return;
     if (!image()) return;
-    if (!currentNode()->isEditable()) return; // Don't move invisible nodes
+    if (!currentNode()->isEditable() && collectEditablePaintLayers(this->selectedNodes()).isEmpty()) return; // Don't move invisible nodes
 
     if (startStrokeImpl(MoveSelectedLayer, nullptr)) {
         setMode(KisTool::PAINT_MODE);

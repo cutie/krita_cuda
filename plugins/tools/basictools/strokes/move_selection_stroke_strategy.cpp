@@ -26,8 +26,19 @@ MoveSelectionStrokeStrategy::MoveSelectionStrokeStrategy(KisPaintLayerSP paintLa
                                                          KisSelectionSP selection,
                                                          KisUpdatesFacade *updatesFacade,
                                                          KisStrokeUndoFacade *undoFacade)
+    : MoveSelectionStrokeStrategy(paintLayer ? QVector<KisPaintLayerSP>{paintLayer} : QVector<KisPaintLayerSP>{},
+                                  selection,
+                                  updatesFacade,
+                                  undoFacade)
+{
+}
+
+MoveSelectionStrokeStrategy::MoveSelectionStrokeStrategy(const QVector<KisPaintLayerSP> &paintLayers,
+                                                         KisSelectionSP selection,
+                                                         KisUpdatesFacade *updatesFacade,
+                                                         KisStrokeUndoFacade *undoFacade)
     : KisStrokeStrategyUndoCommandBased(kundo2_i18n("Move Selection"), false, undoFacade),
-      m_paintLayer(paintLayer),
+      m_paintLayers(paintLayers),
       m_selection(selection),
       m_updatesFacade(updatesFacade)
 {
@@ -43,7 +54,9 @@ MoveSelectionStrokeStrategy::MoveSelectionStrokeStrategy(KisPaintLayerSP paintLa
 MoveSelectionStrokeStrategy::MoveSelectionStrokeStrategy(const MoveSelectionStrokeStrategy &rhs)
     : QObject(),
       KisStrokeStrategyUndoCommandBased(rhs),
-      m_paintLayer(rhs.m_paintLayer),
+      m_paintLayers(rhs.m_paintLayers),
+      // Intentionally do NOT copy m_activeLayers: the LoD clone populates its own
+      // active layers in initStrokeCallback() against its LoD devices.
       m_selection(rhs.m_selection),
       m_updatesFacade(rhs.m_updatesFacade)
 {
@@ -53,68 +66,91 @@ void MoveSelectionStrokeStrategy::initStrokeCallback()
 {
     KisStrokeStrategyUndoCommandBased::initStrokeCallback();
 
-    KisPaintDeviceSP paintDevice = m_paintLayer->paintDevice();
-
-    KisPaintDeviceSP movedDevice = new KisPaintDevice(m_paintLayer.data(), paintDevice->colorSpace());
-
-    KUndo2Command *autoKeyframeCommand =
-        KisAutoKey::tryAutoCreateDuplicatedFrame(m_paintLayer->paintDevice(),
-                                                 KisAutoKey::SupportsLod);
-    if (autoKeyframeCommand) {
-        runAndSaveCommand(toQShared(autoKeyframeCommand), KisStrokeJobData::BARRIER, KisStrokeJobData::NORMAL);
-    }
-
-    QRect copyRect = m_selection->selectedRect();
-    KisPainter gc(movedDevice);
-    gc.setSelection(m_selection);
-    gc.bitBlt(copyRect.topLeft(), paintDevice, copyRect);
-    gc.end();
-
-    KisTransaction cutTransaction(name(), paintDevice);
-    paintDevice->clearSelection(m_selection);
-    runAndSaveCommand(KUndo2CommandSP(cutTransaction.endAndTake()),
-                      KisStrokeJobData::SEQUENTIAL,
-                      KisStrokeJobData::NORMAL);
-
-    KisIndirectPaintingSupport *indirect =
-        static_cast<KisIndirectPaintingSupport*>(m_paintLayer.data());
-    indirect->setTemporaryTarget(movedDevice);
-    indirect->setTemporaryCompositeOp(COMPOSITE_OVER);
-    indirect->setTemporaryOpacity(OPACITY_OPAQUE_F);
-    indirect->setTemporarySelection(0);
-    indirect->setTemporaryChannelFlags(QBitArray());
-
-    m_initialDeviceOffset = QPoint(movedDevice->x(), movedDevice->y());
+    m_activeLayers.clear();
     m_initialSelectionOffset = QPoint(m_selection->x(), m_selection->y());
 
-    {
-        QRect handlesRect = movedDevice->exactBounds();
-        KisLodTransform t(paintDevice);
-        handlesRect = t.mapInverted(handlesRect);
+    const QRect copyRect = m_selection->selectedRect();
+    QRect handlesRect;
 
-        if (!handlesRect.isEmpty()) {
-            Q_EMIT this->sigHandlesRectCalculated(handlesRect);
-        } else {
-            Q_EMIT this->sigStrokeStartedEmpty();
+    for (KisPaintLayerSP &paintLayer : m_paintLayers) {
+        if (!paintLayer) continue;
+
+        KisPaintDeviceSP paintDevice = paintLayer->paintDevice();
+        if (!paintDevice) continue;
+
+        // Skip layers whose pixels do not intersect the selection before touching
+        // animation keyframes, undo transactions, or indirect painting targets.
+        if (!paintDevice->exactBounds().intersects(copyRect)) {
+            continue;
         }
 
+        KisPaintDeviceSP movedDevice = new KisPaintDevice(paintLayer.data(), paintDevice->colorSpace());
+
+        KisPainter gc(movedDevice);
+        gc.setSelection(m_selection);
+        gc.bitBlt(copyRect.topLeft(), paintDevice, copyRect);
+        gc.end();
+
+        const QRect movedBounds = movedDevice->exactBounds();
+        if (movedBounds.isEmpty()) {
+            continue;
+        }
+
+        KUndo2Command *autoKeyframeCommand =
+            KisAutoKey::tryAutoCreateDuplicatedFrame(paintDevice,
+                                                     KisAutoKey::SupportsLod);
+        if (autoKeyframeCommand) {
+            runAndSaveCommand(toQShared(autoKeyframeCommand), KisStrokeJobData::BARRIER, KisStrokeJobData::NORMAL);
+        }
+
+        KisTransaction cutTransaction(name(), paintDevice);
+        paintDevice->clearSelection(m_selection);
+        runAndSaveCommand(KUndo2CommandSP(cutTransaction.endAndTake()),
+                          KisStrokeJobData::SEQUENTIAL,
+                          KisStrokeJobData::NORMAL);
+
+        KisIndirectPaintingSupport *indirect =
+            static_cast<KisIndirectPaintingSupport*>(paintLayer.data());
+        indirect->setTemporaryTarget(movedDevice);
+        indirect->setTemporaryCompositeOp(COMPOSITE_OVER);
+        indirect->setTemporaryOpacity(OPACITY_OPAQUE_F);
+        indirect->setTemporarySelection(0);
+        indirect->setTemporaryChannelFlags(QBitArray());
+
+        m_activeLayers.append(ActiveLayer{paintLayer, QPoint(movedDevice->x(), movedDevice->y())});
+
+        KisLodTransform t(paintDevice);
+        handlesRect |= t.mapInverted(movedBounds);
+    }
+
+    if (!handlesRect.isEmpty()) {
+        Q_EMIT this->sigHandlesRectCalculated(handlesRect);
+    } else {
+        Q_EMIT this->sigStrokeStartedEmpty();
     }
 }
 
 void MoveSelectionStrokeStrategy::finishStrokeCallback()
 {
-    KisIndirectPaintingSupport *indirect =
-        static_cast<KisIndirectPaintingSupport*>(m_paintLayer.data());
+    if (!m_activeLayers.isEmpty()) {
+        KUndo2CommandSP parentCommand(new KUndo2Command());
 
-    KUndo2CommandSP parentCommand(new KUndo2Command());
+        for (ActiveLayer &entry : m_activeLayers) {
+            KisIndirectPaintingSupport *indirect =
+                static_cast<KisIndirectPaintingSupport*>(entry.layer.data());
+            indirect->mergeToLayer(entry.layer, parentCommand.data(), name(), -1);
+        }
 
-    indirect->mergeToLayer(m_paintLayer, parentCommand.data(), name(), -1);
+        runAndSaveCommand(parentCommand,
+                          KisStrokeJobData::SEQUENTIAL,
+                          KisStrokeJobData::NORMAL);
 
-    runAndSaveCommand(parentCommand,
-                      KisStrokeJobData::SEQUENTIAL,
-                      KisStrokeJobData::NORMAL);
-
-    indirect->setTemporaryTarget(0);
+        for (ActiveLayer &entry : m_activeLayers) {
+            KisIndirectPaintingSupport *indirect =
+                static_cast<KisIndirectPaintingSupport*>(entry.layer.data());
+            indirect->setTemporaryTarget(0);
+        }
+    }
 
     m_updatesFacade->blockUpdates();
 
@@ -137,24 +173,28 @@ void MoveSelectionStrokeStrategy::finishStrokeCallback()
 
 void MoveSelectionStrokeStrategy::cancelStrokeCallback()
 {
-    KisIndirectPaintingSupport *indirect =
-        static_cast<KisIndirectPaintingSupport*>(m_paintLayer.data());
+    bool hadAnyTarget = false;
+    for (ActiveLayer &entry : m_activeLayers) {
+        KisIndirectPaintingSupport *indirect =
+            static_cast<KisIndirectPaintingSupport*>(entry.layer.data());
+        if (!indirect) continue;
 
-    if (indirect) {
         KisPaintDeviceSP t = indirect->temporaryTarget();
         if (t) {
+            hadAnyTarget = true;
             KisRegion dirtyRegion = t->region();
-
             indirect->setTemporaryTarget(0);
-
-            m_paintLayer->setDirty(dirtyRegion);
-
-            m_selection->setX(m_initialSelectionOffset.x());
-            m_selection->setY(m_initialSelectionOffset.y());
-            m_selection->setVisible(true);
-            m_selection->notifySelectionChanged();
+            entry.layer->setDirty(dirtyRegion);
         }
     }
+
+    if (hadAnyTarget) {
+        m_selection->setX(m_initialSelectionOffset.x());
+        m_selection->setY(m_initialSelectionOffset.y());
+        m_selection->setVisible(true);
+        m_selection->notifySelectionChanged();
+    }
+
     KisStrokeStrategyUndoCommandBased::cancelStrokeCallback();
 }
 
@@ -166,23 +206,28 @@ void MoveSelectionStrokeStrategy::doStrokeCallback(KisStrokeJobData *data)
     ShowSelectionData *ssd = dynamic_cast<ShowSelectionData*>(data);
 
     if (d) {
-        KisIndirectPaintingSupport *indirect =
-            static_cast<KisIndirectPaintingSupport*>(m_paintLayer.data());
+        for (ActiveLayer &entry : m_activeLayers) {
+            KisIndirectPaintingSupport *indirect =
+                static_cast<KisIndirectPaintingSupport*>(entry.layer.data());
+            if (!indirect) continue;
 
-        KisPaintDeviceSP movedDevice = indirect->temporaryTarget();
+            KisPaintDeviceSP movedDevice = indirect->temporaryTarget();
+            if (!movedDevice) continue;
 
-        QRegion dirtyRegion = movedDevice->region().toQRegion();
+            QRegion dirtyRegion = movedDevice->region().toQRegion();
 
-        QPoint currentDeviceOffset(movedDevice->x(), movedDevice->y());
-        QPoint newDeviceOffset(m_initialDeviceOffset + d->offset);
+            QPoint currentDeviceOffset(movedDevice->x(), movedDevice->y());
+            QPoint newDeviceOffset(entry.initialDeviceOffset + d->offset);
 
-        dirtyRegion |= dirtyRegion.translated(newDeviceOffset - currentDeviceOffset);
+            dirtyRegion |= dirtyRegion.translated(newDeviceOffset - currentDeviceOffset);
 
-        movedDevice->setX(newDeviceOffset.x());
-        movedDevice->setY(newDeviceOffset.y());
+            movedDevice->setX(newDeviceOffset.x());
+            movedDevice->setY(newDeviceOffset.y());
+
+            entry.layer->setDirty(KisRegion::fromQRegion(dirtyRegion));
+        }
+
         m_finalOffset = d->offset;
-
-        m_paintLayer->setDirty(KisRegion::fromQRegion(dirtyRegion));
 
         m_selection->setX((m_initialSelectionOffset + d->offset).x());
         m_selection->setY((m_initialSelectionOffset + d->offset).y());
