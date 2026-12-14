@@ -24,6 +24,7 @@ add_subdirectory( animtools )
 if (WebP_FOUND)
     add_subdirectory( syncbridge )
 endif()
+add_subdirectory( cutoutoverlay )
 
 if (ANDROID)
     add_subdirectory( spensettings )

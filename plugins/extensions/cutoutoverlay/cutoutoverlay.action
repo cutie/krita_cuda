@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Scripts">
+  <Actions category="Gumdrops Cutouts">
+    <text>Gumdrops Cutouts</text>
+
+    <Action name="gumdrops_cutouts_toggle">
+      <icon></icon>
+      <text>Toggle Cutout Overlay</text>
+      <whatsThis>Show or hide Gumdrops cutout regions on the canvas (passive click-through)</whatsThis>
+      <toolTip>Toggle Cutout Overlay</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut>Ctrl+Alt+C</shortcut>
+      <isCheckable>true</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="gumdrops_cutouts_interact">
+      <icon></icon>
+      <text>Toggle Cutout Interactive Mode</text>
+      <whatsThis>Click cutouts on the canvas to moderate, zoom, select, or extract them into a new document</whatsThis>
+      <toolTip>Toggle Cutout Interactive Mode</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut>Ctrl+Shift+C</shortcut>
+      <isCheckable>true</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="gumdrops_cutouts_refresh">
+      <icon></icon>
+      <text>Refresh Cutouts</text>
+      <whatsThis>Re-fetch cutouts for the active document from Gumdrops</whatsThis>
+      <toolTip>Refresh Cutouts</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+
+    <Action name="gumdrops_cutouts_next">
+      <icon></icon>
+      <text>Zoom to Next Cutout</text>
+      <whatsThis>Center and zoom the canvas onto the next cutout on this document</whatsThis>
+      <toolTip>Zoom to Next Cutout</toolTip>
+      <iconText></iconText>
+      <activationFlags></activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
+  </Actions>
+</ActionCollection>

@@ -1,0 +1,9 @@
+{
+    "Id": "CutoutOverlayPlugin",
+    "Type": "Service",
+    "X-KDE-Library": "kritacutoutoverlay",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}
