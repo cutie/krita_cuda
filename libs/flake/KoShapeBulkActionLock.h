@@ -23,6 +23,7 @@ public:
 public:
     KoShapeBulkActionLockAdapter(const QList<KoShape*> &shapes);
     void lock();
+    bool try_lock() { lock(); return true; }
     void unlock();
 
     UpdatesList takeFinalUpdatesList();

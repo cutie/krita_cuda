@@ -21,6 +21,7 @@ struct KRITARESOURCES_EXPORT KisDatabaseTransactionLockAdapter {
     KisDatabaseTransactionLockAdapter(QSqlDatabase database);
 
     void lock();
+    bool try_lock() { lock(); return m_transactionStarted; }
     void unlock();
     void commit();
 
