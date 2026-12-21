@@ -233,15 +233,15 @@ public:
         return (dst_compositetype(a) - floor(dst_compositetype(a)/((b != (KoColorSpaceMathsTraits<_T>::zeroValue - traits::epsilon) ? b : KoColorSpaceMathsTraits<_T>::zeroValue)  + traits::epsilon))*(b + traits::epsilon));
     }
 
-    inline static dst_compositetype xor(_T a, _Tdst b) {
+    inline static dst_compositetype bitwiseXor(_T a, _Tdst b) {
         return (int (a *  std::numeric_limits<int>::max() - traits::epsilon) ^ int (b *  std::numeric_limits<int>::max() - traits::epsilon));
     }
 
-    inline static dst_compositetype and(_T a, _Tdst b) {
+    inline static dst_compositetype bitwiseAnd(_T a, _Tdst b) {
         return (int (a *  std::numeric_limits<int>::max()  - traits::epsilon) & int (b *  std::numeric_limits<int>::max()  - traits::epsilon));
     }
     
-    inline static dst_compositetype or(_T a, _Tdst b) {
+    inline static dst_compositetype bitwiseOr(_T a, _Tdst b) {
         return (int (a *  std::numeric_limits<int>::max()  - traits::epsilon) | int (b *  std::numeric_limits<int>::max()  - traits::epsilon));
     }
 
@@ -754,15 +754,15 @@ namespace Arithmetic
 
     template<class T>
     inline typename KoColorSpaceMathsTraits<T>::compositetype
-    xor(T a, T b) { return KoColorSpaceMaths<T>::xor(a, b); }
+    bitwiseXor(T a, T b) { return KoColorSpaceMaths<T>::bitwiseXor(a, b); }
 
     template<class T>
     inline typename KoColorSpaceMathsTraits<T>::compositetype
-    and(T a, T b) { return KoColorSpaceMaths<T>::and(a, b); }
+    bitwiseAnd(T a, T b) { return KoColorSpaceMaths<T>::bitwiseAnd(a, b); }
 
     template<class T>
     inline typename KoColorSpaceMathsTraits<T>::compositetype
-    or(T a, T b) { return KoColorSpaceMaths<T>::or(a, b); }
+    bitwiseOr(T a, T b) { return KoColorSpaceMaths<T>::bitwiseOr(a, b); }
 
     template<class T>
     inline T clamp(typename KoColorSpaceMathsTraits<T>::compositetype a) {

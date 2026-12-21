@@ -1076,21 +1076,21 @@ template<class T>
 inline T cfNor(T src, T dst) {
     using namespace Arithmetic;
         
-    return and(src,dst);
+    return bitwiseAnd(src,dst);
 }
 
 template<class T>
 inline T cfNand(T src, T dst) {
     using namespace Arithmetic;
         
-    return or(src,dst);
+    return bitwiseOr(src,dst);
 }
 
 template<class T>
 inline T cfXor(T src, T dst) {
     using namespace Arithmetic;
     
-    return xor(src,dst);
+    return bitwiseXor(src,dst);
 }
 
 template<class T>
