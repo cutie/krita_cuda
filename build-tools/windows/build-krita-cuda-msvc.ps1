@@ -155,11 +155,10 @@ if ($BootstrapCraft) {
     if (-not $env:CXX)     { $env:CXX = "cl" }
     $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$env:PATH"
 
-    # Install Krita's Qt6 / KF6 / imaging dependency stack (prebuilt binary cache used whenever available)
+    # Install Krita's Qt6 / KF6 / imaging dependency stack (all verified in KDE Craft 26.10 msvc2022 binary cache)
     $craftPackages = @(
-        "dev-utils/cmake",
-        "dev-utils/ninja",
-        "dev-utils/7zip",
+        "dev-utils/cmake-base",
+        "dev-utils/7zip-base",
         "libs/qt6/qtbase",
         "libs/qt6/qt5compat",
         "libs/qt6/qtsvg",
@@ -194,23 +193,34 @@ if ($BootstrapCraft) {
         "libs/zlib",
         "qt-libs/quazip",
         "libs/exiv2",
-        "libs/xsimd",
-        "libs/lager",
-        "libs/immer",
-        "libs/zug",
         "libs/fribidi",
         "libs/harfbuzz",
         "libs/freetype",
-        "libs/libunibreak",
         "libs/libheif",
         "libs/libjxl",
-        "libs/giflib",
-        "libs/libmypaint"
+        "libs/giflib"
     )
     Write-Host "Installing Craft MSVC dependencies via $craftPython $craftPy ..."
     & $craftPython $craftPy --ci-mode @craftPackages
     if ($LASTEXITCODE -ne 0) { throw "Craft dependency installation failed." }
     $DepsDir = $CraftRoot
+
+    # Install Krita-specific libraries not packaged in KDE Craft blueprints via vcpkg
+    $vcpkgExe = if ($env:VCPKG_INSTALLATION_ROOT) { Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe" } else { "C:\vcpkg\vcpkg.exe" }
+    if (Test-Path $vcpkgExe) {
+        $vcpkgRoot = Split-Path $vcpkgExe -Parent
+        $vcpkgPrefix = Join-Path $vcpkgRoot "installed\x64-windows"
+        Write-Host "Installing Krita extra MSVC deps (immer, zug, lager, libunibreak, fontconfig, xsimd) via vcpkg..."
+        & $vcpkgExe install --triplet x64-windows immer zug lager libunibreak fontconfig xsimd
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg dependency installation failed." }
+        # Copy runtime DLLs (fontconfig, unibreak, etc.) into DepsDir/bin so packaging picks them up
+        Get-ChildItem (Join-Path $vcpkgPrefix "bin\*.dll") -ErrorAction SilentlyContinue | ForEach-Object {
+            $dst = Join-Path "$DepsDir\bin" $_.Name
+            if (-not (Test-Path $dst)) { Copy-Item $_.FullName $dst }
+        }
+    } else {
+        Write-Warning "vcpkg.exe not found; assuming immer/zug/lager/libunibreak/fontconfig are already in $DepsDir."
+    }
 }
 
 if (-not (Test-Path $DepsDir)) {
@@ -219,6 +229,11 @@ if (-not (Test-Path $DepsDir)) {
 
 # Prepend DepsDir/bin and dev-utils/bin to PATH for cmake, ninja, windeployqt6, etc.
 $env:PATH = "$DepsDir\bin;$DepsDir\dev-utils\bin;$env:PATH"
+$cmakePrefixPath = $DepsDir
+$vcpkgPrefixCandidate = if ($env:VCPKG_INSTALLATION_ROOT) { Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\x64-windows" } else { "C:\vcpkg\installed\x64-windows" }
+if (Test-Path $vcpkgPrefixCandidate) {
+    $cmakePrefixPath = "$DepsDir;$vcpkgPrefixCandidate"
+}
 
 # ---------------------------------------------------------------------------
 # 4. Configure, Build, and Install Krita (MSVC + Ninja + CUDA)
@@ -229,7 +244,7 @@ $cmakeArgs = @(
     "-B", $BuildDir,
     "-G", "Ninja",
     "-DCMAKE_BUILD_TYPE=$BuildType",
-    "-DCMAKE_PREFIX_PATH=$DepsDir",
+    "-DCMAKE_PREFIX_PATH=$cmakePrefixPath",
     "-DCMAKE_INSTALL_PREFIX=$InstallDir",
     "-DBUILD_WITH_QT6=ON",
     "-DALLOW_UNSTABLE=QT6",
