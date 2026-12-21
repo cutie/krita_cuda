@@ -116,7 +116,7 @@ if ($BootstrapCraft) {
     if (-not (Test-Path (Join-Path $CraftRoot "craft\bin\craft.py"))) {
         $setupScript = Join-Path $env:TEMP "setup_craft.py"
         Invoke-WebRequest -Uri "https://raw.githubusercontent.com/KDE/craft/master/setup/CraftBootstrap.py" -OutFile $setupScript
-        & python $setupScript --prefix $CraftRoot --compiler msvc2022 --abi windows-cl-msvc2022-x86_64 --branch master --use-defaults
+        & python $setupScript --prefix $CraftRoot --branch master --use-defaults
         if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed." }
     }
 
