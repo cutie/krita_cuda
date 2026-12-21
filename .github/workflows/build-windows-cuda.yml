@@ -1,3 +1,4 @@
+# Manual / tagged Windows x64 MSVC + CUDA portable Krita 6 build
 name: Build Windows CUDA Binary (MSVC)
 
 on:
