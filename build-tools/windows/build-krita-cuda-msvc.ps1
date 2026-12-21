@@ -120,8 +120,8 @@ if ($BootstrapCraft) {
         # 26.12 switched to msvc2026 only, which forces compiling gettext/Qt6 from source on windows-2022).
         $rawSetup = Get-Content $setupScript -Raw
         $rawSetup = $rawSetup.Replace(
-            'boot.setSettingsValue("Packager", "RepositoryUrl", "https://files.kde.org/craft/Qt6/")',
-            'boot.setSettingsValue("Packager", "RepositoryUrl", "https://files.kde.org/craft/Qt6/")' + "`n    " + 'boot.setSettingsValue("Packager", "CacheVersion", "26.10")'
+            'boot.writeSettings()',
+            'boot.settings.insert(boot.settings.index("[Packager]") + 1, "CacheVersion = 26.10")' + "`n    " + 'boot.writeSettings()'
         )
         Set-Content -Path $setupScript -Value $rawSetup -NoNewline
         & python $setupScript --prefix $CraftRoot --branch master --use-defaults
