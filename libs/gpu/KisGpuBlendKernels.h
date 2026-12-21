@@ -277,8 +277,9 @@ struct GpuSmudgeParams {
     int dstRectX;
     int dstRectY;
     int colorRateMode;   // the brush's blend mode, used for the colour rate (stock m_colorRateOp)
-    int dullX;           // dulling colour: the centre pixel of the previous dab (smudge radius off)
+    int dullX;           // dulling colour: the centre pixel of the previous dab
     int dullY;
+    float dullRadiusPx;  // > 0 when SmudgeRadius is enabled: circular averaging radius in px
 };
 
 void launchStampAndCompositeMacroTiles(const GpuMacroTileStrokeJob *d_jobs,

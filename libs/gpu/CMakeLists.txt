@@ -1,5 +1,14 @@
-set(CMAKE_CUDA_ARCHITECTURES 86)
-set(CMAKE_CUDA_COMPILER "/opt/cuda/bin/nvcc")
+if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    if (WIN32)
+        # Cover Turing (RTX 20), Ampere (RTX 30), Ada (RTX 40) + PTX forward-compat (RTX 50+)
+        set(CMAKE_CUDA_ARCHITECTURES "75;86;89")
+    else()
+        set(CMAKE_CUDA_ARCHITECTURES 86)
+    endif()
+endif()
+if (NOT DEFINED CMAKE_CUDA_COMPILER AND NOT WIN32 AND EXISTS "/opt/cuda/bin/nvcc")
+    set(CMAKE_CUDA_COMPILER "/opt/cuda/bin/nvcc")
+endif()
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenGL REQUIRED)
@@ -18,18 +27,28 @@ set(kritagpu_LIB_SRCS
 
 kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
 
+if (MSVC)
+    set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=/bigobj;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
+else()
+    set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=-fPIC")
+endif()
+
 set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu KisGpuImageOpsKernels.cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
-    COMPILE_OPTIONS "--use_fast_math;-Xcompiler=-fPIC"
+    COMPILE_OPTIONS "${_krita_cuda_compile_opts}"
 )
 
 set_target_properties(kritagpu PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
-    CUDA_ARCHITECTURES 86
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     VERSION ${GENERIC_KRITA_LIB_VERSION}
     SOVERSION ${GENERIC_KRITA_LIB_SOVERSION}
 )
+
+if (WIN32)
+    target_compile_definitions(kritagpu PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES)
+endif()
 
 target_include_directories(kritagpu
     PUBLIC

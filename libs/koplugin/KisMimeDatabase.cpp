@@ -180,6 +180,11 @@ void KisMimeDatabase::fillMimeData()
         mimeType.suffixes = QStringList() << "abr";
         s_mimeDatabase << mimeType;
 
+        mimeType.mimeType = "application/x-clipstudio-subtool";
+        mimeType.description = i18nc("description of a file type", "Clip Studio Paint Brush");
+        mimeType.suffixes = QStringList() << "sut";
+        s_mimeDatabase << mimeType;
+
         mimeType.mimeType = "application/x-krita-paintoppreset";
         mimeType.description = i18nc("description of a file type", "Krita Brush Preset");
         mimeType.suffixes = QStringList() << "kpp";

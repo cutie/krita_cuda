@@ -3,6 +3,16 @@
  */
 #include "KisCudaContext.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <QMutex>
 #include <QMutexLocker>
 #include <QOpenGLContext>
@@ -71,6 +81,10 @@ KisCudaContext::KisCudaContext()
 
     m_d->primaryDev = 0;
     cudaSetDevice(m_d->primaryDev);
+    // Avoid busy-spin polling in cuda-EvtHandlr when syncing streams/events
+    if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess) {
+        cudaGetLastError();
+    }
 
     int leastPriority = 0;
     int greatestPriority = 0;
@@ -93,6 +107,9 @@ KisCudaContext::KisCudaContext()
                 e0 = cudaSuccess;
             }
             cudaSetDevice(1);
+            if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess) {
+                cudaGetLastError();
+            }
             cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
             if (e1 == cudaErrorPeerAccessAlreadyEnabled) {
                 cudaGetLastError();
@@ -137,6 +154,9 @@ KisCudaContext::~KisCudaContext()
         }
         if (m_d->peerComputeStream) {
             cudaSetDevice(1);
+            if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess) {
+                cudaGetLastError();
+            }
             cudaStreamDestroy(m_d->peerComputeStream);
             cudaSetDevice(m_d->primaryDev);
         }

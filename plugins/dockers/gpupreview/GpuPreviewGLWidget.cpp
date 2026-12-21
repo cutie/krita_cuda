@@ -848,9 +848,63 @@ void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
 
 void GpuPreviewGLWidget::setFilter(GpuPreviewFilter filter)
 {
-    if (m_filter == filter) return;
+    if (m_filter == filter && m_gridLayout == GpuPreviewGridLayout::Single) return;
     m_filter = filter;
+    m_gridLayout = GpuPreviewGridLayout::Single;
     markDirtyAndSchedule(/*asyncSourceDirty=*/false);
+}
+
+void GpuPreviewGLWidget::gridDimensions(GpuPreviewGridLayout layout, int &cols, int &rows)
+{
+    switch (layout) {
+    case GpuPreviewGridLayout::Cols2x1: cols = 2; rows = 1; break;
+    case GpuPreviewGridLayout::Cols1x2: cols = 1; rows = 2; break;
+    case GpuPreviewGridLayout::Cols2x2: cols = 2; rows = 2; break;
+    case GpuPreviewGridLayout::Cols3x2: cols = 3; rows = 2; break;
+    case GpuPreviewGridLayout::Cols3x3: cols = 3; rows = 3; break;
+    case GpuPreviewGridLayout::Single:
+    default:                            cols = 1; rows = 1; break;
+    }
+}
+
+void GpuPreviewGLWidget::setGridLayout(GpuPreviewGridLayout layout)
+{
+    if (m_gridLayout == layout) return;
+    m_gridLayout = layout;
+    markDirtyAndSchedule(/*asyncSourceDirty=*/false);
+}
+
+void GpuPreviewGLWidget::setPaneFilter(int index, GpuPreviewFilter filter)
+{
+    if (index < 0 || index >= MaxPanes) return;
+    if (m_paneFilters[index] == filter) return;
+    m_paneFilters[index] = filter;
+    if (m_gridLayout != GpuPreviewGridLayout::Single) {
+        markDirtyAndSchedule(/*asyncSourceDirty=*/false);
+    }
+}
+
+GpuPreviewFilter GpuPreviewGLWidget::paneFilter(int index) const
+{
+    if (index < 0 || index >= MaxPanes) return GpuPreviewFilter::Normal;
+    return m_paneFilters[index];
+}
+
+void GpuPreviewGLWidget::setWaveletBlurScale(float scale)
+{
+    const float clamped = qBound(0.25f, scale, 3.0f);
+    if (std::abs(m_waveletBlurScale - clamped) < 1e-4f) return;
+    m_waveletBlurScale = clamped;
+    if (filterNeedsWavelet()) {
+        markDirtyAndSchedule(/*asyncSourceDirty=*/false);
+    }
+}
+
+void GpuPreviewGLWidget::setRespectCrop(bool respect)
+{
+    if (m_respectCrop == respect) return;
+    m_respectCrop = respect;
+    markDirtyAndSchedule(/*asyncSourceDirty=*/true);
 }
 
 void GpuPreviewGLWidget::setGreyscale(bool grey)
@@ -895,7 +949,14 @@ void GpuPreviewGLWidget::setLocked(bool locked)
         bool mirrored = false;
         QRectF rect = computeViewImageRect(mirrored);
         if (!rect.isEmpty()) {
+            const bool isNew = !m_lockedViews.contains(key);
             m_lockedViews.insert(key, GpuPreviewLockState{rect, mirrored});
+            if (isNew && m_canvas && m_canvas->imageView() && m_canvas->imageView()->document()) {
+                QObject *docObj = m_canvas->imageView()->document();
+                connect(docObj, &QObject::destroyed, this, [this, key]() {
+                    m_lockedViews.remove(key);
+                });
+            }
         }
     } else if (!locked && !key.isEmpty()) {
         m_lockedViews.remove(key);
@@ -1290,6 +1351,40 @@ QString GpuPreviewGLWidget::currentDocumentKey() const
     return QString::number(reinterpret_cast<quintptr>(m_canvas->imageView()->document()));
 }
 
+namespace {
+
+void collectPreviewCropBounds(KisNodeSP node, bool ignoredAncestor, QRect &unionRect)
+{
+    if (!node) return;
+    const QString name = node->name();
+    const bool ignored = ignoredAncestor || name.contains(QStringLiteral("[ignore]"), Qt::CaseInsensitive);
+    if (!ignored && name.contains(QStringLiteral("[crop]"), Qt::CaseInsensitive)) {
+        const QRect b = node->exactBounds();
+        if (!b.isEmpty()) {
+            unionRect = unionRect.isEmpty() ? b : unionRect.united(b);
+        }
+    }
+    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
+        collectPreviewCropBounds(child, ignored, unionRect);
+    }
+}
+
+QRectF resolvePreviewFrameBounds(KisImageSP image)
+{
+    if (!image) return {};
+    const QRect full = image->bounds();
+    if (full.isEmpty()) return {};
+    QRect crop;
+    collectPreviewCropBounds(image->root(), false, crop);
+    crop = crop.intersected(full);
+    if (!crop.isEmpty() && crop != full) {
+        return QRectF(crop);
+    }
+    return QRectF(full);
+}
+
+} // namespace
+
 QRectF GpuPreviewGLWidget::computeViewImageRect(bool &outMirrored) const
 {
     outMirrored = false;
@@ -1297,7 +1392,9 @@ QRectF GpuPreviewGLWidget::computeViewImageRect(bool &outMirrored) const
         return {};
     }
 
-    const QRectF imgBounds(m_canvas->image()->bounds());
+    const QRectF imgBounds = m_respectCrop
+                                 ? resolvePreviewFrameBounds(m_canvas->image())
+                                 : QRectF(m_canvas->image()->bounds());
     if (imgBounds.isEmpty()) {
         return {};
     }
@@ -1337,9 +1434,9 @@ float GpuPreviewGLWidget::distanceScaleForFilter() const
     }
 }
 
-bool GpuPreviewGLWidget::filterNeedsWavelet() const
+bool GpuPreviewGLWidget::singleFilterNeedsWavelet(GpuPreviewFilter f)
 {
-    switch (m_filter) {
+    switch (f) {
     case GpuPreviewFilter::FourSplitAltLadder:
     case GpuPreviewFilter::WaveletSheet:
     case GpuPreviewFilter::WaveletBase:
@@ -1353,6 +1450,22 @@ bool GpuPreviewGLWidget::filterNeedsWavelet() const
     default:
         return false;
     }
+}
+
+bool GpuPreviewGLWidget::filterNeedsWavelet() const
+{
+    if (m_gridLayout == GpuPreviewGridLayout::Single) {
+        return singleFilterNeedsWavelet(m_filter);
+    }
+    int cols = 1, rows = 1;
+    gridDimensions(m_gridLayout, cols, rows);
+    const int count = qMin(MaxPanes, cols * rows);
+    for (int i = 0; i < count; ++i) {
+        if (singleFilterNeedsWavelet(m_paneFilters[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void GpuPreviewGLWidget::initializeGL()
@@ -1609,7 +1722,7 @@ void GpuPreviewGLWidget::runWaveletPasses(int fboW, int fboH)
     // at every preview docker size.
     const int wavW = fboW;
     const int wavH = fboH;
-    const float refDim = std::max(64.0f, std::sqrt(float(wavW) * float(wavH)));
+    const float refDim = std::max(64.0f, std::sqrt(float(wavW) * float(wavH))) * m_waveletBlurScale;
     static constexpr float kRungFrac[4] = { 0.0035f, 0.0075f, 0.0160f, 0.0320f };
 
     ensureFbo(m_wavSrcFbo, wavW, wavH, GL_RGBA16F);
@@ -1840,15 +1953,38 @@ void GpuPreviewGLWidget::paintGL()
     const bool swapsAxes = (m_rotationSteps % 2) == 1;
     const double srcW = swapsAxes ? viewRect.height() : viewRect.width();
     const double srcH = swapsAxes ? viewRect.width()  : viewRect.height();
-    const double scale = std::min(double(vpW) / srcW, double(vpH) / srcH);
-    const int drawW = qMax(1, int(std::round(srcW * scale)));
-    const int drawH = qMax(1, int(std::round(srcH * scale)));
-    const int drawX = (vpW - drawW) / 2;
-    const int drawY = (vpH - drawH) / 2;
 
-    const float distScale = distanceScaleForFilter();
-    const int fboW = qMax(1, int(std::round(drawW * distScale)));
-    const int fboH = qMax(1, int(std::round(drawH * distScale)));
+    int gridCols = 1, gridRows = 1;
+    gridDimensions(m_gridLayout, gridCols, gridRows);
+    const bool multiPane = (gridCols > 1 || gridRows > 1);
+    const int cellGap = multiPane ? qMax(2, int(std::round(2.0 * dpr))) : 0;
+
+    int drawW = 1, drawH = 1, drawX = 0, drawY = 0;
+    int fboW = 1, fboH = 1;
+    if (multiPane) {
+        const int availW = qMax(1, vpW - cellGap * (gridCols - 1));
+        const int availH = qMax(1, vpH - cellGap * (gridRows - 1));
+        const double cellBoxW = double(availW) / gridCols;
+        const double cellBoxH = double(availH) / gridRows;
+        const double scale = std::min(cellBoxW / srcW, cellBoxH / srcH);
+        drawW = qMax(1, int(std::round(srcW * scale)));
+        drawH = qMax(1, int(std::round(srcH * scale)));
+        const int totalW = gridCols * drawW + cellGap * (gridCols - 1);
+        const int totalH = gridRows * drawH + cellGap * (gridRows - 1);
+        drawX = (vpW - totalW) / 2;
+        drawY = (vpH - totalH) / 2;
+        fboW = drawW;
+        fboH = drawH;
+    } else {
+        const double scale = std::min(double(vpW) / srcW, double(vpH) / srcH);
+        drawW = qMax(1, int(std::round(srcW * scale)));
+        drawH = qMax(1, int(std::round(srcH * scale)));
+        drawX = (vpW - drawW) / 2;
+        drawY = (vpH - drawH) / 2;
+        const float distScale = distanceScaleForFilter();
+        fboW = qMax(1, int(std::round(drawW * distScale)));
+        fboH = qMax(1, int(std::round(drawH * distScale)));
+    }
 
     auto *glCanvas = dynamic_cast<KisOpenGLCanvas2 *>(m_canvas->canvasWidget());
     KisOpenGLImageTexturesSP textures = glCanvas ? glCanvas->openGLImageTextures() : KisOpenGLImageTexturesSP();
@@ -1940,7 +2076,19 @@ void GpuPreviewGLWidget::paintGL()
     }
 
     m_vao.bind();
-    if (m_filter == GpuPreviewFilter::WaveletSheet) {
+    if (multiPane) {
+        int idx = 0;
+        for (int r = 0; r < gridRows; ++r) {
+            for (int c = 0; c < gridCols; ++c, ++idx) {
+                const int cx = drawX + c * (drawW + cellGap);
+                const int cy = drawY + (gridRows - 1 - r) * (drawH + cellGap);
+                const GpuPreviewFilter pf = paneFilter(idx);
+                glViewport(cx, cy, drawW, drawH);
+                m_filterProgram->setUniformValue("uMode", int(pf));
+                drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+        }
+    } else if (m_filter == GpuPreviewFilter::WaveletSheet) {
         // Draw each of the 4 wavelet rungs into its own quadrant
         // (TL=base/wav3, TR=coarse/wav2, BL=mid/wav1, BR=fine/wav0)
         const int halfW = qMax(1, drawW / 2);

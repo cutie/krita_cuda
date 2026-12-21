@@ -11,6 +11,16 @@
 #include "KisGpuProfiler.h"
 #include "KisGpuTileCache.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <QHash>
 #include <QOpenGLContext>
 #include <QtGui/qopengl.h>

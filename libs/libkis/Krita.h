@@ -198,6 +198,14 @@ public Q_SLOTS:
      */
     QMap<QString, Resource*> resources(QString &type) const;
 
+    /**
+     * @brief synchronizeFolderResources rescans the user's resource folder on disk
+     * (paintoppresets, brushes, patterns, etc.) and loads newly added files without
+     * restarting Krita.
+     * @return true if the folder storage was synchronized successfully.
+     */
+    bool synchronizeFolderResources();
+
 
     /**
      * @brief return all recent documents registered in the RecentFiles group of the kritarc

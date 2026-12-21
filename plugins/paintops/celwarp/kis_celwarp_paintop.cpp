@@ -35,11 +35,21 @@ KisCelWarpPaintOp::KisCelWarpPaintOp(const KisPaintOpSettingsSP settings, KisPai
     // Level-of-detail strokes are blocked in the option, but never warp a
     // scaled-down copy into the full-resolution session.
     if (dev && dev->defaultBounds()->currentLevelOfDetail() == 0) {
-        m_session = KisCelWarpSession::acquire(dev);
-        for (KisPaintDeviceSP other : painter->linkedDevices()) {
+        const QVector<KisPaintDeviceSP> linkedDevs = painter->linkedDevices();
+        QVector<KisPaintDeviceSP> allDevs;
+        allDevs.reserve(linkedDevs.size() + 1);
+        allDevs.append(dev);
+        for (const KisPaintDeviceSP &other : linkedDevs) {
+            allDevs.append(other);
+        }
+
+        const QVector<QSharedPointer<KisCelWarpSession>> sessions = KisCelWarpSession::acquireGroup(allDevs);
+        m_strokeEpoch = KisCelWarpSession::nextGroupEpoch();
+        m_session = sessions.first();
+        for (int i = 0; i < linkedDevs.size(); ++i) {
             Linked l;
-            l.session = KisCelWarpSession::acquire(other);
-            l.painter.reset(new KisPainter(other, painter->selection()));
+            l.session = sessions[i + 1];
+            l.painter.reset(new KisPainter(linkedDevs[i], painter->selection()));
             m_linked << l;
         }
     }
@@ -47,8 +57,8 @@ KisCelWarpPaintOp::KisCelWarpPaintOp(const KisPaintOpSettingsSP settings, KisPai
 
 KisCelWarpPaintOp::~KisCelWarpPaintOp()
 {
-    if (m_session) m_session->strokeFinished();
-    for (const Linked &l : m_linked) l.session->strokeFinished();
+    if (m_session) m_session->strokeFinished(m_strokeEpoch);
+    for (const Linked &l : m_linked) l.session->strokeFinished(m_strokeEpoch);
 }
 
 KisSpacingInformation KisCelWarpPaintOp::paintAt(const KisPaintInformation &info)

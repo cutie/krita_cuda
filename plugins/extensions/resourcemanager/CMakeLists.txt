@@ -1,3 +1,25 @@
+set(kritasutimporter_SOURCES
+    sut/KisSutParser.cpp
+    sut/KisSutToKritaConverter.cpp
+)
+
+add_library(kritasutimporter STATIC ${kritasutimporter_SOURCES})
+set_target_properties(kritasutimporter PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(kritasutimporter
+    PUBLIC
+        kritalibpaintop
+        kritalibbrush
+        kritaimage
+        kritaresources
+        kritapigment
+        kritastore
+        Qt${QT_MAJOR_VERSION}::Sql
+        ZLIB::ZLIB
+)
+
+add_executable(krita_sut_to_bundle sut/sut_to_bundle_main.cpp)
+target_link_libraries(krita_sut_to_bundle kritasutimporter kritaui Qt${QT_MAJOR_VERSION}::Widgets)
+
 set(kritaresourcemanager_SOURCES
     resourcemanager.cpp
     dlg_create_bundle.cpp
@@ -15,6 +37,7 @@ set(kritaresourcemanager_SOURCES
     wdg_resource_preview.cpp
     KisResourceItemViewer.cpp
     wdgtagpreview.cpp
+    sut/KisSutImportHelper.cpp
 )
 
 ki18n_wrap_ui(kritaresourcemanager_SOURCES
@@ -44,6 +67,10 @@ if(ANDROID)
 endif()
 
 kis_add_library(kritaresourcemanager MODULE ${kritaresourcemanager_SOURCES})
-target_link_libraries(kritaresourcemanager kritawidgets kritaui kritalibpaintop kritaresources kritaresourcewidgets)
+target_link_libraries(kritaresourcemanager kritasutimporter kritawidgets kritaui kritalibpaintop kritaresources kritaresourcewidgets)
 install(TARGETS kritaresourcemanager  DESTINATION ${KRITA_PLUGIN_INSTALL_DIR})
 install(FILES resourcemanager.xmlgui  DESTINATION ${KDE_INSTALL_DATADIR}/kritaplugins)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

@@ -169,7 +169,8 @@ public:
                              bool useOverlayMode,
                              QRect *outDirtyRect,
                              bool dabFlipH = false,
-                             bool dabFlipV = false);
+                             bool dabFlipV = false,
+                             qreal smudgeRadiusPortion = 0.0);
 
     /**
      * Universal GPU dab upload + composite for any Krita PaintOp writing via KisPainter::bltFixed / bitBlt.

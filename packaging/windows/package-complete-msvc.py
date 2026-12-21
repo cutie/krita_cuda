@@ -67,6 +67,12 @@ path_options.add_argument("--krita-install-dir", action='store',
 special_options = parser.add_argument_group("Special options")
 special_options.add_argument("--pre-zip-hook", action='store',
                              help="Specify a script to be called before packaging the zip archive, can be used to sign the binaries")
+special_options.add_argument("--cuda-bin-dir", action='store',
+                             help="Specify CUDA Toolkit bin dir containing cudart64_*.dll (auto-detected from CUDA_PATH/PATH if omitted)")
+special_options.add_argument("--extra-bundle", action='append', default=[],
+                             help="Extra .bundle file to pre-install into share/krita/bundles/ (can be repeated)")
+special_options.add_argument("--skip-debug-package", action='store_true',
+                             help="Skip creating the separate -dbg.zip PDB archive")
 
 args = parser.parse_args()
 
@@ -200,54 +206,82 @@ except:
     exit(1)
 
 print("\nCopying files...")
+# Detect Qt6 vs Qt5 build
+use_qt6 = os.path.isfile(f"{DEPS_INSTALL_DIR}\\bin\\Qt6Core.dll")
+qt_prefix = "Qt6" if use_qt6 else "Qt5"
+kf_dir = "kf6" if use_qt6 else "kf5"
+print(f"INFO: Detected {qt_prefix} Windows MSVC build")
+
+def safe_copy(src, dst):
+    if os.path.isfile(src):
+        shutil.copy(src, dst)
+
+def safe_xcopy_dir(src, dst, check=False):
+    if os.path.isdir(src):
+        subprocess.run(["xcopy", "/S", "/Y", "/I", src, dst], check=check)
+
 # krita.exe
 shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\krita.exe", f"{pkg_root}\\bin\\")
-shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\krita.com", f"{pkg_root}\\bin\\")
-if os.path.isfile(f"{KRITA_INSTALL_DIR}\\bin\\krita.pdb"):
-    shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\krita.pdb", f"{pkg_root}\\bin\\")
+safe_copy(f"{KRITA_INSTALL_DIR}\\bin\\krita.com", f"{pkg_root}\\bin\\")
+safe_copy(f"{KRITA_INSTALL_DIR}\\bin\\krita.pdb", f"{pkg_root}\\bin\\")
 # kritarunner.exe
-shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner.exe", f"{pkg_root}\\bin\\")
-if os.path.isfile(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner.pdb"):
-    shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner.pdb",
-                f"{pkg_root}\\bin\\")
-shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner_com.com",
-            f"{pkg_root}\\bin\\")
+safe_copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner.exe", f"{pkg_root}\\bin\\")
+safe_copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner.pdb", f"{pkg_root}\\bin\\")
+safe_copy(f"{KRITA_INSTALL_DIR}\\bin\\kritarunner_com.com", f"{pkg_root}\\bin\\")
 
 if os.path.isfile(f"{KRITA_INSTALL_DIR}\\bin\\FreehandStrokeBenchmark.exe"):
     shutil.copy(f"{KRITA_INSTALL_DIR}\\bin\\FreehandStrokeBenchmark.exe", f"{pkg_root}\\bin\\")
-    subprocess.run(["xcopy", "/S", "/Y", "/I",
-                   f"{DEPS_INSTALL_DIR}\\bin\\data\\", f"{pkg_root}\\bin\\data\\"])
+    safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\bin\\data\\", f"{pkg_root}\\bin\\data\\")
 
 # DLLs from bin/
-print("INFO: Copying all DLLs except Qt5 * from bin/")
+print(f"INFO: Copying all DLLs except {qt_prefix}* from bin/")
 files = glob.glob(f"{KRITA_INSTALL_DIR}\\bin\\*.dll")
 pdbs = glob.glob(f"{KRITA_INSTALL_DIR}\\bin\\*.pdb")
 for f in itertools.chain(files, pdbs):
-    if not os.path.basename(f).startswith("Qt5"):
+    if not os.path.basename(f).startswith(qt_prefix):
         shutil.copy(f, f"{pkg_root}\\bin")
 files = glob.glob(f"{DEPS_INSTALL_DIR}\\bin\\*.dll")
 for f in files:
     pdb = f"{os.path.dirname(f)}\\{os.path.splitext(os.path.basename(f))[0]}.pdb"
-    if not os.path.basename(f).startswith("Qt5"):
+    if not os.path.basename(f).startswith(qt_prefix):
         shutil.copy(f, f"{pkg_root}\\bin")
         if os.path.isfile(pdb):
             shutil.copy(pdb, f"{pkg_root}\\bin")
-# symsrv.yes for Dr. Mingw
-shutil.copy(f"{DEPS_INSTALL_DIR}\\bin\\symsrv.yes", f"{pkg_root}\\bin")
-# KF5 plugins may be placed at different locations depending on how Qt is built
-subprocess.run(["xcopy", "/S", "/Y", "/I",
-               f"{DEPS_INSTALL_DIR}\\lib\\plugins\\imageformats\\", f"{pkg_root}\\bin\\imageformats\\"])
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\plugins\\imageformats\\".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\bin\\imageformats\\"])
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\plugins\\kf5\\".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\bin\\kf5\\"])
 
-# Copy the sql drivers explicitly
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\plugins\\sqldrivers\\".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\bin\\sqldrivers"], check=True)
+# Bundle CUDA runtime DLL (cudart64_*.dll) when kritagpu.dll is present
+if os.path.isfile(f"{pkg_root}\\bin\\kritagpu.dll") or os.path.isfile(f"{KRITA_INSTALL_DIR}\\bin\\kritagpu.dll"):
+    cuda_bin = args.cuda_bin_dir
+    if not cuda_bin and os.environ.get("CUDA_PATH"):
+        cand = os.path.join(os.environ["CUDA_PATH"], "bin")
+        if os.path.isdir(cand):
+            cuda_bin = cand
+    if not cuda_bin:
+        nvcc_exe = shutil.which("nvcc.exe")
+        if nvcc_exe:
+            cuda_bin = os.path.dirname(nvcc_exe)
+    if cuda_bin and os.path.isdir(cuda_bin):
+        cudarts = glob.glob(os.path.join(cuda_bin, "cudart64_*.dll"))
+        for dll in cudarts:
+            print(f"INFO: Bundling CUDA runtime {dll}")
+            shutil.copy(dll, f"{pkg_root}\\bin\\")
+        if not cudarts:
+            warnings.warn(f"WARNING: kritagpu.dll present, but no cudart64_*.dll found in {cuda_bin}")
+    else:
+        warnings.warn("WARNING: kritagpu.dll present, but CUDA bin dir not found; cudart64_*.dll not bundled!")
+
+# symsrv.yes for Dr. Mingw (optional on MSVC/Craft)
+safe_copy(f"{DEPS_INSTALL_DIR}\\bin\\symsrv.yes", f"{pkg_root}\\bin")
+# KF plugins may be placed at different locations depending on how Qt is built
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\plugins\\imageformats\\", f"{pkg_root}\\bin\\imageformats\\")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\plugins\\imageformats\\", f"{pkg_root}\\bin\\imageformats\\")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\plugins\\{kf_dir}\\", f"{pkg_root}\\bin\\{kf_dir}\\")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\plugins\\{kf_dir}\\", f"{pkg_root}\\bin\\{kf_dir}\\")
+
+# Copy the sql drivers explicitly (required for Krita resourcecache.sqlite & CSP .sut importer)
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\plugins\\sqldrivers\\", f"{pkg_root}\\bin\\sqldrivers")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\plugins\\sqldrivers\\", f"{pkg_root}\\bin\\sqldrivers")
 
 # Qt Translations
-# it seems that windeployqt does these, but only * some * of these???
 os.makedirs(f"{pkg_root}\\bin\\translations", exist_ok=True)
 files = glob.glob(f"{DEPS_INSTALL_DIR}\\translations\\qt_*.qm")
 for f in files:
@@ -258,83 +292,87 @@ for f in files:
 # Krita plugins
 subprocess.run(["xcopy", "/Y", "{}\\lib\\kritaplugins\\*.dll".format(
     KRITA_INSTALL_DIR), f"{pkg_root}\\lib\\kritaplugins\\"], check=True)
-subprocess.run(["xcopy", "/Y", "{}\\lib\\kritaplugins\\*.pdb".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\lib\\kritaplugins\\"], check=True)
-if os.path.isdir(f"{DEPS_INSTALL_DIR}\\lib\\krita-python-libs"):
-    subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\lib\\krita-python-libs".format(DEPS_INSTALL_DIR), f"{pkg_root}\\lib\\krita-python-libs"], check=True)
-if os.path.isdir(f"{KRITA_INSTALL_DIR}\\lib\\krita-python-libs"):
-    subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\lib\\krita-python-libs".format(
-        KRITA_INSTALL_DIR), f"{pkg_root}\\lib\\krita-python-libs"], check=True)
-if os.path.isdir(f"{DEPS_INSTALL_DIR}\\lib\\site-packages"):
-    subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\lib\\site-packages".format(
-        DEPS_INSTALL_DIR), f"{pkg_root}\\lib\\site-packages"], check=True)
+if glob.glob(f"{KRITA_INSTALL_DIR}\\lib\\kritaplugins\\*.pdb"):
+    subprocess.run(["xcopy", "/Y", "{}\\lib\\kritaplugins\\*.pdb".format(
+        KRITA_INSTALL_DIR), f"{pkg_root}\\lib\\kritaplugins\\"], check=True)
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\krita-python-libs", f"{pkg_root}\\lib\\krita-python-libs")
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\lib\\krita-python-libs", f"{pkg_root}\\lib\\krita-python-libs")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\site-packages", f"{pkg_root}\\lib\\site-packages")
 
-# MLT plugins and their data
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\lib\\mlt".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\lib\\mlt"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\mlt".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\share\\mlt"], check=True)
+# MLT plugins and their data (optional)
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\lib\\mlt", f"{pkg_root}\\lib\\mlt")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\share\\mlt", f"{pkg_root}\\share\\mlt")
 
-# Fontconfig
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\etc\\fonts".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\etc\\fonts"], check=True)
+# Fontconfig (optional)
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\etc\\fonts", f"{pkg_root}\\etc\\fonts")
 
 # Share
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\color".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\share\\color"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\color-schemes".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\share\\color-schemes"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\icons".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\share\\icons"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\krita".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\share\\krita"])
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\kritaplugins".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\share\\kritaplugins"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\kf5".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\share\\kf5"], check=True)
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\mime".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\share\\mime"], check=True)
-# Python libs are copied by share\krita above
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\color", f"{pkg_root}\\share\\color")
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\color-schemes", f"{pkg_root}\\share\\color-schemes")
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\icons", f"{pkg_root}\\share\\icons")
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\krita", f"{pkg_root}\\share\\krita")
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\kritaplugins", f"{pkg_root}\\share\\kritaplugins")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\share\\{kf_dir}", f"{pkg_root}\\share\\{kf_dir}")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\share\\mime", f"{pkg_root}\\share\\mime")
+
+# Copy any extra custom bundles (e.g. ClipStudioPaint_Brushes.bundle)
+if args.extra_bundle:
+    os.makedirs(f"{pkg_root}\\share\\krita\\bundles", exist_ok=True)
+    for bpath in args.extra_bundle:
+        if os.path.isfile(bpath):
+            print(f"INFO: Including extra bundle {bpath}")
+            shutil.copy(bpath, f"{pkg_root}\\share\\krita\\bundles\\")
+        else:
+            warnings.warn(f"WARNING: Extra bundle not found: {bpath}")
+
 # Copy locale to bin
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\locale".format(
-    KRITA_INSTALL_DIR), f"{pkg_root}\\bin\\locale"])
-subprocess.run(["xcopy", "/S", "/Y", "/I", "{}\\share\\locale".format(
-    DEPS_INSTALL_DIR), f"{pkg_root}\\bin\\locale"], check=True)
+safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\share\\locale", f"{pkg_root}\\bin\\locale")
+safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\share\\locale", f"{pkg_root}\\bin\\locale")
 
-# Copy shortcut link from source (can't create it dynamically)
-shutil.copy(f"{KRITA_SRC_DIR}\\packaging\\windows\\krita.lnk", pkg_root)
-shutil.copy(
-    f"{KRITA_SRC_DIR}\\packaging\\windows\\krita-minimal.lnk", pkg_root)
-shutil.copy(
-    f"{KRITA_SRC_DIR}\\packaging\\windows\\krita-animation.lnk", pkg_root)
+# Copy shortcut link and qt.conf from source
+safe_copy(f"{KRITA_SRC_DIR}\\packaging\\windows\\krita.lnk", pkg_root)
+safe_copy(f"{KRITA_SRC_DIR}\\packaging\\windows\\krita-minimal.lnk", pkg_root)
+safe_copy(f"{KRITA_SRC_DIR}\\packaging\\windows\\krita-animation.lnk", pkg_root)
+safe_copy(f"{KRITA_SRC_DIR}\\packaging\\windows\\qt.conf", f"{pkg_root}\\bin\\")
 
-QMLDIR_ARGS = ["--qmldir", f"{DEPS_INSTALL_DIR}\\qml"]
+QMLDIR_ARGS = []
+if os.path.isdir(f"{DEPS_INSTALL_DIR}\\qml"):
+    QMLDIR_ARGS.extend(["--qmldir", f"{DEPS_INSTALL_DIR}\\qml"])
 if os.path.isdir(f"{KRITA_INSTALL_DIR}\\lib\\qml"):
-    subprocess.run(["xcopy", "/S", "/Y", "/I",
-                   f"{KRITA_INSTALL_DIR}\\lib\\qml", f"{pkg_root}\\bin\\"], check=True)
-    # This doesn't really seem to do anything
+    safe_xcopy_dir(f"{KRITA_INSTALL_DIR}\\lib\\qml", f"{pkg_root}\\bin\\")
     QMLDIR_ARGS.extend(["--qmldir", f"{KRITA_INSTALL_DIR}\\lib\\qml"])
 
-# windeployqt
-subprocess.run(["windeployqt.exe", *QMLDIR_ARGS, "--release", "-gui", "-core", "-concurrent", "-network", "-printsupport", "-svg",
-               "-xml", "-sql", "-qml", "-quick", "-quickwidgets", f"{pkg_root}\\bin\\krita.exe", f"{pkg_root}\\bin\\krita.dll"], check=True)
+# windeployqt (Qt6 or Qt5)
+windeployqt = shutil.which("windeployqt6.exe") if use_qt6 else None
+if not windeployqt:
+    windeployqt = shutil.which("windeployqt.exe") or "windeployqt.exe"
+deploy_targets = [f"{pkg_root}\\bin\\krita.exe"]
+if os.path.isfile(f"{pkg_root}\\bin\\krita.dll"):
+    deploy_targets.append(f"{pkg_root}\\bin\\krita.dll")
+if os.path.isfile(f"{pkg_root}\\bin\\kritagpu.dll"):
+    deploy_targets.append(f"{pkg_root}\\bin\\kritagpu.dll")
+qt_modules = ["--release", "--gui", "--core", "--concurrent", "--network",
+              "--printsupport", "--svg", "--xml", "--sql", "--opengl"]
+if use_qt6:
+    qt_modules.extend(["--openglwidgets", "--core5compat"])
+if QMLDIR_ARGS:
+    qt_modules.extend(["--qml", "--quick", "--quickwidgets"])
+subprocess.run([windeployqt, *QMLDIR_ARGS, *qt_modules, *deploy_targets], check=True)
 
 # ffmpeg
 if os.path.exists(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg.exe"):
     shutil.copy(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg.exe", f"{pkg_root}\\bin")
-    shutil.copy(f"{DEPS_INSTALL_DIR}\\bin\\ffprobe.exe", f"{pkg_root}\\bin")
-    shutil.copy(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg_LICENSE.txt",
-                f"{pkg_root}\\bin")
-    shutil.copy(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg_README.txt",
-                f"{pkg_root}\\bin")
+    safe_copy(f"{DEPS_INSTALL_DIR}\\bin\\ffprobe.exe", f"{pkg_root}\\bin")
+    safe_copy(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg_LICENSE.txt", f"{pkg_root}\\bin")
+    safe_copy(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg_README.txt", f"{pkg_root}\\bin")
 
-# Copy embedded Python
-subprocess.run(["xcopy", "/S", "/Y", "/I",
-               f"{DEPS_INSTALL_DIR}\\python", f"{pkg_root}\\python"], check=True)
-if os.path.exists(f"{pkg_root}\\python\\python.exe"):
-    os.remove(f"{pkg_root}\\python\\python.exe")
-if os.path.exists(f"{pkg_root}\\python\\pythonw.exe"):
-    os.remove(f"{pkg_root}\\python\\pythonw.exe")
+# Copy embedded Python (optional)
+if os.path.isdir(f"{DEPS_INSTALL_DIR}\\python"):
+    safe_xcopy_dir(f"{DEPS_INSTALL_DIR}\\python", f"{pkg_root}\\python")
+    if os.path.exists(f"{pkg_root}\\python\\python.exe"):
+        os.remove(f"{pkg_root}\\python\\python.exe")
+    if os.path.exists(f"{pkg_root}\\python\\pythonw.exe"):
+        os.remove(f"{pkg_root}\\python\\pythonw.exe")
 
 # Remove Python cache files
 for d in os.walk(pkg_root):
@@ -373,13 +411,15 @@ if args.pre_zip_hook:
 
 print("\nPackaging stripped binaries...")
 subprocess.run([os.environ["SEVENZIP_EXE"], "a", "-tzip",
-               f"{pkg_name}.zip", f"{pkg_root}\\", "-xr!**\*.pdb"], check=True)
+               f"{pkg_name}.zip", f"{pkg_root}\\", "-xr!**\\*.pdb"], check=True)
 print("--------\n")
-print("Packaging debug info...")
-# (note that the top-level package dir is not included)
-subprocess.run([os.environ["SEVENZIP_EXE"], "a", "-tzip",
-               f"{pkg_name}-dbg.zip", "-r", f"{pkg_root}\\**\\*.pdb"], check=True)
-print("--------\n")
+skip_dbg = args.skip_debug_package or (os.environ.get("KRITA_SKIP_DEBUG_PACKAGE", "") in ("1", "true", "TRUE"))
+if not skip_dbg and glob.glob(f"{pkg_root}\\**\\*.pdb", recursive=True):
+    print("Packaging debug info...")
+    # (note that the top-level package dir is not included)
+    subprocess.run([os.environ["SEVENZIP_EXE"], "a", "-tzip",
+                   f"{pkg_name}-dbg.zip", "-r", f"{pkg_root}\\**\\*.pdb"], check=True)
+    print("--------\n")
 
 print("\n")
 print(f"Krita packaged as {pkg_name}.zip")

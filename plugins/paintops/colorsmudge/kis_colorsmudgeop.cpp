@@ -190,8 +190,6 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
             fallbackReason = "gradientmap_tip";
         } else if (m_paintThicknessOption.isChecked()) {
             fallbackReason = "paint_thickness_enabled";
-        } else if (m_smudgeRadiusOption.isChecked()) {
-            fallbackReason = "smudge_radius_enabled";
         }
 
         if (!fallbackReason) {
@@ -274,7 +272,8 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                                              m_overlayModeData.isChecked,
                                              &gpuDirty,
                                              flipH,
-                                             flipV)) {
+                                             flipV,
+                                             smudgeRadiusPortion)) {
                     totalDirty |= gpuDirty;
                 } else {
                     allOk = false;

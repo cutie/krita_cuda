@@ -26,6 +26,7 @@
 #include <KisResourceUserOperations.h>
 
 #include "DlgResourceTypeForFile.h"
+#include "sut/KisSutImportHelper.h"
 
 // ------------ Warnings dialog ---------------
 class FailureReasonsDialog : public KoDialog
@@ -142,8 +143,15 @@ void ResourceImporter::importResources(QString startPath)
     failedFiles.insert(CancelledByTheUser, QStringList());
 
 
+    QStringList sutFiles;
+
     for (int i = 0; i < filenames.count(); i++) {
         QString mimetype = KisMimeDatabase::mimeTypeForFile(filenames[i]);
+        if (mimetype == QLatin1String("application/x-clipstudio-subtool")
+            || filenames[i].endsWith(QLatin1String(".sut"), Qt::CaseInsensitive)) {
+            sutFiles << filenames[i];
+            continue;
+        }
         if (m_storagesMimetypes.contains(mimetype)) {
             if (debug) qCritical() << "We're loading a storage here: " << filenames[i];
 
@@ -271,6 +279,15 @@ void ResourceImporter::importResources(QString startPath)
         }
     }
 
+    if (!sutFiles.isEmpty()) {
+        const KisSutImportSummary sutSummary = KisSutImportHelper::importFiles(sutFiles, m_widgetParent, true);
+        if (sutSummary.failedCount > 0 && sutSummary.importedCount == 0) {
+            failedFiles[ResourceCannotBeLoaded] << sutFiles;
+        } else if (sutSummary.importedCount > 0) {
+            successfullyImportedFiles << sutFiles;
+        }
+    }
+
     if (debug) qCritical() << "Failed files: " << failedFiles;
     if (debug) qCritical() << "Successfully imported files: " << successfullyImportedFiles;
 
@@ -330,6 +347,7 @@ void ResourceImporter::prepareTypesMaps()
     m_allMimetypes << m_storagesMimetypes;
     m_allMimetypes << m_zipMimetypes;
     m_allMimetypes << mimetypes;
+    m_allMimetypes << QStringLiteral("application/x-clipstudio-subtool");
 
 
     m_allMimetypes.removeDuplicates();

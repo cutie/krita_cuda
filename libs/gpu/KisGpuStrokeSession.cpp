@@ -13,6 +13,7 @@
 #include <QMutexLocker>
 #include <QRegion>
 #include <QSet>
+#include <QtMath>
 
 #include <KoAlphaDarkenParamsWrapper.h>
 #include <KoColor.h>
@@ -40,6 +41,7 @@
 #include <kis_node.h>
 #include <kis_paint_device.h>
 #include <kis_paint_layer.h>
+#include <kis_painter.h>
 #include <kis_psd_layer_style.h>
 #include <kis_projection_leaf.h>
 #include <kis_selection.h>
@@ -2722,7 +2724,8 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
                                               bool useOverlayMode,
                                               QRect *outDirtyRect,
                                               bool dabFlipH,
-                                              bool dabFlipV)
+                                              bool dabFlipV,
+                                              qreal smudgeRadiusPortion)
 {
     if (!m_d->active || !brush) return false;
     QMutexLocker lock(&m_d->strokeMutex);
@@ -2754,7 +2757,17 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
 
     const QPoint srcDelta = (lastCenterPos - newCenterPos).toPoint();
     const QRect srcRect = (dabRect.translated(srcDelta)) & m_d->imageBounds;
-    m_d->prepareBackdropAndStackForRect(dabRect | srcRect, st);
+    const float dullRadiusPx = (isDullingMode && smudgeRadiusPortion > 0.0)
+        ? float(std::clamp(smudgeRadiusPortion, 0.0, 3.0) * 0.5 * std::min(unclippedDabRect.width(), unclippedDabRect.height()))
+        : 0.0f;
+    QRect dullSampleRect;
+    {
+        const QRect prevDab = dabRect.translated(srcDelta);
+        const QPoint c = (srcRect.isEmpty() ? dabRect : prevDab).center();
+        const int rPad = int(std::ceil(dullRadiusPx));
+        dullSampleRect = QRect(c.x() - rPad, c.y() - rPad, rPad * 2 + 1, rPad * 2 + 1) & m_d->imageBounds;
+    }
+    m_d->prepareBackdropAndStackForRect(dabRect | srcRect | dullSampleRect, st);
 
     const int cw = dabRect.width();
     const int ch = dabRect.height();
@@ -2780,8 +2793,9 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     m_d->smudgeCarryH = ch;
 
     const KisGpuLayerMirror *pickupMirror = useOverlayMode ? m_d->imgRes->projectionMirror.get() : m_d->activeMirror.get();
-    // the blend reads the canvas under the dab and under the previous dab
-    const QRect lookupRect = srcRect.isEmpty() ? dabRect : (dabRect | srcRect);
+    // the blend reads the canvas under the dab, under the previous dab, and inside the dulling radius
+    QRect lookupRect = srcRect.isEmpty() ? dabRect : (dabRect | srcRect);
+    if (!dullSampleRect.isEmpty()) lookupRect |= dullSampleRect;
     const int tc0 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.left());
     const int tc1 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.right());
     const int tr0 = KisGpuLayerMirror::pixelToMacroCoord(lookupRect.top());
@@ -2827,6 +2841,7 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
         const QPoint c = (srcRect.isEmpty() ? dabRect : prevDab).center();
         sp.dullX = qBound(lookupRect.left(), c.x(), lookupRect.right());
         sp.dullY = qBound(lookupRect.top(), c.y(), lookupRect.bottom());
+        sp.dullRadiusPx = dullRadiusPx;
     }
 
     maskDp.minX = dabRect.left();
@@ -3176,9 +3191,42 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         }
     }
 
-    // Recompute any ancestor group projections so CPU readers / subsequent strokes on sibling layers stay coherent
+    // Recompute any ancestor group projections so CPU readers / subsequent strokes on sibling layers stay coherent.
+    // KisGroupLayer::projectionPlane()->recalculate() only copies grp->original() -> grp->projection();
+    // for isolated groups with multiple children (where original() is the group's own cached projection device),
+    // we must composite the group's children into lazyDestinationForSubtreeComposition() first!
     for (KisGroupLayerSP &grp : m_d->ancestorGroups) {
-        if (grp && grp->projectionPlane()) {
+        if (!grp || grp->passThroughMode()) {
+            continue;
+        }
+        if (KisPaintDeviceSP grpDst = grp->lazyDestinationForSubtreeComposition()) {
+            grpDst->clear(dirty);
+            KisPainter gc(grpDst);
+            std::function<void(KisNode *)> applyChildren = [&](KisNode *parentNode) {
+                for (KisNodeSP child = parentNode->firstChild(); child; child = child->nextSibling()) {
+                    KisLayer *cl = qobject_cast<KisLayer *>(child.data());
+                    if (!cl || cl->isFakeNode()) {
+                        continue;
+                    }
+                    KisGroupLayer *childGrp = qobject_cast<KisGroupLayer *>(cl);
+                    if (childGrp && childGrp->passThroughMode()) {
+                        if (childGrp->visible()) {
+                            applyChildren(childGrp);
+                        }
+                        continue;
+                    }
+                    if (!cl->projectionLeaf()->visible()) {
+                        continue;
+                    }
+                    if (cl->projectionPlane()) {
+                        cl->projectionPlane()->apply(&gc, dirty);
+                    }
+                }
+            };
+            applyChildren(grp.data());
+            gc.end();
+        }
+        if (grp->projectionPlane()) {
             grp->projectionPlane()->recalculate(dirty, grp, KisRenderPassFlag::None);
         }
     }

@@ -517,6 +517,9 @@ void TransformStrokeStrategy::initStrokeCallback()
     }
 
     Q_FOREACH(KisNodeSP node, m_rootNodes) {
+        if (!node || !node->graphListener()) {
+            continue;
+        }
         KisSelectionMaskSP overlaySelectionMask =
                 dynamic_cast<KisSelectionMask*>(node->graphListener()->graphOverlayNode());
         if (overlaySelectionMask) {
@@ -529,7 +532,7 @@ void TransformStrokeStrategy::initStrokeCallback()
         KisNodeSP rootNode = m_rootNodes[0];
         rootNode = KisTransformUtils::tryOverrideRootToTransformMask(rootNode);
 
-        if (rootNode->inherits("KisTransformMask") && rootNode->projectionLeaf()->isDroppedNode()) {
+        if (rootNode && rootNode->inherits("KisTransformMask") && rootNode->projectionLeaf()->isDroppedNode()) {
             rootNode.clear();
             m_processedNodes.clear();
 

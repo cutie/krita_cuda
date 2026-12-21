@@ -4,6 +4,7 @@
 #ifndef ANIM_TOOLS_PLUGIN_H
 #define ANIM_TOOLS_PLUGIN_H
 
+#include <QPointer>
 #include <QSet>
 #include <QUuid>
 #include <QVariantList>
@@ -43,11 +44,12 @@ private Q_SLOTS:
     void slotStepForward();
 
 private:
+    AnimTimelineRuler *ensureRuler();
     void jumpToKeyframeIndex(int oneBasedIndex);
     void applyFrameLockState(KisNodeSP node);
 
     AnimScrubber *m_scrubber = nullptr;
-    AnimTimelineRuler *m_ruler = nullptr;
+    QPointer<AnimTimelineRuler> m_ruler;
 
     QSet<QUuid> m_lockedLayers;
     bool m_hasSavedClipRange = false;

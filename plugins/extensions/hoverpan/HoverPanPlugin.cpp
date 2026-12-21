@@ -782,7 +782,17 @@ void HoverPanPlugin::slotVTick()
     if (m_vAxis == VAxis::Opacity) {
         const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
         const double mult = (mods & Qt::ControlModifier) ? 0.25 : 1.0;
-        int pct = m_vStartOpacityPct + int(std::round((dy * mult * 100.0) / double(kVOpacitySpanPx)));
+        const int rawPct = m_vStartOpacityPct + int(std::round((dy * mult * 100.0) / double(kVOpacitySpanPx)));
+        int pct = rawPct;
+        if (rawPct <= 0) {
+            pct = 0;
+            m_vStartOpacityPct = 0;
+            m_vStartPos.setY(cur.y());
+        } else if (rawPct >= 100) {
+            pct = 100;
+            m_vStartOpacityPct = 100;
+            m_vStartPos.setY(cur.y());
+        }
         if (mods & Qt::ShiftModifier) {
             pct = int(std::round(pct / 5.0)) * 5;
         }
@@ -957,7 +967,17 @@ void HoverPanPlugin::slotGTick()
     if (m_gAxis == GAxis::Threshold) {
         const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
         const double mult = (mods & Qt::ControlModifier) ? 0.25 : 1.0;
-        int val = m_gStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        const int rawVal = m_gStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        int val = rawVal;
+        if (rawVal <= 1) {
+            val = 1;
+            m_gStartThreshold = 1;
+            m_gStartPos.setY(cur.y());
+        } else if (rawVal >= 100) {
+            val = 100;
+            m_gStartThreshold = 100;
+            m_gStartPos.setY(cur.y());
+        }
         if (mods & Qt::ShiftModifier) {
             val = std::max(1, int(std::round(val / 5.0)) * 5);
         }
@@ -966,8 +986,18 @@ void HoverPanPlugin::slotGTick()
         if (m_hud) m_hud->showThreshold(val, cur);
     } else if (m_gAxis == GAxis::GrowShrink) {
         const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
-        int deltaPx = int(std::round(double(dx) / double(kGGrowStepPx)));
-        int val = m_gStartGrow + deltaPx;
+        const int deltaPx = int(std::round(double(dx) / double(kGGrowStepPx)));
+        const int rawVal = m_gStartGrow + deltaPx;
+        int val = rawVal;
+        if (rawVal <= kGGrowMin) {
+            val = kGGrowMin;
+            m_gStartGrow = kGGrowMin;
+            m_gStartPos.setX(cur.x());
+        } else if (rawVal >= kGGrowMax) {
+            val = kGGrowMax;
+            m_gStartGrow = kGGrowMax;
+            m_gStartPos.setX(cur.x());
+        }
         if (mods & Qt::ShiftModifier) {
             val = int(std::round(val / 5.0)) * 5;
         }
@@ -1141,7 +1171,17 @@ void HoverPanPlugin::slotFTick()
     if (m_fAxis == FAxis::Threshold) {
         const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
         const double mult = (mods & Qt::ControlModifier) ? 0.25 : 1.0;
-        int val = m_fStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        const int rawVal = m_fStartThreshold + int(std::round((dy * mult * 99.0) / double(kGThresholdSpanPx)));
+        int val = rawVal;
+        if (rawVal <= 1) {
+            val = 1;
+            m_fStartThreshold = 1;
+            m_fStartPos.setY(cur.y());
+        } else if (rawVal >= 100) {
+            val = 100;
+            m_fStartThreshold = 100;
+            m_fStartPos.setY(cur.y());
+        }
         if (mods & Qt::ShiftModifier) {
             val = std::max(1, int(std::round(val / 5.0)) * 5);
         }
@@ -1150,8 +1190,18 @@ void HoverPanPlugin::slotFTick()
         if (m_hud) m_hud->showThreshold(val, cur);
     } else if (m_fAxis == FAxis::CloseGap) {
         const Qt::KeyboardModifiers mods = QApplication::keyboardModifiers();
-        int deltaPx = int(std::round(double(dx) / double(kFCloseGapStepPx)));
-        int val = m_fStartCloseGap + deltaPx;
+        const int deltaPx = int(std::round(double(dx) / double(kFCloseGapStepPx)));
+        const int rawVal = m_fStartCloseGap + deltaPx;
+        int val = rawVal;
+        if (rawVal <= 0) {
+            val = 0;
+            m_fStartCloseGap = 0;
+            m_fStartPos.setX(cur.x());
+        } else if (rawVal >= kFCloseGapMax) {
+            val = kFCloseGapMax;
+            m_fStartCloseGap = kFCloseGapMax;
+            m_fStartPos.setX(cur.x());
+        }
         if (mods & Qt::ShiftModifier) {
             val = int(std::round(val / 4.0)) * 4;
         }

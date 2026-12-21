@@ -806,6 +806,48 @@ private Q_SLOTS:
         CHECK_CASE(runCase("flood fill alpha-locked, on the lines", b, fillAt({210, 384}), nullptr, true),
                    "flood fill lines");
     }
+
+    // ---- cross-layer group projection coherency --------------------------
+
+    void testDrawInGroupThenEraseOnSiblingLayer()
+    {
+        // Reproduces: draw on Layer A inside an isolated multi-child group G,
+        // then switch to sibling Layer B outside G and erase. Previously,
+        // commitStrokeToCpu() only called grp->projectionPlane()->recalculate()
+        // without recompositing G's children into G->original(), so erasing on
+        // Layer B composited from G's stale projection and appeared to erase
+        // Layer A until G/Layer A was toggled!
+        Build b = [] {
+            Scene s;
+            s.image = newImage();
+            layer(s, "bg", nullptr, QRect(0, 0, 768, 768), 11, 255);
+            KisGroupLayerSP g = group(s, "grp");
+            layer(s, "grp_base", g, QRect(100, 100, 500, 500), 22, 120);
+            s.active = layer(s, "grp_draw", g, QRect(), 0);
+            layer(s, "sibling_erase", nullptr, QRect(150, 150, 400, 400), 33, 180);
+            finish(s);
+            return s;
+        };
+        Act a = [](Scene &s) {
+            // 1. Draw opaque stroke on grp_draw inside isolated group G (build-up for exact CPU/GPU parity)
+            StrokeSpec drawSpec;
+            drawSpec.paintAction = 1;
+            drawSpec.color = QColor(230, 30, 40);
+            drawSpec.opacity = 1.0;
+            drawSpec.path = {QPointF(160, 360), QPointF(600, 360)};
+            stroke(s.image, s.nodes["grp_draw"], drawSpec);
+
+            // 2. Switch to sibling_erase outside G and erase across the exact same area
+            StrokeSpec eraseSpec;
+            eraseSpec.paintAction = 1;
+            eraseSpec.op = COMPOSITE_ERASE;
+            eraseSpec.opacity = 1.0;
+            eraseSpec.path = {QPointF(160, 360), QPointF(600, 360)};
+            stroke(s.image, s.nodes["sibling_erase"], eraseSpec);
+        };
+        CHECK_CASE(runCase("draw in isolated group then erase on sibling", b, a),
+                   "group projection coherency on sibling erase");
+    }
 };
 
 KISTEST_MAIN(KisGpuStackSemanticsTest)

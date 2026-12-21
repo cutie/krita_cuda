@@ -1059,8 +1059,40 @@ __global__ void colorSmudgeCarryUpdateKernel(float4 *carryBuf,
         // smearing: the previous dab's area over this one at smudgeRate * opacity
         applyGeneralBlend(smearOp, canvasPx, 1.0f, sp.smudgeRate * sp.opacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
     } else {
-        // dulling: towards the previous dab's centre colour at 0.8 * smudgeRate * opacity
-        applyGeneralBlend(smearOp, fetch(sp.dullX, sp.dullY), 1.0f, 0.8f * sp.smudgeRate * sp.opacity,
+        // dulling: towards the previous dab's centre colour (or circular average when SmudgeRadius > 0)
+        float4 dullCol;
+        if (sp.dullRadiusPx > 0.75f) {
+            const float r = sp.dullRadiusPx;
+            const float r2 = r * r;
+            const float step = fmaxf(1.0f, r * 0.25f);
+            const int halfN = min(4, int(ceilf(r / step)));
+            float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f, sumA = 0.0f;
+            float wColor = 0.0f;
+            float wCount = 0.0f;
+            for (int oy = -halfN; oy <= halfN; ++oy) {
+                const float dy = float(oy) * step;
+                for (int ox = -halfN; ox <= halfN; ++ox) {
+                    const float dx = float(ox) * step;
+                    if (dx * dx + dy * dy > r2) continue;
+                    const float4 s = fetch(sp.dullX + __float2int_rn(dx), sp.dullY + __float2int_rn(dy));
+                    const float a = clamp01(s.w);
+                    sumR += s.x * a;
+                    sumG += s.y * a;
+                    sumB += s.z * a;
+                    sumA += a;
+                    wColor += a;
+                    wCount += 1.0f;
+                }
+            }
+            if (wCount > 0.0f && wColor > 1e-6f) {
+                dullCol = make_float4(sumR / wColor, sumG / wColor, sumB / wColor, sumA / wCount);
+            } else {
+                dullCol = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            dullCol = fetch(sp.dullX, sp.dullY);
+        }
+        applyGeneralBlend(smearOp, dullCol, 1.0f, 0.8f * sp.smudgeRate * sp.opacity,
                           CHANNEL_MASK_ALL, isFloatFmt, blend);
     }
     const float colorRateOpacity = sp.colorRate * sp.colorRate * sp.opacity;

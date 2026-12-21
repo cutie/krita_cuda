@@ -18,6 +18,7 @@ class QComboBox;
 class QToolButton;
 class KisCanvas2;
 class KisViewManager;
+class GpuPreviewSettingsPopup;
 
 class GpuPreviewHistogramBar : public QWidget
 {
@@ -59,10 +60,12 @@ private Q_SLOTS:
     void slotPlayingChanged(bool playing);
     void slotPlayableChanged(bool playable);
     void slotTogglePlayAll();
+    void slotShowSettings();
 
 private:
     void loadSettings();
     void saveSettings();
+    void updateGearButtonStyle();
 
     int m_slot = 1;
     QPointer<KisCanvas2> m_canvas;
@@ -76,6 +79,8 @@ private:
     QToolButton *m_lockBtn = nullptr;
     QToolButton *m_playBtn = nullptr;
     QToolButton *m_histBtn = nullptr;
+    QToolButton *m_gearBtn = nullptr;
+    GpuPreviewSettingsPopup *m_settingsPopup = nullptr;
 };
 
 #endif // GPU_PREVIEW_DOCK_H

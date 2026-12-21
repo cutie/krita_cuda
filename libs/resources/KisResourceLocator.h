@@ -122,6 +122,9 @@ public:
     /// This updates the "fontregistry" storage. Called when the font directories change;
     void updateFontStorage();
 
+    /// Rescans the user folder storage on disk and synchronizes new/updated resources into the cache DB.
+    bool synchronizeFolderStorage();
+
 Q_SIGNALS:
 
     void progressMessage(const QString&);

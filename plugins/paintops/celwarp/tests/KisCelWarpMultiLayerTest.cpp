@@ -267,6 +267,108 @@ private Q_SLOTS:
             }
         }
     }
+
+    /// Regression: warping Layer A alone, then selecting A + B and warping both
+    /// together must not offset A vs B due to A retaining a stale warp grid.
+    void testMultiLayerStaysAlignedAfterSingleLayerWarp()
+    {
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 128, 128, cs, "desync1");
+        KisPaintLayerSP a = new KisPaintLayer(image, "a", OPACITY_OPAQUE_U8);
+        KisPaintLayerSP b = new KisPaintLayer(image, "b", OPACITY_OPAQUE_U8);
+        for (KisPaintLayerSP l : {a, b}) {
+            image->addNode(l);
+            l->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+            l->paintDevice()->fill(QRect(44, 24, 16, 80), KoColor(Qt::black, cs));
+        }
+        image->waitForDone();
+
+        // Warp A alone first (populates A's session with a displaced grid)
+        stroke(image, a, {a}, {QPointF(52, 64), QPointF(76, 64)}, 60);
+        // Warp B separately to match A's pixels? No: reset A's pixels to match B
+        // by painting a fresh copy onto B? Even cleaner: warp A in the top half,
+        // keep the bottom half untouched on both A and B, then warp both together
+        // across the whole vertical bar and compare a fresh untouched-bottom band,
+        // OR simply copy A's warped pixels onto a brand-new layer C and warp A + C!
+        KisPaintLayerSP c = new KisPaintLayer(image, "c", OPACITY_OPAQUE_U8);
+        image->addNode(c);
+        c->paintDevice()->makeCloneFrom(a->paintDevice(), QRect(0, 0, 128, 128));
+        image->waitForDone();
+        QCOMPARE(bytes(a->paintDevice()), bytes(c->paintDevice()));
+
+        // Now A has an active warped session while C has none: warping A + C together
+        // must produce identical pixels on both layers (no offset/drift).
+        stroke(image, a, {a, c}, {QPointF(64, 64), QPointF(64, 90)}, 60);
+        QCOMPARE(bytes(c->paintDevice()), bytes(a->paintDevice()));
+    }
+
+    /// Regression: warping A + B together, editing A with another tool (resetting A),
+    /// then warping A + B together again must not leave B on a stale warp grid.
+    void testMultiLayerStaysAlignedAfterExternalEditOnOneLayer()
+    {
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 128, 128, cs, "desync2");
+        KisPaintLayerSP a = new KisPaintLayer(image, "a", OPACITY_OPAQUE_U8);
+        KisPaintLayerSP b = new KisPaintLayer(image, "b", OPACITY_OPAQUE_U8);
+        for (KisPaintLayerSP l : {a, b}) {
+            image->addNode(l);
+            l->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+            l->paintDevice()->fill(QRect(36, 20, 16, 88), KoColor(Qt::red, cs));
+        }
+        image->waitForDone();
+
+        // Stroke 1: warp A + B together
+        stroke(image, a, {a, b}, {QPointF(44, 64), QPointF(72, 64)}, 60);
+        QCOMPARE(bytes(b->paintDevice()), bytes(a->paintDevice()));
+
+        // External edit on A only (e.g. a brush dab in the corner of the touched area)
+        a->paintDevice()->fill(QRect(20, 20, 4, 4), KoColor(Qt::blue, cs));
+        image->waitForDone();
+
+        // Stroke 2: warp A + B together again; both must deform identically everywhere
+        // outside the 4x4 blue corner edit.
+        stroke(image, a, {a, b}, {QPointF(64, 64), QPointF(64, 92)}, 60);
+
+        const QByteArray pxA = bytes(a->paintDevice());
+        const QByteArray pxB = bytes(b->paintDevice());
+        // Compare bottom half (y >= 50), completely away from the (20,20,4,4) edit
+        const int rowBytes = 128 * 4;
+        QCOMPARE(pxB.mid(50 * rowBytes), pxA.mid(50 * rowBytes));
+    }
+
+    /// Regression: after undoing a multi-layer stroke where one layer was blank/flat
+    /// in the warped region, the next multi-layer stroke must stay aligned.
+    void testMultiLayerUndoWithSparseLayerStaysAligned()
+    {
+        const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 128, 128, cs, "desync3");
+        KisPaintLayerSP a = new KisPaintLayer(image, "a", OPACITY_OPAQUE_U8);
+        KisPaintLayerSP b = new KisPaintLayer(image, "b", OPACITY_OPAQUE_U8);
+        image->addNode(a);
+        image->addNode(b);
+        a->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+        a->paintDevice()->fill(QRect(24, 24, 16, 16), KoColor(Qt::black, cs));
+        a->paintDevice()->fill(QRect(60, 60, 20, 20), KoColor(Qt::red, cs));
+        // B is flat white at (24,24), but has the exact same red square at (60,60)
+        b->paintDevice()->fill(QRect(0, 0, 128, 128), KoColor(Qt::white, cs));
+        b->paintDevice()->fill(QRect(60, 60, 20, 20), KoColor(Qt::red, cs));
+        image->waitForDone();
+
+        // Stroke 1 on (60,60): warps both A and B
+        stroke(image, a, {a, b}, {QPointF(70, 70), QPointF(90, 70)}, 50);
+        // Stroke 2 on (24,24): warps A's black square, B is flat white there
+        stroke(image, a, {a, b}, {QPointF(32, 32), QPointF(52, 32)}, 40);
+        // Undo Stroke 2
+        image->undoAdapter()->undoLastCommand();
+        image->waitForDone();
+
+        // Stroke 3 on (70,70): must warp A and B identically on the red square
+        stroke(image, a, {a, b}, {QPointF(80, 70), QPointF(80, 96)}, 50);
+        const QByteArray pxA = bytes(a->paintDevice());
+        const QByteArray pxB = bytes(b->paintDevice());
+        const int rowBytes = 128 * 4;
+        QCOMPARE(pxB.mid(55 * rowBytes), pxA.mid(55 * rowBytes));
+    }
 };
 
 KISTEST_MAIN(KisCelWarpMultiLayerTest)

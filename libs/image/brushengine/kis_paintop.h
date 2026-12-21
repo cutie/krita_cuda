@@ -109,6 +109,14 @@ public:
      */
     virtual std::pair<int, bool> doAsynchronousUpdate(QVector<KisRunnableStrokeJobData*> &jobs);
 
+    /**
+     * Called once at the end of a completed stroke BEFORE the stroke's undo transaction
+     * is finalized and BEFORE the paintop is destroyed. Paintops that perform post-stroke
+     * effects (such as ending taper or watercolor edge fringing) must run them here rather
+     * than in their destructor so all pixel writes are recorded cleanly in the undo transaction.
+     */
+    virtual void finishStroke() {}
+
 protected:
     friend class KisPaintInformation;
     /**

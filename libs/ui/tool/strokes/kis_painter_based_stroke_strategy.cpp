@@ -351,31 +351,43 @@ void KisPainterBasedStrokeStrategy::initStrokeCallback()
         m_activeSelection = selection;
 
 #ifdef HAVE_KRITA_CUDA_CANVAS
-        const QString paintOpId = m_resources->currentPaintOpPreset()
-            ? m_resources->currentPaintOpPreset()->paintOp().id()
+        const KisPaintOpPresetSP gpuPreset = m_resources->currentPaintOpPreset();
+        const QString paintOpId = gpuPreset
+            ? gpuPreset->paintOp().id()
             : QString();
+        // Prevent GPU/CPU split-brain for colorsmudge presets that must fall back
+        // to CPU (e.g. PaintThickness enabled): CPU colorsmudge reads from the CPU
+        // paint device, which would be stale if a VRAM-authoritative session were active.
+        bool presetGpuAllowed = true;
+        if (paintOpId == QLatin1String("colorsmudge") && gpuPreset && gpuPreset->settings()) {
+            if (gpuPreset->settings()->getBool(QStringLiteral("PressurePaintThickness"), false)) {
+                presetGpuAllowed = false;
+            }
+        }
         KisPaintDeviceSP gpuStrokeTarget = m_maskingBrushRenderer
             ? m_maskingBrushRenderer->strokeDevice()
             : targetDevice;
         KisPaintDeviceSP gpuMaskTarget = m_maskingBrushRenderer
             ? m_maskingBrushRenderer->maskDevice()
             : nullptr;
-        const QString gpuMaskOp = (m_maskingBrushRenderer && m_resources->currentPaintOpPreset())
-            ? m_resources->currentPaintOpPreset()->settings()->maskingBrushCompositeOp()
+        const QString gpuMaskOp = (m_maskingBrushRenderer && gpuPreset)
+            ? gpuPreset->settings()->maskingBrushCompositeOp()
             : QString();
-        m_gpuStrokeSession = KisGpuStrokeSession::tryBeginStroke(
-            m_resources->image(),
-            node,
-            gpuStrokeTarget,
-            selection,
-            hasIndirectPainting,
-            indirectCompositeOp,
-            m_resources->compositeOpId(),
-            m_resources->opacity(),
-            m_resources->channelLockFlags(),
-            paintOpId,
-            gpuMaskTarget,
-            gpuMaskOp);
+        if (presetGpuAllowed) {
+            m_gpuStrokeSession = KisGpuStrokeSession::tryBeginStroke(
+                m_resources->image(),
+                node,
+                gpuStrokeTarget,
+                selection,
+                hasIndirectPainting,
+                indirectCompositeOp,
+                m_resources->compositeOpId(),
+                m_resources->opacity(),
+                m_resources->channelLockFlags(),
+                paintOpId,
+                gpuMaskTarget,
+                gpuMaskOp);
+        }
 #endif
 
         // sanity check: selection should be applied only once
@@ -431,6 +443,22 @@ void KisPainterBasedStrokeStrategy::finishStrokeCallback()
     KisNodeSP node = m_resources->currentNode();
     KisIndirectPaintingSupport *indirect =
         dynamic_cast<KisIndirectPaintingSupport*>(node.data());
+
+    // Run any paintop post-stroke finalization (e.g. CSP ending taper / watercolor edge)
+    // BEFORE closing the undo transaction or merging indirect targets so every modified
+    // pixel is captured cleanly by Undo/Redo and immediately marked dirty on the canvas.
+    {
+        QVector<QRect> finishDirtyRects;
+        for (KisFreehandStrokeInfo *info : m_strokeInfos) {
+            if (info && info->painter && info->painter->paintOp()) {
+                info->painter->paintOp()->finishStroke();
+                finishDirtyRects.append(info->painter->takeDirtyRegion());
+            }
+        }
+        if (!finishDirtyRects.isEmpty() && node) {
+            node->setDirty(finishDirtyRects);
+        }
+    }
 
     KisPostExecutionUndoAdapter *undoAdapter =
         m_resources->postExecutionUndoAdapter();

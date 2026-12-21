@@ -3,6 +3,7 @@
  */
 #include "KisGpuProfiler.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QMutex>
 #include <QMutexLocker>
@@ -35,9 +36,12 @@ void KisGpuProfiler::log(const char *fmt, ...)
         s_flushClock.start();
     }
     if (!s_file) {
-        const char *path = std::getenv("KRITA_GPU_PROFILE_LOG");
+        const char *envPath = std::getenv("KRITA_GPU_PROFILE_LOG");
+        QByteArray fallbackPath;
+        const char *path = envPath;
         if (!path || path[0] == '\0') {
-            path = "/tmp/krita_gpu_profile.log";
+            fallbackPath = QDir::temp().filePath(QStringLiteral("krita_gpu_profile.log")).toLocal8Bit();
+            path = fallbackPath.constData();
         }
         s_file = std::fopen(path, "a");
         if (s_file) {

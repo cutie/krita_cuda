@@ -1039,6 +1039,20 @@ void KisResourceLocator::updateFontStorage()
     }
 }
 
+bool KisResourceLocator::synchronizeFolderStorage()
+{
+    KisResourceStorageSP storage = folderStorage();
+    if (!storage) {
+        return false;
+    }
+    if (!KisResourceCacheDb::synchronizeStorage(storage)) {
+        qWarning() << i18n("Could not synchronize folder storage with the database");
+        return false;
+    }
+    Q_EMIT storageResynchronized(storage->location(), false);
+    return true;
+}
+
 KisResourceLocator::LocatorError KisResourceLocator::firstTimeInstallation(InitializationStatus initializationStatus, const QString &installationResourcesLocation)
 {
     Q_EMIT progressMessage(i18n("Krita is running for the first time. Initialization will take some time."));

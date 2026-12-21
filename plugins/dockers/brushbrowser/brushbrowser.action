@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Krita">
+    <Actions category="Brush Browser">
+        <text>Brush Browser &amp; Hotkeys</text>
+
+        <Action name="hotkey_brushes">
+            <text>Toggle Hotkey Brushes Panel</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 0: ` key -->
+        <Action name="hotkey_brush_0_n">
+            <text>Brush Hotkey Row 0 (`) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_0_c">
+            <text>Brush Hotkey Row 0 (`) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_0_s">
+            <text>Brush Hotkey Row 0 (`) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 1: 1 key -->
+        <Action name="hotkey_brush_1_n">
+            <text>Brush Hotkey Row 1 (1) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_1_c">
+            <text>Brush Hotkey Row 1 (1) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_1_s">
+            <text>Brush Hotkey Row 1 (1) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 2: 2 key -->
+        <Action name="hotkey_brush_2_n">
+            <text>Brush Hotkey Row 2 (2) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_2_c">
+            <text>Brush Hotkey Row 2 (2) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_2_s">
+            <text>Brush Hotkey Row 2 (2) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 3: 3 key -->
+        <Action name="hotkey_brush_3_n">
+            <text>Brush Hotkey Row 3 (3) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_3_c">
+            <text>Brush Hotkey Row 3 (3) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_3_s">
+            <text>Brush Hotkey Row 3 (3) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 4: 4 key -->
+        <Action name="hotkey_brush_4_n">
+            <text>Brush Hotkey Row 4 (4) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_4_c">
+            <text>Brush Hotkey Row 4 (4) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_4_s">
+            <text>Brush Hotkey Row 4 (4) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 5: 5 key -->
+        <Action name="hotkey_brush_5_n">
+            <text>Brush Hotkey Row 5 (5) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_5_c">
+            <text>Brush Hotkey Row 5 (5) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_5_s">
+            <text>Brush Hotkey Row 5 (5) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+
+        <!-- Row 6: 6 key -->
+        <Action name="hotkey_brush_6_n">
+            <text>Brush Hotkey Row 6 (6) — Normal (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_6_c">
+            <text>Brush Hotkey Row 6 (6) — Ctrl (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+        <Action name="hotkey_brush_6_s">
+            <text>Brush Hotkey Row 6 (6) — Shift (×1/×2/×3)</text>
+            <shortcut></shortcut>
+            <isCheckable>false</isCheckable>
+        </Action>
+    </Actions>
+</ActionCollection>

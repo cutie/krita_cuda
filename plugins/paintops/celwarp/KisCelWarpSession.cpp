@@ -23,15 +23,22 @@
 namespace {
 QMutex s_registryMutex;
 QVector<QSharedPointer<KisCelWarpSession>> s_registry;
+quint64 s_nextEpoch = 0;
+quint64 s_useCounter = 0;
 
-const int MAX_HISTORY = 12;          // undo steps that keep the grid
+const int MAX_HISTORY = 6;           // undo steps that keep the grid (bounds RAM per layer)
+const int MAX_SESSIONS = 12;         // LRU cap on active sessions across layers/docs
 const int MAX_GRID_POINTS = 300000;  // bounds the grid's memory per state
 }
 
-QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquire(KisPaintDeviceSP dev)
+quint64 KisCelWarpSession::nextGroupEpoch()
 {
     QMutexLocker l(&s_registryMutex);
+    return ++s_nextEpoch;
+}
 
+QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquireOneLocked(KisPaintDeviceSP dev)
+{
     for (int i = s_registry.size() - 1; i >= 0; --i) {
         if (!s_registry[i]->m_device) s_registry.removeAt(i);
     }
@@ -39,6 +46,11 @@ QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquire(KisPaintDeviceSP de
         if (s->m_device.data() != dev.data()) continue;
 
         QMutexLocker sl(&s->m_mutex);
+        s->m_lastUsedOrder = ++s_useCounter;
+        if (s->refreshBounds(dev)) {
+            s->reset();
+            return s;
+        }
         const bool untouched = !s->m_history.isEmpty()
             && s->m_history.last().seqNo == dev->sequenceNumber();
         if (!untouched && !s->restoreMatching()) {
@@ -48,8 +60,123 @@ QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquire(KisPaintDeviceSP de
     }
 
     QSharedPointer<KisCelWarpSession> s(new KisCelWarpSession(dev));
+    s->m_lastUsedOrder = ++s_useCounter;
     s_registry.append(s);
     return s;
+}
+
+QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquire(KisPaintDeviceSP dev)
+{
+    QMutexLocker l(&s_registryMutex);
+    auto s = acquireOneLocked(dev);
+    // Evict oldest inactive sessions beyond MAX_SESSIONS so closed/idle layers
+    // cannot pin gigabytes of snapshots and liquify grids.
+    while (s_registry.size() > MAX_SESSIONS) {
+        int oldestIdx = -1;
+        quint64 oldestOrder = ULLONG_MAX;
+        for (int i = 0; i < s_registry.size(); ++i) {
+            if (s_registry[i] == s) continue;
+            if (s_registry[i]->m_lastUsedOrder < oldestOrder) {
+                oldestOrder = s_registry[i]->m_lastUsedOrder;
+                oldestIdx = i;
+            }
+        }
+        if (oldestIdx < 0) break;
+        s_registry.removeAt(oldestIdx);
+    }
+    return s;
+}
+
+QVector<QSharedPointer<KisCelWarpSession>> KisCelWarpSession::acquireGroup(const QVector<KisPaintDeviceSP> &devs)
+{
+    QMutexLocker l(&s_registryMutex);
+    QVector<QSharedPointer<KisCelWarpSession>> sessions;
+    sessions.reserve(devs.size());
+    for (const KisPaintDeviceSP &dev : devs) {
+        sessions.append(acquireOneLocked(dev));
+    }
+    // Evict oldest sessions not participating in this stroke if over MAX_SESSIONS.
+    const int cap = qMax(MAX_SESSIONS, sessions.size());
+    while (s_registry.size() > cap) {
+        int oldestIdx = -1;
+        quint64 oldestOrder = ULLONG_MAX;
+        for (int i = 0; i < s_registry.size(); ++i) {
+            if (sessions.contains(s_registry[i])) continue;
+            if (s_registry[i]->m_lastUsedOrder < oldestOrder) {
+                oldestOrder = s_registry[i]->m_lastUsedOrder;
+                oldestIdx = i;
+            }
+        }
+        if (oldestIdx < 0) break;
+        s_registry.removeAt(oldestIdx);
+    }
+    if (sessions.size() <= 1) {
+        return sessions;
+    }
+
+    // Check whether every layer in the stroke is already on the exact same warp
+    // grid (same bounds, precision, and group epoch).
+    bool inSync = true;
+    const QRect refBounds = sessions.first()->m_srcBounds;
+    const int refPrec = sessions.first()->m_precision;
+    const quint64 refEpoch = sessions.first()->m_currentEpoch;
+    quint64 minNonZeroEpoch = 0;
+
+    for (const auto &s : sessions) {
+        QMutexLocker sl(&s->m_mutex);
+        if (s->m_srcBounds != refBounds || s->m_precision != refPrec || s->m_currentEpoch != refEpoch) {
+            inSync = false;
+        }
+        if (s->m_currentEpoch != 0 && (minNonZeroEpoch == 0 || s->m_currentEpoch < minNonZeroEpoch)) {
+            minNonZeroEpoch = s->m_currentEpoch;
+        }
+    }
+    if (inSync) {
+        return sessions;
+    }
+
+    // If an undo rolled some layers back to an earlier epoch while a sparse /
+    // transparent layer false-matched a newer history entry, try aligning the
+    // whole group to that common epoch before falling back to a group reset.
+    bool allSameGrid = true;
+    bool allHaveNonZero = true;
+    for (const auto &s : sessions) {
+        QMutexLocker sl(&s->m_mutex);
+        if (s->m_srcBounds != refBounds || s->m_precision != refPrec) {
+            allSameGrid = false;
+        }
+        if (s->m_currentEpoch == 0) {
+            allHaveNonZero = false;
+        }
+    }
+    if (allSameGrid && allHaveNonZero && minNonZeroEpoch != 0) {
+        bool canAlign = true;
+        for (const auto &s : sessions) {
+            QMutexLocker sl(&s->m_mutex);
+            if (s->m_currentEpoch != minNonZeroEpoch && !s->canRestoreEpoch(minNonZeroEpoch)) {
+                canAlign = false;
+                break;
+            }
+        }
+        if (canAlign) {
+            for (const auto &s : sessions) {
+                QMutexLocker sl(&s->m_mutex);
+                if (s->m_currentEpoch != minNonZeroEpoch) {
+                    s->restoreEpoch(minNonZeroEpoch);
+                }
+            }
+            return sessions;
+        }
+    }
+
+    // Otherwise the layers have genuinely diverged (one was warped separately,
+    // edited by another tool, or newly added to the selection): commit/reset all
+    // of them together so every layer starts this stroke from the same identity grid.
+    for (const auto &s : sessions) {
+        QMutexLocker sl(&s->m_mutex);
+        s->reset();
+    }
+    return sessions;
 }
 
 void KisCelWarpSession::commitAll()
@@ -63,18 +190,29 @@ KisCelWarpSession::KisCelWarpSession(KisPaintDeviceSP dev)
     , m_snapshot(new KisPaintDevice(dev->colorSpace()))
     , m_scratch(new KisPaintDevice(dev->colorSpace()))
 {
-    m_srcBounds = dev->defaultBounds()->bounds();
-    if (m_srcBounds.isEmpty()) {
-        m_srcBounds = dev->extent() | QRect(0, 0, 1, 1);
+    refreshBounds(dev);
+    m_snapshot->setDefaultPixel(dev->defaultPixel());
+    reset();
+}
+
+bool KisCelWarpSession::refreshBounds(KisPaintDeviceSP dev)
+{
+    QRect bounds = dev->defaultBounds()->bounds();
+    if (bounds.isEmpty()) {
+        bounds = dev->extent() | QRect(0, 0, 1, 1);
     }
-    const qreal area = qreal(m_srcBounds.width()) * m_srcBounds.height();
+    const qreal area = qreal(bounds.width()) * bounds.height();
     // The grid code aligns with a bitmask (calcGridDimension): the spacing
     // must be a power of two, or KisLiquifyTransformWorker asserts.
     const int wanted = qMax(4, int(std::ceil(std::sqrt(area / MAX_GRID_POINTS))));
-    m_precision = 4;
-    while (m_precision < wanted) m_precision *= 2;
-    m_snapshot->setDefaultPixel(dev->defaultPixel());
-    reset();
+    int prec = 4;
+    while (prec < wanted) prec *= 2;
+    if (bounds == m_srcBounds && prec == m_precision) {
+        return false;
+    }
+    m_srcBounds = bounds;
+    m_precision = prec;
+    return true;
 }
 
 KisCelWarpSession::~KisCelWarpSession()
@@ -92,6 +230,7 @@ void KisCelWarpSession::reset()
     m_syncedWorker = nullptr;
     m_touched = QRegion();
     m_history.clear();
+    m_currentEpoch = 0;
     m_snapshot->clear();
     if (m_trace) m_trace->clear();
     m_lines.reset();
@@ -107,6 +246,37 @@ bool KisCelWarpSession::restoreMatching()
         m_worker.reset(new KisLiquifyTransformWorker(*e.worker));
         m_syncedWorker = nullptr;
         m_touched = e.touched;     // outside it the snapshot is refilled lazily
+        m_currentEpoch = e.groupEpoch;
+        m_history.resize(i + 1);
+        return true;
+    }
+    return false;
+}
+
+bool KisCelWarpSession::canRestoreEpoch(quint64 epoch) const
+{
+    if (epoch == 0) return false;
+    for (int i = m_history.size() - 1; i >= 0; --i) {
+        const Entry &e = m_history[i];
+        if (e.groupEpoch == epoch) {
+            return hashTouched(e.touched) == e.hash;
+        }
+    }
+    return false;
+}
+
+bool KisCelWarpSession::restoreEpoch(quint64 epoch)
+{
+    if (epoch == 0) return false;
+    for (int i = m_history.size() - 1; i >= 0; --i) {
+        const Entry &e = m_history[i];
+        if (e.groupEpoch != epoch) continue;
+        if (hashTouched(e.touched) != e.hash) return false;
+
+        m_worker.reset(new KisLiquifyTransformWorker(*e.worker));
+        m_syncedWorker = nullptr;
+        m_touched = e.touched;
+        m_currentEpoch = e.groupEpoch;
         m_history.resize(i + 1);
         return true;
     }
@@ -155,16 +325,21 @@ void KisCelWarpSession::ensureSnapshot(const QRect &rc)
     m_touched += rc;
 }
 
-void KisCelWarpSession::strokeFinished()
+void KisCelWarpSession::strokeFinished(quint64 groupEpoch)
 {
     QMutexLocker l(&m_mutex);
     KisPaintDeviceSP dev = m_device.toStrongRef();
     if (!dev) return;
 
+    const quint64 epoch = groupEpoch ? groupEpoch : nextGroupEpoch();
+    m_currentEpoch = epoch;
     m_history.append({hashTouched(m_touched), m_touched,
                       QSharedPointer<KisLiquifyTransformWorker>(new KisLiquifyTransformWorker(*m_worker)),
-                      dev->sequenceNumber()});
+                      dev->sequenceNumber(),
+                      epoch});
     if (m_history.size() > MAX_HISTORY) m_history.removeFirst();
+    // Release scratch tiles between strokes (re-populated lazily on the next dab)
+    if (m_scratch) m_scratch->clear();
 }
 
 QVector<QPointF> KisCelWarpSession::pinnedPoints() const

@@ -26,20 +26,7 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     : KisActionPlugin(parent)
 {
     m_scrubber = new AnimScrubber(viewManager(), this);
-    m_ruler = new AnimTimelineRuler(viewManager(), m_scrubber);
-
-    connect(m_ruler, &AnimTimelineRuler::requestSetClipStart, this, &AnimToolsPlugin::slotSetClipStart);
-    connect(m_ruler, &AnimTimelineRuler::requestSetClipEnd, this, &AnimToolsPlugin::slotSetClipEnd);
-    connect(m_ruler, &AnimTimelineRuler::requestToggleOnion, this, &AnimToolsPlugin::slotToggleOnion);
-    connect(m_ruler, &AnimTimelineRuler::requestToggleClipLock, this, &AnimToolsPlugin::slotToggleClipLock);
-    connect(m_ruler, &AnimTimelineRuler::requestTogglePlay, this, [this]() {
-        m_scrubber->stopTransport();
-        if (viewManager() && viewManager()->actionManager()) {
-            if (KisAction *a = viewManager()->actionManager()->actionByName(QStringLiteral("toggle_playback"))) {
-                a->trigger();
-            }
-        }
-    });
+    ensureRuler();
 
     // Core hold-key actions (connect triggered AND handle in AnimScrubber::eventFilter)
     KisAction *scrubAct = createAction(QStringLiteral("anim_timeline_scrub"));
@@ -90,27 +77,57 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
 
 AnimToolsPlugin::~AnimToolsPlugin()
 {
-    delete m_ruler;
-    m_ruler = nullptr;
+    if (m_ruler) {
+        delete m_ruler.data();
+    }
+}
+
+AnimTimelineRuler *AnimToolsPlugin::ensureRuler()
+{
+    if (!m_ruler) {
+        m_ruler = new AnimTimelineRuler(viewManager(), m_scrubber);
+        connect(m_ruler, &AnimTimelineRuler::requestSetClipStart, this, &AnimToolsPlugin::slotSetClipStart);
+        connect(m_ruler, &AnimTimelineRuler::requestSetClipEnd, this, &AnimToolsPlugin::slotSetClipEnd);
+        connect(m_ruler, &AnimTimelineRuler::requestToggleOnion, this, &AnimToolsPlugin::slotToggleOnion);
+        connect(m_ruler, &AnimTimelineRuler::requestToggleClipLock, this, &AnimToolsPlugin::slotToggleClipLock);
+        connect(m_ruler, &AnimTimelineRuler::requestTogglePlay, this, [this]() {
+            m_scrubber->stopTransport();
+            if (viewManager() && viewManager()->actionManager()) {
+                if (KisAction *a = viewManager()->actionManager()->actionByName(QStringLiteral("toggle_playback"))) {
+                    a->trigger();
+                }
+            }
+        });
+    }
+    return m_ruler.data();
 }
 
 void AnimToolsPlugin::slotViewChanged()
 {
     if (!viewManager()) return;
-    m_ruler->attachToImage(viewManager()->image().data());
+    KisImage *img = viewManager()->image().data();
+    if (img) {
+        ensureRuler()->attachToImage(img);
+    } else if (m_ruler) {
+        m_ruler->attachToImage(nullptr);
+    }
     applyFrameLockState(viewManager()->activeNode());
 }
 
 void AnimToolsPlugin::slotActiveNodeChanged(KisNodeSP node)
 {
     applyFrameLockState(node);
-    m_ruler->refreshNow();
+    if (m_ruler) {
+        m_ruler->refreshNow();
+    }
 }
 
 void AnimToolsPlugin::applyFrameLockState(KisNodeSP node)
 {
     const bool locked = node && m_lockedLayers.contains(node->uuid());
-    m_ruler->setFrameLocked(locked);
+    if (m_ruler) {
+        m_ruler->setFrameLocked(locked);
+    }
 
     if (!viewManager() || !viewManager()->actionManager()) return;
     KisActionManager *am = viewManager()->actionManager();
@@ -145,7 +162,9 @@ void AnimToolsPlugin::slotToggleOnion()
         a->trigger();
     }
     if (KisPaintLayer *pl = dynamic_cast<KisPaintLayer *>(viewManager()->activeNode().data())) {
-        m_ruler->setOnionBadge(pl->onionSkinEnabled() ? QStringLiteral("ONION") : QString());
+        if (m_ruler) {
+            m_ruler->setOnionBadge(pl->onionSkinEnabled() ? QStringLiteral("ONION") : QString());
+        }
     }
 }
 
@@ -166,7 +185,7 @@ void AnimToolsPlugin::slotResetStartEnd()
     const int lastKey = std::max(1, AnimScrubber::lastKeyframeAcrossAllLayers(img));
     img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(0, lastKey));
     m_scrubber->setClipRangeLocked(false);
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotSetClipStart()
@@ -179,7 +198,7 @@ void AnimToolsPlugin::slotSetClipStart()
     if (end < cur) end = cur;
     anim->setDocumentRange(KisTimeSpan::fromTimeToTime(cur, end));
     m_scrubber->setClipRangeLocked(true);
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotSetClipEnd()
@@ -192,7 +211,7 @@ void AnimToolsPlugin::slotSetClipEnd()
     if (start > cur) start = cur;
     anim->setDocumentRange(KisTimeSpan::fromTimeToTime(start, cur));
     m_scrubber->setClipRangeLocked(true);
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotFirstFrameToggleLocks()
@@ -217,7 +236,7 @@ void AnimToolsPlugin::slotFirstFrameToggleLocks()
         AnimScrubber::playbackSpan(img, start, end);
         m_scrubber->seekToFrame(start);
     }
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotToggleClipLock()
@@ -234,7 +253,7 @@ void AnimToolsPlugin::slotAddFrame()
     if (KisAction *a = viewManager()->actionManager()->actionByName(QStringLiteral("add_blank_frame"))) {
         a->trigger();
     }
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotDuplicateFrame()
@@ -247,7 +266,7 @@ void AnimToolsPlugin::slotDuplicateFrame()
     if (KisAction *a = viewManager()->actionManager()->actionByName(QStringLiteral("add_duplicate_frame"))) {
         a->trigger();
     }
-    m_ruler->refreshNow();
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 void AnimToolsPlugin::slotToggleFrameLock()
@@ -266,7 +285,7 @@ void AnimToolsPlugin::slotToggleFrameLock()
 
 void AnimToolsPlugin::slotToggleRuler()
 {
-    m_ruler->toggleRuler();
+    ensureRuler()->toggleRuler();
 }
 
 void AnimToolsPlugin::slotStepBack()

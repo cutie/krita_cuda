@@ -47,6 +47,12 @@ class KisCelWarpSession
 public:
     /// The session for `dev` at stroke start (may restore or commit, see above).
     static QSharedPointer<KisCelWarpSession> acquire(KisPaintDeviceSP dev);
+    /// Acquire sessions for a multi-layer stroke, keeping their warp grids
+    /// synchronized (if any layer diverged, restores a common history epoch or
+    /// resets all layers in the group together so they deform identically).
+    static QVector<QSharedPointer<KisCelWarpSession>> acquireGroup(const QVector<KisPaintDeviceSP> &devs);
+    /// Monotonic epoch stamped on every layer warped together in one stroke.
+    static quint64 nextGroupEpoch();
     /// Drop every session: the next stroke on any layer starts fresh.
     static void commitAll();
 
@@ -60,7 +66,7 @@ public:
                         KisPainter *painter, const KisCelSampler::Params &params);
 
     /// Remember the state a stroke left (for undo/redo detection).
-    void strokeFinished();
+    void strokeFinished(quint64 groupEpoch = 0);
 
     /// Render `rc` of the warped result into `dst` (exposed for tests).
     void render(const QRect &rc, KisPaintDeviceSP dst, const KisCelSampler::Params &params);
@@ -72,6 +78,8 @@ public:
 
 private:
     explicit KisCelWarpSession(KisPaintDeviceSP dev);
+    static QSharedPointer<KisCelWarpSession> acquireOneLocked(KisPaintDeviceSP dev);
+    bool refreshBounds(KisPaintDeviceSP dev);
     void reset();
     QVector<QPointF> pinnedPoints() const;
     /// The part of `subGrid` whose cells, warped by `points`, meet `rc`.
@@ -80,6 +88,8 @@ private:
     /// odd-even rule: (x, y) is inside when an odd number of them are <= x.
     static int rowCrossings(const QPolygonF &poly, qreal y, qreal *xs);
     bool restoreMatching();
+    bool canRestoreEpoch(quint64 epoch) const;
+    bool restoreEpoch(quint64 epoch);
     quint64 hashTouched(const QRegion &region) const;
 
     struct Entry {
@@ -87,6 +97,7 @@ private:
         QRegion touched;
         QSharedPointer<KisLiquifyTransformWorker> worker;
         int seqNo;
+        quint64 groupEpoch {0};
     };
 
     KisPaintDeviceWSP m_device;
@@ -100,6 +111,8 @@ private:
     QScopedPointer<KisCelTraceCache> m_fillTrace;  ///< Centreline: traced fill-only source   ///< traced snapshot, made on first traced render
     QRegion m_touched;
     QVector<Entry> m_history;
+    quint64 m_currentEpoch {0};
+    quint64 m_lastUsedOrder {0};
     QMutex m_mutex;
     // the grid as of the last dab, and its pinned form; rebuilt for a new worker
     QVector<QPointF> m_synced;

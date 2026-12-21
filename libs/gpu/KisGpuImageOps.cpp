@@ -13,6 +13,7 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QtConcurrent>
+#include <QtMath>
 
 #include <KoColor.h>
 #include <KoColorSpace.h>

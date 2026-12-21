@@ -19,6 +19,7 @@
 #include "dlg_bundle_manager.h"
 #include "dlg_create_bundle.h"
 #include "DlgResourceManager.h"
+#include "sut/KisSutImportHelper.h"
 
 #ifdef Q_OS_ANDROID
 #include "KisSupporterBundlesDialog.h"
@@ -46,6 +47,10 @@ ResourceManager::ResourceManager(QObject *parent, const QVariantList &)
     addAction("manage_resources", action);
     connect(action, SIGNAL(triggered()), this, SLOT(slotManageResources()));
 
+    action = new KisAction(i18n("Import Clip Studio Brushes..."), this);
+    addAction("import_csp_brushes", action);
+    connect(action, SIGNAL(triggered()), this, SLOT(slotImportCspBrushes()));
+
 #ifdef Q_OS_ANDROID
     action = new KisAction(i18n("Get More Resources..."), this);
     addAction("manage_supporter_bundles", action);
@@ -67,6 +72,11 @@ void ResourceManager::slotManageResources()
 {
     DlgResourceManager dlg(viewManager()->actionManager());
     dlg.exec();
+}
+
+void ResourceManager::slotImportCspBrushes()
+{
+    KisSutImportHelper::importWithFileDialog(qApp->activeWindow());
 }
 
 

@@ -1806,6 +1806,18 @@
       <isCheckable>false</isCheckable>
       <statusTip></statusTip>
     </Action>
+    <Action name="import_csp_brushes">
+      <icon></icon>
+      <text>Import Clip Studio Brushes...</text>
+      <whatsThis></whatsThis>
+      <toolTip>Import Clip Studio Paint .sut or .todb brushes</toolTip>
+      <iconText>Import Clip Studio Brushes</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip></statusTip>
+    </Action>
     <Action name="switch_application_language">
       <icon>preferences-desktop-locale</icon>
       <text>Switch Application &amp;Language...</text>

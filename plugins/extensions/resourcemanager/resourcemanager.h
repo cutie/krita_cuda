@@ -28,6 +28,7 @@ public:
 private Q_SLOTS:
     void slotManageBundles();
     void slotManageResources();
+    void slotImportCspBrushes();
 #ifdef Q_OS_ANDROID
     void slotManageSupporterBundles();
 #endif

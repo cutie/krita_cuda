@@ -43,6 +43,7 @@ private:
         QSharedPointer<KisPainter> painter;
     };
     QVector<Linked> m_linked;
+    quint64 m_strokeEpoch {0};
     bool m_hasPrev {false};
     QPointF m_prev;
 };

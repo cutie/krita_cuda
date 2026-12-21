@@ -1,0 +1,117 @@
+name: Build Windows CUDA Binary (MSVC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "CUDA SM architectures (semicolon-separated, e.g. 75;86;89)"
+        required: false
+        default: "75;86;89"
+      build_type:
+        description: "CMake build type"
+        required: false
+        default: "RelWithDebInfo"
+        type: choice
+        options:
+          - RelWithDebInfo
+          - Release
+      cuda_version:
+        description: "NVIDIA CUDA Toolkit version (headless compiler + cudart)"
+        required: false
+        default: "12.6.3"
+      run_tests:
+        description: "Build and run unit tests (TestSutImporter)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*-win*"
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      CRAFT_ROOT: C:\CraftRoot
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        shell: pwsh
+        run: |
+          # Remove large unused toolchains on GitHub runner to keep room for Craft + Krita build
+          Remove-Item -Recurse -Force "C:\Program Files\Android" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "C:\hostedtoolcache\windows\CodeQL" -ErrorAction SilentlyContinue
+          Get-PSDrive C
+
+      - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.cuda_version || '12.6.3' }}"
+          $parts = $ver.Split('.')
+          $mm = "$($parts[0]).$($parts[1])"
+          $installer = "$env:TEMP\cuda_${ver}_network.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/${ver}/network_installers/cuda_${ver}_windows_network.exe"
+          Write-Host "Downloading CUDA $ver network installer from $url ..."
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          # Headless install of compiler + runtime + GL interop headers only (no GPU driver needed on runner)
+          $subpackages = @(
+            "nvcc_$mm",
+            "cudart_$mm",
+            "thrust_$mm",
+            "crt_$mm",
+            "visual_studio_integration_$mm"
+          )
+          $p = Start-Process -FilePath $installer -ArgumentList (@("-s") + $subpackages) -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "CUDA installer exited with code $($p.ExitCode)"
+          }
+          $cudaDir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          if (-not (Test-Path "$cudaDir\bin\nvcc.exe")) {
+            throw "nvcc.exe not found at $cudaDir\bin\nvcc.exe"
+          }
+          echo "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          & "$cudaDir\bin\nvcc.exe" --version
+
+      - name: Restore KDE Craft MSVC Qt6 dependency cache
+        id: craft-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\CraftRoot
+          key: krita-craft-msvc2022-qt6-v1-${{ hashFiles('build-tools/windows/build-krita-cuda-msvc.ps1') }}
+          restore-keys: |
+            krita-craft-msvc2022-qt6-v1-
+
+      - name: Build and package Krita CUDA (Windows x64 MSVC)
+        shell: pwsh
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 8)
+          $pkgName = "krita-cuda-x64-$sha"
+          echo "PACKAGE_NAME=$pkgName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $params = @{
+            BuildType         = "${{ github.event.inputs.build_type || 'RelWithDebInfo' }}"
+            CudaArchitectures = "${{ github.event.inputs.cuda_architectures || '75;86;89' }}"
+            CraftRoot         = $env:CRAFT_ROOT
+            DepsDir           = $env:CRAFT_ROOT
+            BuildDir          = "C:\krita-build"
+            InstallDir        = "C:\krita-install"
+            PackageName       = $pkgName
+            BootstrapCraft    = ($true)
+          }
+          if ("${{ github.event.inputs.run_tests }}" -eq "true") {
+            $params["RunTests"] = $true
+          }
+          & .\build-tools\windows\build-krita-cuda-msvc.ps1 @params
+
+      - name: Upload portable Windows CUDA Krita ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: ${{ env.PACKAGE_NAME }}.zip
+          retention-days: 30

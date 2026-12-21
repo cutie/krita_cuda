@@ -348,10 +348,15 @@ KisStrokeStrategy* FreehandStrokeStrategy::createLodClone(int levelOfDetail)
 #ifdef HAVE_KRITA_CUDA_CANVAS
     // When CUDA GPU stroke acceleration is available for this layer/brush, bypass CPU Instant Preview
     // (LoD > 0) completely so we paint directly at 100% full resolution on the GPU with zero pop-in!
-    const QString paintOpId = m_d->resources->currentPaintOpPreset()
-        ? m_d->resources->currentPaintOpPreset()->paintOp().id()
+    const KisPaintOpPresetSP gpuPreset = m_d->resources->currentPaintOpPreset();
+    const QString paintOpId = gpuPreset
+        ? gpuPreset->paintOp().id()
         : QString();
-    if (KisGpuStrokeSession::canAccelerateStroke(m_d->resources->image(),
+    const bool colorsmudgeCpuOnly =
+        paintOpId == QLatin1String("colorsmudge") && gpuPreset && gpuPreset->settings() &&
+        gpuPreset->settings()->getBool(QStringLiteral("PressurePaintThickness"), false);
+    if (!colorsmudgeCpuOnly &&
+        KisGpuStrokeSession::canAccelerateStroke(m_d->resources->image(),
                                                  m_d->resources->currentNode(),
                                                  paintOpId,
                                                  m_d->resources->compositeOpId())) {

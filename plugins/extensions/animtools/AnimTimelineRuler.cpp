@@ -169,6 +169,18 @@ void AnimTimelineRuler::setOnionBadge(const QString &badge)
 
 void AnimTimelineRuler::attachToImage(KisImage *image)
 {
+    if (!image) {
+        if (m_connectedImage && m_connectedImage->animationInterface()) {
+            m_connectedImage->animationInterface()->disconnect(this);
+        }
+        m_connectedImage = nullptr;
+        m_lanes.clear();
+        hide();
+        if (parentWidget()) {
+            setParent(nullptr);
+        }
+        return;
+    }
     ensureParentedToCanvas();
     if (m_connectedImage == image) {
         refreshNow();

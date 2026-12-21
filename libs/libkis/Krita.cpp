@@ -40,6 +40,7 @@
 #include <KisBrushServerProvider.h>
 #include <KoResourceServerProvider.h>
 #include <KisResourceServerProvider.h>
+#include <KisResourceLocator.h>
 #include <KisBrushServerProvider.h>
 #include <kis_action_registry.h>
 #include <kis_icon_utils.h>
@@ -290,6 +291,11 @@ QMap<QString, Resource*> Krita::resources(QString &type) const
     }
 
     return resources;
+}
+
+bool Krita::synchronizeFolderResources()
+{
+    return KisResourceLocator::instance()->synchronizeFolderStorage();
 }
 
 

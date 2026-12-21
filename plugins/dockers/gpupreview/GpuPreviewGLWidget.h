@@ -60,6 +60,15 @@ enum class GpuPreviewFilter {
     Count
 };
 
+enum class GpuPreviewGridLayout {
+    Single = 0, // 1x1 (uses m_filter)
+    Cols2x1,    // 2 cols x 1 row (side-by-side)
+    Cols1x2,    // 1 col  x 2 rows (stacked)
+    Cols2x2,    // 2x2 (4 panes)
+    Cols3x2,    // 3 cols x 2 rows (6 panes)
+    Cols3x3,    // 3x3 (9 panes)
+};
+
 struct GpuPreviewHistogramData {
     static constexpr int Bins = 64;
     float v[Bins] = {};
@@ -152,6 +161,20 @@ public:
     void setFilter(GpuPreviewFilter filter);
     GpuPreviewFilter filter() const { return m_filter; }
 
+    void setGridLayout(GpuPreviewGridLayout layout);
+    GpuPreviewGridLayout gridLayout() const { return m_gridLayout; }
+    static void gridDimensions(GpuPreviewGridLayout layout, int &cols, int &rows);
+
+    void setPaneFilter(int index, GpuPreviewFilter filter);
+    GpuPreviewFilter paneFilter(int index) const;
+    static constexpr int MaxPanes = 9;
+
+    void setWaveletBlurScale(float scale);
+    float waveletBlurScale() const { return m_waveletBlurScale; }
+
+    void setRespectCrop(bool respect);
+    bool respectCrop() const { return m_respectCrop; }
+
     void setGreyscale(bool grey);
     bool greyscale() const { return m_greyscale; }
 
@@ -232,6 +255,7 @@ private:
     QString currentDocumentKey() const;
     QRectF computeViewImageRect(bool &outMirrored) const;
     float distanceScaleForFilter() const;
+    static bool singleFilterNeedsWavelet(GpuPreviewFilter f);
     bool filterNeedsWavelet() const;
     bool animFrameRange(int &outStart, int &outEnd) const;
     void updatePlayableState();
@@ -252,6 +276,20 @@ private:
     QTimer m_busyDeferTimer;
 
     GpuPreviewFilter m_filter = GpuPreviewFilter::Normal;
+    GpuPreviewGridLayout m_gridLayout = GpuPreviewGridLayout::Single;
+    GpuPreviewFilter m_paneFilters[MaxPanes] = {
+        GpuPreviewFilter::Normal,
+        GpuPreviewFilter::LabL,
+        GpuPreviewFilter::HsvS,
+        GpuPreviewFilter::WaveletBase,
+        GpuPreviewFilter::WaveletCoarse,
+        GpuPreviewFilter::WaveletMid,
+        GpuPreviewFilter::WaveletFine,
+        GpuPreviewFilter::HsvHColor,
+        GpuPreviewFilter::Posterize,
+    };
+    float m_waveletBlurScale = 1.0f;
+    bool m_respectCrop = true;
     bool m_greyscale = false;
     bool m_flipOverride = false;
     int m_rotationSteps = 0; // 0..3 (quarter turns CW)

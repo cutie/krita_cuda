@@ -1,0 +1,9 @@
+{
+    "Id": "Brush Browser Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritabrushbrowser",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}
