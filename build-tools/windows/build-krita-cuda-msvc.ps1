@@ -140,7 +140,9 @@ if ($BootstrapCraft) {
     $craftPython = $craftPythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $craftPython) { $craftPython = "python" }
     $env:KDEROOT = $CraftRoot
-    $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$env:PATH"
+    # Strip MinGW from PATH so Craft and CMake strictly use MSVC 2022
+    $cleanPath = ($env:PATH -split ";" | Where-Object { $_ -and ($_ -notmatch "(?i)mingw") }) -join ";"
+    $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$cleanPath"
 
     # Install Krita's Qt6 / KF6 / imaging dependency stack (prebuilt binary cache used whenever available)
     $craftPackages = @(
@@ -194,7 +196,7 @@ if ($BootstrapCraft) {
         "libs/libmypaint"
     )
     Write-Host "Installing Craft MSVC dependencies via $craftPython $craftPy ..."
-    & $craftPython $craftPy --no-color @craftPackages
+    & $craftPython $craftPy --ci-mode @craftPackages
     if ($LASTEXITCODE -ne 0) { throw "Craft dependency installation failed." }
     $DepsDir = $CraftRoot
 }
