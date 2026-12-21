@@ -116,6 +116,14 @@ if ($BootstrapCraft) {
     if (-not (Test-Path (Join-Path $CraftRoot "craft\bin\craft.py"))) {
         $setupScript = Join-Path $env:TEMP "setup_craft.py"
         Invoke-WebRequest -Uri "https://raw.githubusercontent.com/KDE/craft/master/setup/CraftBootstrap.py" -OutFile $setupScript
+        # Pin Craft's Qt6 binary cache to 26.10 (the last cache with prebuilt msvc2022 x86_64 binaries;
+        # 26.12 switched to msvc2026 only, which forces compiling gettext/Qt6 from source on windows-2022).
+        $rawSetup = Get-Content $setupScript -Raw
+        $rawSetup = $rawSetup.Replace(
+            'boot.setSettingsValue("Packager", "RepositoryUrl", "https://files.kde.org/craft/Qt6/")',
+            'boot.setSettingsValue("Packager", "RepositoryUrl", "https://files.kde.org/craft/Qt6/")' + "`n    " + 'boot.setSettingsValue("Packager", "CacheVersion", "26.10")'
+        )
+        Set-Content -Path $setupScript -Value $rawSetup -NoNewline
         & python $setupScript --prefix $CraftRoot --branch master --use-defaults
         if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed." }
     }
