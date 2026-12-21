@@ -155,6 +155,17 @@ if ($BootstrapCraft) {
     if (-not $env:CXX)     { $env:CXX = "cl" }
     $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$env:PATH"
 
+    # Pin craft-blueprints-kde to the commit matching the 26.10 msvc2022 binary cache
+    # (Qt 6.12.0, KF 6.32.0, HarfBuzz 11.2.0) so all 41 packages download as prebuilt binaries.
+    $bpDir = Join-Path $CraftRoot "etc\blueprints\locations\craft-blueprints-kde"
+    if (Test-Path (Join-Path $bpDir ".git")) {
+        $bpCommit = "f53ab7d4a8f78d301648b152e3416a20b858299e"
+        Write-Host "Pinning craft-blueprints-kde to $bpCommit (26.10 msvc2022 binary cache)..."
+        & git -C $bpDir fetch --depth 1 origin $bpCommit 2>$null
+        & git -C $bpDir checkout --force $bpCommit
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Could not pin craft-blueprints-kde to $bpCommit" }
+    }
+
     # Install Krita's Qt6 / KF6 / imaging dependency stack (all verified in KDE Craft 26.10 msvc2022 binary cache)
     $craftPackages = @(
         "dev-utils/cmake-base",
