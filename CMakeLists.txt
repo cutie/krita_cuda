@@ -611,6 +611,22 @@ if (QT_MAJOR_VERSION STREQUAL "6")
         # in separate directories. So we'll just shove them into the variable we expect for now.
         list(APPEND Qt6Gui_PRIVATE_INCLUDE_DIRS ${Qt6Core_PRIVATE_INCLUDE_DIRS})
     endif()
+
+    if (MSVC)
+        # Allow KoColorSpaceMaths::and/or/xor (Krita uses -fno-operator-names on GCC/Clang).
+        # Qt6::Platform adds -permissive- via INTERFACE_COMPILE_OPTIONS, which turns on ISO alternative tokens.
+        foreach(_qt_target Qt6::Platform Qt6::PlatformCommonInternal Qt6::Core)
+            if (TARGET ${_qt_target})
+                get_target_property(_opts ${_qt_target} INTERFACE_COMPILE_OPTIONS)
+                if (_opts)
+                    string(REPLACE "-permissive-" "" _opts "${_opts}")
+                    string(REPLACE "/permissive-" "" _opts "${_opts}")
+                    set_target_properties(${_qt_target} PROPERTIES INTERFACE_COMPILE_OPTIONS "${_opts}")
+                endif()
+            endif()
+        endforeach()
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/permissive>)
+    endif()
 endif()
 
 set(HAVE_WAYLAND FALSE)
