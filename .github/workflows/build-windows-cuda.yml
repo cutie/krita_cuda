@@ -62,12 +62,12 @@ jobs:
 
       - name: Restore KDE Craft MSVC Qt6 dependency cache
         id: craft-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\CraftRoot
-          key: krita-craft-msvc2022-qt6-v1-${{ hashFiles('build-tools/windows/build-krita-cuda-msvc.ps1') }}
+          key: krita-craft-msvc2022-qt6-26.10-v1
           restore-keys: |
-            krita-craft-msvc2022-qt6-v1-
+            krita-craft-msvc2022-qt6-26.10-
 
       - name: Build and package Krita CUDA (Windows x64 MSVC)
         shell: pwsh
@@ -90,6 +90,14 @@ jobs:
             $params["RunTests"] = $true
           }
           & .\build-tools\windows\build-krita-cuda-msvc.ps1 @params
+
+      - name: Save KDE Craft MSVC Qt6 dependency cache
+        if: always() && steps.craft-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: C:\CraftRoot
+          key: krita-craft-msvc2022-qt6-26.10-v1
 
       - name: Upload portable Windows CUDA Krita ZIP
         uses: actions/upload-artifact@v4

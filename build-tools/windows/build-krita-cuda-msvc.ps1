@@ -130,10 +130,17 @@ if ($BootstrapCraft) {
         if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed." }
     }
 
-    $craftPs1 = Join-Path $CraftRoot "craft\craftenv.ps1"
-    if (Test-Path $craftPs1) {
-        . $craftPs1
-    }
+    # Invoke craft.py directly rather than dot-sourcing craftenv.ps1:
+    # craftenv.ps1 touches [Console]::CursorPosition, which throws "The handle is invalid" on headless CI runners.
+    $craftPy = Join-Path $CraftRoot "craft\bin\craft.py"
+    $craftPythonCandidates = @(
+        (Join-Path $CraftRoot "etc\virtualenv\craft\Scripts\python.exe"),
+        (Join-Path $CraftRoot "etc\virtualenv\3\Scripts\python.exe")
+    )
+    $craftPython = $craftPythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $craftPython) { $craftPython = "python" }
+    $env:KDEROOT = $CraftRoot
+    $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$env:PATH"
 
     # Install Krita's Qt6 / KF6 / imaging dependency stack (prebuilt binary cache used whenever available)
     $craftPackages = @(
@@ -186,8 +193,8 @@ if ($BootstrapCraft) {
         "libs/giflib",
         "libs/libmypaint"
     )
-    Write-Host "Installing Craft MSVC dependencies..."
-    & craft --no-color @craftPackages
+    Write-Host "Installing Craft MSVC dependencies via $craftPython $craftPy ..."
+    & $craftPython $craftPy --no-color @craftPackages
     if ($LASTEXITCODE -ne 0) { throw "Craft dependency installation failed." }
     $DepsDir = $CraftRoot
 }
