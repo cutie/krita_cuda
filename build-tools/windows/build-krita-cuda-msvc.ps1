@@ -228,6 +228,26 @@ if ($BootstrapCraft) {
     if ($LASTEXITCODE -ne 0) { throw "Craft dependency installation failed." }
     $DepsDir = $CraftRoot
 
+    # Craft's libs/boost only ships a subset of Boost 1.86 headers (missing accumulators, geometry, etc.).
+    # Overlay the full Boost 1.86.0 boost/ header tree into DepsDir/include/boost-1_86/boost so versions match 100%.
+    $boostIncRoot = Join-Path $DepsDir "include\boost-1_86"
+    if (-not (Test-Path (Join-Path $boostIncRoot "boost\accumulators\accumulators.hpp"))) {
+        Write-Host "Installing full Boost 1.86.0 headers into $boostIncRoot ..."
+        $boostZip = Join-Path $env:TEMP "boost_1_86_0.zip"
+        $boostTmp = Join-Path $env:TEMP "boost_1_86_0_hdrs"
+        if (-not (Test-Path $boostZip)) {
+            & curl.exe -fSL --retry 5 -o $boostZip "https://archives.boost.io/release/1.86.0/source/boost_1_86_0.zip"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download boost_1_86_0.zip" }
+        }
+        if (Test-Path $boostTmp) { Remove-Item -Recurse -Force $boostTmp }
+        & 7z x $boostZip "boost_1_86_0/boost/*" "-o$boostTmp" -y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to extract Boost 1.86.0 headers" }
+        New-Item -ItemType Directory -Force -Path $boostIncRoot | Out-Null
+        Copy-Item -Path (Join-Path $boostTmp "boost_1_86_0\boost") -Destination $boostIncRoot -Recurse -Force
+        Remove-Item -Recurse -Force $boostTmp
+        Remove-Item -Force $boostZip
+    }
+
     # Install Krita-specific libraries not packaged in KDE Craft blueprints via vcpkg
     $vcpkgExe = if ($env:VCPKG_INSTALLATION_ROOT) { Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe" } else { "C:\vcpkg\vcpkg.exe" }
     if (Test-Path $vcpkgExe) {
