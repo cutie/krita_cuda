@@ -121,7 +121,9 @@ if ($BootstrapCraft) {
         $rawSetup = Get-Content $setupScript -Raw
         $rawSetup = $rawSetup.Replace(
             'boot.writeSettings()',
-            'boot.settings.insert(boot.settings.index("[Packager]") + 1, "CacheVersion = 26.10")' + "`n    " + 'boot.writeSettings()'
+            'boot.setSettingsValue("Compile", "BuildType", "RelWithDebInfo")' + "`n    " +
+            'boot.settings.insert(boot.settings.index("[Packager]") + 1, "CacheVersion = 26.10")' + "`n    " +
+            'boot.writeSettings()'
         )
         Set-Content -Path $setupScript -Value $rawSetup -NoNewline
         & python $setupScript --prefix $CraftRoot --branch master --use-defaults
