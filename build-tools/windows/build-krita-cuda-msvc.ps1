@@ -130,19 +130,30 @@ if ($BootstrapCraft) {
         if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed." }
     }
 
-    # Invoke craft.py directly rather than dot-sourcing craftenv.ps1:
+    # Load Craft environment via CraftSetupHelper.py --setup instead of dot-sourcing craftenv.ps1:
     # craftenv.ps1 touches [Console]::CursorPosition, which throws "The handle is invalid" on headless CI runners.
     $craftPy = Join-Path $CraftRoot "craft\bin\craft.py"
+    $setupHelper = Join-Path $CraftRoot "craft\bin\CraftSetupHelper.py"
     $craftPythonCandidates = @(
         (Join-Path $CraftRoot "etc\virtualenv\craft\Scripts\python.exe"),
         (Join-Path $CraftRoot "etc\virtualenv\3\Scripts\python.exe")
     )
     $craftPython = $craftPythonCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $craftPython) { $craftPython = "python" }
-    $env:KDEROOT = $CraftRoot
-    # Strip MinGW from PATH so Craft and CMake strictly use MSVC 2022
-    $cleanPath = ($env:PATH -split ";" | Where-Object { $_ -and ($_ -notmatch "(?i)mingw") }) -join ";"
-    $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$cleanPath"
+    # Strip MinGW from PATH before CraftSetupHelper runs so Craft strictly uses MSVC 2022
+    $env:PATH = ($env:PATH -split ";" | Where-Object { $_ -and ($_ -notmatch "(?i)mingw") }) -join ";"
+    if (Test-Path $setupHelper) {
+        $craftEnvLines = & $craftPython $setupHelper --setup
+        foreach ($line in $craftEnvLines) {
+            if ($line -match "^([A-Za-z_][A-Za-z0-9_]*)=(.*)$") {
+                [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], "Process")
+            }
+        }
+    }
+    if (-not $env:KDEROOT) { $env:KDEROOT = $CraftRoot }
+    if (-not $env:CC)      { $env:CC = "cl" }
+    if (-not $env:CXX)     { $env:CXX = "cl" }
+    $env:PATH = "$CraftRoot\bin;$CraftRoot\dev-utils\bin;$env:PATH"
 
     # Install Krita's Qt6 / KF6 / imaging dependency stack (prebuilt binary cache used whenever available)
     $craftPackages = @(

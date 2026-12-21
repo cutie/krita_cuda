@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: C:\CraftRoot
-          key: krita-craft-msvc2022-qt6-26.10-v1
+          key: krita-craft-msvc2022-qt6-26.10-v2
           restore-keys: |
             krita-craft-msvc2022-qt6-26.10-
 
@@ -97,7 +97,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: C:\CraftRoot
-          key: krita-craft-msvc2022-qt6-26.10-v1
+          key: krita-craft-msvc2022-qt6-26.10-v2
 
       - name: Upload portable Windows CUDA Krita ZIP
         uses: actions/upload-artifact@v4
