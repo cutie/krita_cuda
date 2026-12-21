@@ -50,34 +50,15 @@ jobs:
           Get-PSDrive C
 
       - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: ${{ github.event.inputs.cuda_version || '12.6.3' }}
+          method: network
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+
+      - name: Verify nvcc
         shell: pwsh
-        run: |
-          $ver = "${{ github.event.inputs.cuda_version || '12.6.3' }}"
-          $parts = $ver.Split('.')
-          $mm = "$($parts[0]).$($parts[1])"
-          $installer = "$env:TEMP\cuda_${ver}_network.exe"
-          $url = "https://developer.download.nvidia.com/compute/cuda/${ver}/network_installers/cuda_${ver}_windows_network.exe"
-          Write-Host "Downloading CUDA $ver network installer from $url ..."
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          # Headless install of compiler + runtime + GL interop headers only (no GPU driver needed on runner)
-          $subpackages = @(
-            "nvcc_$mm",
-            "cudart_$mm",
-            "thrust_$mm",
-            "crt_$mm",
-            "visual_studio_integration_$mm"
-          )
-          $p = Start-Process -FilePath $installer -ArgumentList (@("-s") + $subpackages) -Wait -PassThru
-          if ($p.ExitCode -ne 0) {
-            throw "CUDA installer exited with code $($p.ExitCode)"
-          }
-          $cudaDir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
-          if (-not (Test-Path "$cudaDir\bin\nvcc.exe")) {
-            throw "nvcc.exe not found at $cudaDir\bin\nvcc.exe"
-          }
-          echo "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          & "$cudaDir\bin\nvcc.exe" --version
+        run: nvcc --version
 
       - name: Restore KDE Craft MSVC Qt6 dependency cache
         id: craft-cache
