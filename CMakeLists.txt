@@ -1474,7 +1474,12 @@ if (xsimd_FOUND)
         endif()
 
         if ("x86" IN_LIST XSIMD_ARCH OR "x86-64" IN_LIST XSIMD_ARCH)
-            xsimd_compile_for_all_implementations(${_objs} ${_src} FLAGS ${xsimd_ARCHITECTURE_FLAGS} ONLY SSE2 SSSE3 SSE4_1 AVX AVX2+FMA)
+            if (MSVC)
+                # MSVC has no /arch:SSSE3 or /arch:SSE4.1 flags; compile SSE2, AVX, AVX2+FMA only.
+                xsimd_compile_for_all_implementations(${_objs} ${_src} FLAGS ${xsimd_ARCHITECTURE_FLAGS} ONLY SSE2 AVX AVX2+FMA)
+            else()
+                xsimd_compile_for_all_implementations(${_objs} ${_src} FLAGS ${xsimd_ARCHITECTURE_FLAGS} ONLY SSE2 SSSE3 SSE4_1 AVX AVX2+FMA)
+            endif()
         endif()
     endmacro()
 

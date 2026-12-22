@@ -55,12 +55,14 @@ auto createOptimizedClass(Args &&...param)
         return FactoryType::template create<xsimd::avx>(
             std::forward<Args>(param)...);
 
+#ifndef _MSC_VER
     } else if (xsimd::available_architectures().sse4_1) {
         return FactoryType::template create<xsimd::sse4_1>(
             std::forward<Args>(param)...);
     } else if (xsimd::available_architectures().ssse3) {
         return FactoryType::template create<xsimd::ssse3>(
             std::forward<Args>(param)...);
+#endif
     } else if (xsimd::available_architectures().sse2) {
         return FactoryType::template create<xsimd::sse2>(
             std::forward<Args>(param)...);

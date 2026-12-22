@@ -253,8 +253,8 @@ if ($BootstrapCraft) {
     if (Test-Path $vcpkgExe) {
         $vcpkgRoot = Split-Path $vcpkgExe -Parent
         $vcpkgPrefix = Join-Path $vcpkgRoot "installed\x64-windows"
-        Write-Host "Installing Krita extra MSVC deps (immer, zug, lager, libunibreak, fontconfig) via vcpkg..."
-        & $vcpkgExe install --triplet x64-windows immer zug lager libunibreak fontconfig
+        Write-Host "Installing Krita extra MSVC deps (immer, zug, lager, libunibreak, fontconfig, xsimd) via vcpkg..."
+        & $vcpkgExe install --triplet x64-windows immer zug lager libunibreak fontconfig xsimd
         if ($LASTEXITCODE -ne 0) { throw "vcpkg dependency installation failed." }
         # Copy runtime DLLs (fontconfig, unibreak, etc.) into DepsDir/bin so packaging picks them up
         Get-ChildItem (Join-Path $vcpkgPrefix "bin\*.dll") -ErrorAction SilentlyContinue | ForEach-Object {
@@ -292,7 +292,6 @@ $cmakeArgs = @(
     "-DBUILD_WITH_QT6=ON",
     "-DALLOW_UNSTABLE=QT6",
     "-DKRITA_ENABLE_CUDA_CANVAS=ON",
-    "-DCMAKE_DISABLE_FIND_PACKAGE_xsimd=ON",
     "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchitectures",
     "-DCMAKE_CUDA_FLAGS=--allow-unsupported-compiler",
     "-DHIDE_SAFE_ASSERTS=OFF",
