@@ -13,6 +13,14 @@ enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenGL REQUIRED)
 
+if (MSVC)
+    get_directory_property(_gpu_dir_opts COMPILE_OPTIONS)
+    if (_gpu_dir_opts)
+        list(TRANSFORM _gpu_dir_opts REPLACE "^(/.*)$" "$<$<COMPILE_LANGUAGE:C,CXX>:\\1>")
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${_gpu_dir_opts}")
+    endif()
+endif()
+
 # Compile pure CUDA kernels in a standalone static target with NO Qt6/KF6/Krita
 # dependencies so MSVC/Qt6 INTERFACE_COMPILE_OPTIONS (like bare /utf-8 or /EHsc)
 # never leak into nvcc.exe on Windows.

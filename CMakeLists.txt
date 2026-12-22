@@ -1690,6 +1690,16 @@ include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}
 
 add_subdirectory(sdk/tests)
 
+if (MSVC)
+    # Scope all bare MSVC /flags (e.g. /utf-8 from ECM KDECompilerSettings) to C/CXX
+    # so they never leak into CUDA nvcc.exe (which treats bare /flags as input files).
+    get_directory_property(_root_compile_opts COMPILE_OPTIONS)
+    if (_root_compile_opts)
+        list(TRANSFORM _root_compile_opts REPLACE "^(/.*)$" "$<$<COMPILE_LANGUAGE:C,CXX>:\\1>")
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${_root_compile_opts}")
+    endif()
+endif()
+
 add_subdirectory(libs)
 add_subdirectory(qmlmodules)
 add_subdirectory(plugins)
