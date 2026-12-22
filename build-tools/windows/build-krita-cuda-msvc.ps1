@@ -306,7 +306,7 @@ if ($DisablePython) {
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 
 Write-Host "`n=== Building Krita (CUDA + all custom plugins) ===" -ForegroundColor Cyan
-& cmake --build $BuildDir --parallel
+& cmake --build $BuildDir --parallel -- -k 0
 if ($LASTEXITCODE -ne 0) { throw "Build failed." }
 
 Write-Host "`n=== Installing Krita to $InstallDir ===" -ForegroundColor Cyan
