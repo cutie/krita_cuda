@@ -16,6 +16,7 @@
 #include <kis_liquify_transform_worker.h>
 #include <kis_paint_device.h>
 #include <kis_painter.h>
+#include <kis_image.h>
 #include <kis_node.h>
 #include <kis_selection.h>
 

@@ -29,6 +29,8 @@ KoShapeMergeTextPropertiesCommand::KoShapeMergeTextPropertiesCommand(const QList
     d->removeProperties = removeProperties;
 }
 
+KoShapeMergeTextPropertiesCommand::~KoShapeMergeTextPropertiesCommand() = default;
+
 void KoShapeMergeTextPropertiesCommand::redo()
 {
     KoShapeBulkActionLock lock(d->shapes);

@@ -22,7 +22,7 @@ class KRITAFLAKE_EXPORT KoShapeMergeTextPropertiesCommand : public KUndo2Command
 {
 public:
     KoShapeMergeTextPropertiesCommand(const QList<KoShape*> &shapes, const KoSvgTextProperties &props, const QSet<KoSvgTextProperties::PropertyId> removeProperties = QSet<KoSvgTextProperties::PropertyId>(), KUndo2Command *parent = nullptr);
-    ~KoShapeMergeTextPropertiesCommand() = default;
+    ~KoShapeMergeTextPropertiesCommand() override;
 
     void redo() override;
     void undo() override;

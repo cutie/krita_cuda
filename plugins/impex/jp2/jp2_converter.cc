@@ -85,7 +85,11 @@ static int getFileFormat(const char *filename) {
 	ext++;
 	if (*ext) {
 		for (const auto &format : formats) {
+#ifdef _MSC_VER
+			if (_stricmp(ext, format.first) == 0) {
+#else
 			if (strcasecmp(ext, format.first) == 0) {
+#endif
 				return format.second;
 			}
 		}
