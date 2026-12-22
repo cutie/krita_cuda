@@ -28,7 +28,7 @@ set(kritagpu_LIB_SRCS
 kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
 
 if (MSVC)
-    set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=/bigobj;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
+    set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=/bigobj;-Xcompiler=/EHsc;-Xcompiler=/utf-8;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
 else()
     set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=-fPIC")
 endif()

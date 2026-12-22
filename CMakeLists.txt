@@ -295,7 +295,7 @@ add_feature_info("Dr. Mingw" USE_DRMINGW "Enable the Dr. Mingw crash handler")
         option(USE_CONTROL_FLOW_GUARD "Enable Control Flow Guard hardening (MSVC)" ON)
         add_feature_info("Linker Security Flags" USE_CONTROL_FLOW_GUARD "Enable Control Flow Guard")
         if (USE_CONTROL_FLOW_GUARD)
-            add_compile_options(/guard:cf)
+            add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/guard:cf>)
             add_link_options(/GUARD:CF)
         endif (USE_CONTROL_FLOW_GUARD)
     endif (MINGW)
@@ -989,7 +989,7 @@ if(WIN32)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Gy")
 
         # Our code is UTF-8 encoded.
-        add_compile_options(/utf-8)
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
     endif()
 endif()
 
@@ -1044,6 +1044,14 @@ endif(MINGW)
 # - https://learn.microsoft.com/en-us/cpp/build/reference/eh-exception-handling-model?view=msvc-170#arguments
 # - https://invent.kde.org/frameworks/extra-cmake-modules/-/blob/v5.101.0/kde-modules/KDECompilerSettings.cmake#L502-526
 kde_enable_exceptions()
+if (MSVC)
+    # Prevent bare /EHsc from leaking into CUDA nvcc (nvcc treats bare /flags as input filenames).
+    get_directory_property(_dir_compile_opts COMPILE_OPTIONS)
+    if (_dir_compile_opts)
+        list(TRANSFORM _dir_compile_opts REPLACE "^/EHsc$" "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
+        set_directory_properties(PROPERTIES COMPILE_OPTIONS "${_dir_compile_opts}")
+    endif()
+endif()
 
 function(krita_select_pch_file targetname pch_file_name)
     #TODO: make kritaimage and kritaglobal targets to link to its own PCH
