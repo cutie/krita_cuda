@@ -17,7 +17,7 @@ class QMutex;
 
 struct cudaGraphicsResource;
 
-struct KRITAGPU_EXPORT KisCudaDeviceInfo {
+struct KisCudaDeviceInfo {
     int deviceId = 0;
     QString name;
     int major = 0;
