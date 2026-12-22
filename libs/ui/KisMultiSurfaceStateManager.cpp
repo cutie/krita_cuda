@@ -11,7 +11,9 @@
 #include <opengl/KisOpenGLModeProber.h>
 #include <KisPlatformPluginInterfaceFactory.h>
 
+#if KRITA_USE_SURFACE_COLOR_MANAGEMENT_API
 #include <KisRootSurfaceInfoProxy.h>
+#endif /* KRITA_USE_SURFACE_COLOR_MANAGEMENT_API */
 
 
 KisMultiSurfaceStateManager::KisMultiSurfaceStateManager()
