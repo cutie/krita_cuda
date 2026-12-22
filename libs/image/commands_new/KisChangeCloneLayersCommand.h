@@ -16,6 +16,7 @@ class KRITAIMAGE_EXPORT KisChangeCloneLayersCommand : public KUndo2Command
 
 public:
     KisChangeCloneLayersCommand(QList<KisCloneLayerSP> cloneLayers, KisLayerSP newSource, KUndo2Command *parent = 0);
+    ~KisChangeCloneLayersCommand() override;
 
     void undo() override;
     void redo() override;

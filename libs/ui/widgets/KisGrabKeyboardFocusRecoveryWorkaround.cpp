@@ -29,6 +29,8 @@ KisGrabKeyboardFocusRecoveryWorkaround::KisGrabKeyboardFocusRecoveryWorkaround()
     : m_d(new Private)
 {}
 
+KisGrabKeyboardFocusRecoveryWorkaround::~KisGrabKeyboardFocusRecoveryWorkaround() = default;
+
 KisGrabKeyboardFocusRecoveryWorkaround* KisGrabKeyboardFocusRecoveryWorkaround::instance()
 {
     static KisGrabKeyboardFocusRecoveryWorkaround *instance_ {nullptr};

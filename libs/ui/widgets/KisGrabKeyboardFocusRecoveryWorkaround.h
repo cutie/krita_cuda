@@ -43,6 +43,7 @@ private:
     QScopedPointer<Private> m_d;
     
     KisGrabKeyboardFocusRecoveryWorkaround();
+    ~KisGrabKeyboardFocusRecoveryWorkaround();
     Q_DISABLE_COPY(KisGrabKeyboardFocusRecoveryWorkaround)
 };
 

@@ -27,6 +27,8 @@ KisChangeCloneLayersCommand::KisChangeCloneLayersCommand(QList<KisCloneLayerSP> 
     d->newSource = newSource;
 }
 
+KisChangeCloneLayersCommand::~KisChangeCloneLayersCommand() = default;
+
 void KisChangeCloneLayersCommand::redo()
 {
     Q_FOREACH (KisCloneLayerSP layer, d->cloneLayers) {
