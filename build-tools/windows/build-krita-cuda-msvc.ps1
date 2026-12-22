@@ -224,7 +224,7 @@ if ($BootstrapCraft) {
         "libs/giflib"
     )
     Write-Host "Installing Craft MSVC dependencies via $craftPython $craftPy ..."
-    & $craftPython $craftPy --ci-mode @craftPackages
+    & $craftPython $craftPy --ci-mode --options craft/craft-core.ignored=True --options craft/craft-blueprints-kde.ignored=True @craftPackages
     if ($LASTEXITCODE -ne 0) { throw "Craft dependency installation failed." }
     $DepsDir = $CraftRoot
 
