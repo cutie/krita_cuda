@@ -13,19 +13,14 @@ enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 find_package(OpenGL REQUIRED)
 
-set(kritagpu_LIB_SRCS
+# Compile pure CUDA kernels in a standalone static target with NO Qt6/KF6/Krita
+# dependencies so MSVC/Qt6 INTERFACE_COMPILE_OPTIONS (like bare /utf-8 or /EHsc)
+# never leak into nvcc.exe on Windows.
+add_library(kritagpu_kernels STATIC
     KisCudaKernels.cu
     KisGpuBlendKernels.cu
     KisGpuImageOpsKernels.cu
-    KisCudaContext.cpp
-    KisGpuTileCache.cpp
-    KisGpuCanvasPresenter.cpp
-    KisGpuProfiler.cpp
-    KisGpuImageOps.cpp
-    KisGpuStrokeSession.cpp
 )
-
-kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
 
 if (MSVC)
     set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=/bigobj;-Xcompiler=/EHsc;-Xcompiler=/utf-8;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
@@ -38,10 +33,42 @@ set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu KisGpuImageO
     COMPILE_OPTIONS "${_krita_cuda_compile_opts}"
 )
 
-set_target_properties(kritagpu PROPERTIES
+set_target_properties(kritagpu_kernels PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+    POSITION_INDEPENDENT_CODE ON
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+)
+
+if (WIN32)
+    target_compile_definitions(kritagpu_kernels PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES)
+endif()
+
+target_include_directories(kritagpu_kernels
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(kritagpu_kernels
+    PUBLIC
+        CUDA::cudart
+)
+
+set(kritagpu_LIB_SRCS
+    KisCudaContext.cpp
+    KisGpuTileCache.cpp
+    KisGpuCanvasPresenter.cpp
+    KisGpuProfiler.cpp
+    KisGpuImageOps.cpp
+    KisGpuStrokeSession.cpp
+)
+
+kis_add_library(kritagpu SHARED ${kritagpu_LIB_SRCS})
+
+set_target_properties(kritagpu PROPERTIES
     VERSION ${GENERIC_KRITA_LIB_VERSION}
     SOVERSION ${GENERIC_KRITA_LIB_SOVERSION}
 )
@@ -68,6 +95,7 @@ target_link_libraries(kritagpu
         Qt${QT_MAJOR_VERSION}::OpenGL
         CUDA::cudart
     PRIVATE
+        kritagpu_kernels
         OpenGL::GL
 )
 
