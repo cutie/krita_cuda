@@ -56,6 +56,7 @@ rm -rf "$DEPS_TMP"
 echo "=== 3. Configuring Krita 6 + CUDA ($CUDA_ARCHS) ==="
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+export CUDAFLAGS="--allow-unsupported-compiler"
 nvcc --version
 
 cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
