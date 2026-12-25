@@ -220,6 +220,7 @@ protected:
 
 private Q_SLOTS:
     void slotImageUpdated(const QRect &rc);
+    void slotNodeChanged();
     void slotCanvasStateChanged();
     void slotTriggerUpdate();
     void slotBusyRetry();

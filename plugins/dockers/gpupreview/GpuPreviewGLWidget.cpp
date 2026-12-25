@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include <KoCanvasController.h>
+#include <KoColor.h>
 #include <KoCompositeOpRegistry.h>
 #include <KisDocument.h>
 #include <KisGpuMergeHook.h>
@@ -26,6 +27,7 @@
 #include <kis_image.h>
 #include <kis_image_animation_interface.h>
 #include <kis_keyframe_channel.h>
+#include <kis_layer.h>
 #include <kis_painter.h>
 #include <kis_raster_keyframe_channel.h>
 #include <kis_time_span.h>
@@ -420,52 +422,101 @@ GpuPreviewFilter GpuPreviewGLWidget::filterFromName(const QString &name)
 
 namespace {
 
-void compositeNodeAtTimeWorker(KisNodeSP node, KisPaintDeviceSP dst,
-                               const QRect &rect, int time)
+inline bool isIgnoredPreviewNode(const KisNodeSP &node)
 {
-    if (!node || !node->visible()) return;
+    return node && node->name().contains(QStringLiteral("[ignore]"), Qt::CaseInsensitive);
+}
+
+bool hasVisibleIgnoredNode(const KisNodeSP &node)
+{
+    if (!node || !node->visible()) return false;
+    if (isIgnoredPreviewNode(node)) return true;
+    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
+        if (hasVisibleIgnoredNode(child)) return true;
+    }
+    return false;
+}
+
+bool groupHasChildWithChannelFlags(const KisGroupLayer *group)
+{
+    for (KisNodeSP c = group->firstChild(); c; c = c->nextSibling()) {
+        if (auto *cl = dynamic_cast<KisLayer *>(c.data())) {
+            if (!cl->channelFlags().isEmpty()) return true;
+        }
+    }
+    return false;
+}
+
+void compositeNodeWorker(KisNodeSP node, KisPaintDeviceSP dst,
+                         const QRect &rect, int time)
+{
+    if (!node || !node->visible() || isIgnoredPreviewNode(node)) return;
     if (KisGpuMergeHook::isGpuStrokeActive()) return;
 
-    if (dynamic_cast<KisGroupLayer *>(node.data())) {
-        const bool needsTemp = (node->parent() != nullptr) &&
-                               (node->opacity() < OPACITY_OPAQUE_U8 ||
-                                node->compositeOpId() != COMPOSITE_OVER);
+    KisLayer *layer = dynamic_cast<KisLayer *>(node.data());
+    if (!layer) return;
+
+    if (auto *group = dynamic_cast<KisGroupLayer *>(layer)) {
+        // Fast & exact path for non-root groups without visible [ignore]
+        // descendants when rendering the current frame (preserves group masks,
+        // layer styles, clipping, etc.).
+        if (time < 0 && group->parent() != nullptr && !group->passThroughMode()
+            && !hasVisibleIgnoredNode(node)) {
+            KisPaintDeviceSP srcDev = group->projection();
+            if (srcDev) {
+                KisPainter painter(dst);
+                painter.setOpacityU8(group->opacity());
+                painter.setCompositeOpId(group->compositeOpId());
+                painter.setChannelFlags(group->channelFlags());
+                painter.bitBlt(rect.topLeft(), srcDev, rect);
+            }
+            return;
+        }
+
+        const bool needsTemp = (group->parent() != nullptr) &&
+                               !group->passThroughMode() &&
+                               (group->opacity() < OPACITY_OPAQUE_U8 ||
+                                group->compositeOpId() != COMPOSITE_OVER ||
+                                !group->channelFlags().isEmpty() ||
+                                groupHasChildWithChannelFlags(group));
         KisPaintDeviceSP target = needsTemp
                                       ? KisPaintDeviceSP(new KisPaintDevice(dst->colorSpace()))
                                       : dst;
-        KisNodeSP child = node->firstChild();
+        KisNodeSP child = group->firstChild();
         while (child) {
-            compositeNodeAtTimeWorker(child, target, rect, time);
+            compositeNodeWorker(child, target, rect, time);
             if (KisGpuMergeHook::isGpuStrokeActive()) return;
             child = child->nextSibling();
         }
         if (needsTemp) {
             KisPainter p(dst);
-            p.setOpacityU8(node->opacity());
-            p.setCompositeOpId(node->compositeOpId());
+            p.setOpacityU8(group->opacity());
+            p.setCompositeOpId(group->compositeOpId());
+            p.setChannelFlags(group->channelFlags());
             p.bitBlt(rect.topLeft(), target, rect);
         }
         return;
     }
 
     KisPaintDeviceSP srcDev;
-    if (node->isAnimated()) {
+    if (time >= 0 && layer->isAnimated()) {
         if (auto *rkc = dynamic_cast<KisRasterKeyframeChannel *>(
-                node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false))) {
+                layer->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false))) {
             KisRasterKeyframeSP kf = rkc->activeKeyframeAt<KisRasterKeyframe>(time);
             if (!kf) return;
-            srcDev = new KisPaintDevice(node->paintDevice()->colorSpace());
+            srcDev = new KisPaintDevice(layer->paintDevice()->colorSpace());
             kf->writeFrameToDevice(srcDev);
         }
     }
     if (!srcDev) {
-        srcDev = node->projection();
+        srcDev = layer->projection();
     }
     if (!srcDev) return;
 
     KisPainter painter(dst);
-    painter.setOpacityU8(node->opacity());
-    painter.setCompositeOpId(node->compositeOpId());
+    painter.setOpacityU8(layer->opacity());
+    painter.setCompositeOpId(layer->compositeOpId());
+    painter.setChannelFlags(layer->channelFlags());
     painter.bitBlt(rect.topLeft(), srcDev, rect);
 }
 
@@ -529,19 +580,36 @@ void GpuPreviewWorker::captureSoftProof(quintptr widgetId,
         return;
     }
 
-    QImage qimg = img->projection()->convertToQImage(
-        profile,
-        aligned.x(), aligned.y(),
-        aligned.width(), aligned.height(),
-        static_cast<KoColorConversionTransformation::Intent>(intent),
-        static_cast<KoColorConversionTransformation::ConversionFlags>(conversionFlags));
+    QImage qimg;
+    bool aborted = false;
+    if (img->root() && hasVisibleIgnoredNode(img->root())) {
+        KisPaintDeviceSP composite = new KisPaintDevice(img->colorSpace());
+        composite->setDefaultPixel(img->defaultProjectionColor());
+        compositeNodeWorker(img->root(), composite, aligned, /*time=*/-1);
+        aborted = KisGpuMergeHook::isGpuStrokeActive();
+        if (!aborted) {
+            qimg = composite->convertToQImage(
+                profile,
+                aligned.x(), aligned.y(),
+                aligned.width(), aligned.height(),
+                static_cast<KoColorConversionTransformation::Intent>(intent),
+                static_cast<KoColorConversionTransformation::ConversionFlags>(conversionFlags));
+        }
+    } else {
+        qimg = img->projection()->convertToQImage(
+            profile,
+            aligned.x(), aligned.y(),
+            aligned.width(), aligned.height(),
+            static_cast<KoColorConversionTransformation::Intent>(intent),
+            static_cast<KoColorConversionTransformation::ConversionFlags>(conversionFlags));
+    }
     img->unlock();
 
-    if (qimg.isNull()) return;
-    if (KisGpuMergeHook::isGpuStrokeActive()) {
+    if (aborted || KisGpuMergeHook::isGpuStrokeActive()) {
         Q_EMIT jobDeferred(widgetId, generation);
         return;
     }
+    if (qimg.isNull()) return;
 
     // Downscale on the worker thread so the GL upload is tiny (~300px, <0.05ms).
     const int maxW = qMax(64, targetW * 2);
@@ -582,7 +650,8 @@ void GpuPreviewWorker::renderAnimFrame(quintptr widgetId,
     }
 
     KisPaintDeviceSP composite = new KisPaintDevice(img->colorSpace());
-    compositeNodeAtTimeWorker(img->root(), composite, aligned, frame);
+    composite->setDefaultPixel(img->defaultProjectionColor());
+    compositeNodeWorker(img->root(), composite, aligned, frame);
     const bool aborted = KisGpuMergeHook::isGpuStrokeActive();
     QImage qimg;
     if (!aborted) {
@@ -823,6 +892,10 @@ void GpuPreviewGLWidget::setCanvas(KisCanvas2 *canvas)
         if (m_canvas->image()) {
             connect(m_canvas->image().data(), SIGNAL(sigImageUpdated(QRect)),
                     this, SLOT(slotImageUpdated(QRect)), Qt::UniqueConnection);
+            connect(m_canvas->image().data(), SIGNAL(sigNodeChanged(KisNodeSP)),
+                    this, SLOT(slotNodeChanged()), Qt::UniqueConnection);
+            connect(m_canvas->image().data(), SIGNAL(sigLayersChangedAsync()),
+                    this, SLOT(slotNodeChanged()), Qt::UniqueConnection);
         }
         if (m_canvas->canvasController() && m_canvas->canvasController()->proxyObject) {
             connect(m_canvas->canvasController()->proxyObject, SIGNAL(canvasStateChanged()),
@@ -995,6 +1068,16 @@ void GpuPreviewGLWidget::slotImageUpdated(const QRect &/*rc*/)
     }
 }
 
+void GpuPreviewGLWidget::slotNodeChanged()
+{
+    if (isVisible()) {
+        m_contentDirty = true;
+        m_asyncSourceDirty = true;
+        ++m_sourceGen;
+        m_updateCompressor.start();
+    }
+}
+
 void GpuPreviewGLWidget::slotCanvasStateChanged()
 {
     if (isVisible() && !m_locked) {
@@ -1069,7 +1152,7 @@ namespace {
 
 bool hasAnimatedNodeRecursive(KisNodeSP node)
 {
-    if (!node) return false;
+    if (!node || !node->visible() || isIgnoredPreviewNode(node)) return false;
     if (node->isAnimated()) return true;
     KisNodeSP child = node->firstChild();
     while (child) {
@@ -1081,7 +1164,7 @@ bool hasAnimatedNodeRecursive(KisNodeSP node)
 
 void maxKeyframeRecursive(KisNodeSP node, int &maxFrame)
 {
-    if (!node) return;
+    if (!node || !node->visible() || isIgnoredPreviewNode(node)) return;
     if (KisKeyframeChannel *ch = node->getKeyframeChannel(KisKeyframeChannel::Raster.id(), false)) {
         const QSet<int> times = ch->allKeyframeTimes();
         for (int t : times) {
@@ -1988,8 +2071,9 @@ void GpuPreviewGLWidget::paintGL()
 
     auto *glCanvas = dynamic_cast<KisOpenGLCanvas2 *>(m_canvas->canvasWidget());
     KisOpenGLImageTexturesSP textures = glCanvas ? glCanvas->openGLImageTextures() : KisOpenGLImageTexturesSP();
+    const bool hasIgnoredLayers = hasVisibleIgnoredNode(m_canvas->image()->root());
     const bool needSoftProofWorker = (!m_animPlaying && textures && textures->softProofingActive());
-    const bool needAsyncSource = m_animPlaying || needSoftProofWorker;
+    const bool needAsyncSource = m_animPlaying || needSoftProofWorker || hasIgnoredLayers;
 
     if (needAsyncSource) {
         const QRect imgBounds = m_canvas->image()->bounds();
@@ -2007,7 +2091,7 @@ void GpuPreviewGLWidget::paintGL()
             return;
         }
         uploadAsyncImageToBaseFbo(m_asyncImage, m_asyncViewRect, m_asyncAligned,
-                                  m_asyncMirrored, fboW, fboH);
+                                  effectiveMirror, fboW, fboH);
     } else {
         // Fast zero-copy path: gather shared KisTextureTiles -> m_baseFbo (only when idle!)
         renderTilesToBaseFbo(viewRect, effectiveMirror, fboW, fboH);
