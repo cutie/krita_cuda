@@ -56,8 +56,13 @@ rm -rf "$DEPS_TMP"
 echo "=== 3. Configuring Krita 6 + CUDA ($CUDA_ARCHS) ==="
 export PATH="/usr/local/cuda/bin:$PATH"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
-export CUDAFLAGS="--allow-unsupported-compiler"
-nvcc --version
+# Wrap nvcc so --allow-unsupported-compiler is always passed (including during CMakeDetermineCUDACompiler with GCC 14)
+cat > /usr/local/bin/nvcc-wrap <<'EOF'
+#!/bin/sh
+exec /usr/local/cuda/bin/nvcc --allow-unsupported-compiler "$@"
+EOF
+chmod +x /usr/local/bin/nvcc-wrap
+/usr/local/bin/nvcc-wrap --version
 
 cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -66,9 +71,8 @@ cmake -S "$REPO_ROOT" -B "$BUILD_DIR" -G Ninja \
     -DBUILD_WITH_QT6=ON \
     -DALLOW_UNSTABLE=QT6 \
     -DKRITA_ENABLE_CUDA_CANVAS=ON \
-    -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+    -DCMAKE_CUDA_COMPILER=/usr/local/bin/nvcc-wrap \
     -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
-    -DCMAKE_CUDA_FLAGS="--allow-unsupported-compiler" \
     -DENABLE_PYTHON_2=OFF \
     -DBUILD_KRITA_QT_DESIGNER_PLUGINS=OFF \
     -DBUILD_TESTING=OFF
