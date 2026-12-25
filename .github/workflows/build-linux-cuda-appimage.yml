@@ -11,7 +11,7 @@ on:
       cuda_version:
         description: "NVIDIA CUDA Toolkit version (nvcc + cudart)"
         required: false
-        default: "12.8.1"
+        default: "12.6.3"
   push:
     tags:
       - "v*-linux*"
@@ -33,11 +33,11 @@ jobs:
       - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: ${{ github.event.inputs.cuda_version || '12.8.1' }}
+          cuda: ${{ github.event.inputs.cuda_version || '12.6.3' }}
           method: network
           sub-packages: '["nvcc", "cudart"]'
 
-      - name: Build portable Linux CUDA AppImage (Fedora 41 container)
+      - name: Build portable Linux CUDA AppImage (Fedora 40 container)
         run: |
           SHA="${GITHUB_SHA:0:8}"
           PKG_NAME="krita-cuda-x86_64-${SHA}"
@@ -52,7 +52,7 @@ jobs:
             -v "${RUNNER_TEMP}/krita-appdir:/work/AppDir" \
             -v "${RUNNER_TEMP}/krita-out:/work/out" \
             -v "/usr/local/cuda:/usr/local/cuda:ro" \
-            fedora:41 \
+            fedora:40 \
             bash /work/src/build-tools/linux/build-appimage-cuda.sh
 
       - name: Upload portable Linux CUDA AppImage
