@@ -105,7 +105,11 @@ curl -fSL -o "$TOOLS_DIR/linuxdeploy-plugin-qt-x86_64.AppImage" \
     "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
 chmod +x "$TOOLS_DIR"/linuxdeploy*.AppImage
 
+# Strip with Fedora 40's modern strip (supports .relr.dyn) and disable linuxdeploy's bundled ancient strip
+find "$APPDIR/usr/lib" "$APPDIR/usr/bin" -type f \( -name '*.so*' -o -name 'krita*' \) -exec strip --strip-unneeded {} + 2>/dev/null || true
+
 export APPIMAGE_EXTRACT_AND_RUN=1
+export NO_STRIP=1
 export QMAKE=/usr/bin/qmake6
 export EXTRA_QT_PLUGINS="svg;sqldrivers;iconengines;wayland;platforms;xcbglintegrations;imageformats"
 export LD_LIBRARY_PATH="$APPDIR/usr/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
