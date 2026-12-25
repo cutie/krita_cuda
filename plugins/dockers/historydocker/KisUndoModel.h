@@ -44,6 +44,7 @@
 #include <QItemSelectionModel>
 #include <QIcon>
 #include <QPointer>
+#include <QTimer>
 
 #include <kundo2command.h>
 
@@ -93,12 +94,15 @@ public Q_SLOTS:
     void addImage(int idx);
 
 private Q_SLOTS:
+    void scheduleStackChanged();
     void stackChanged();
     void stackDestroyed(QObject *obj);
     void setStackCurrentIndex(const QModelIndex &index);
 
 private:
     bool m_blockOutgoingHistoryChange {false};
+    bool m_inStackChanged {false};
+    QTimer m_stackChangeCoalescer;
     KUndo2QStack *m_stack {0};
     QItemSelectionModel *m_sel_model {0};
     QString m_empty_label;

@@ -54,6 +54,9 @@ KisUndoModel::KisUndoModel(QObject *parent)
     m_canvas = 0;
     m_sel_model = new QItemSelectionModel(this, this);
     connect(m_sel_model, SIGNAL(currentChanged(QModelIndex,QModelIndex)), this, SLOT(setStackCurrentIndex(QModelIndex)));
+    m_stackChangeCoalescer.setSingleShot(true);
+    m_stackChangeCoalescer.setInterval(0);
+    connect(&m_stackChangeCoalescer, &QTimer::timeout, this, &KisUndoModel::stackChanged);
     m_empty_label = i18n("<empty>");
 }
 
@@ -73,19 +76,21 @@ void KisUndoModel::setStack(KUndo2QStack *stack)
         return;
 
     if (m_stack != 0) {
-        disconnect(m_stack, SIGNAL(canRedoChanged(bool)), this, SLOT(stackChanged()));
-        disconnect(m_stack, SIGNAL(cleanChanged(bool)), this, SLOT(stackChanged()));
-        disconnect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(stackChanged()));
+        disconnect(m_stack, SIGNAL(canRedoChanged(bool)), this, SLOT(scheduleStackChanged()));
+        disconnect(m_stack, SIGNAL(cleanChanged(bool)), this, SLOT(scheduleStackChanged()));
+        disconnect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(scheduleStackChanged()));
         disconnect(m_stack, SIGNAL(destroyed(QObject*)), this, SLOT(stackDestroyed(QObject*)));
         disconnect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(addImage(int)));
     }
 
+    m_stackChangeCoalescer.stop();
+    m_imageMap.clear();
     m_stack = stack;
 
     if (m_stack != 0) {
-        connect(m_stack, SIGNAL(canRedoChanged(bool)), this, SLOT(stackChanged()));
-        connect(m_stack, SIGNAL(cleanChanged(bool)), this, SLOT(stackChanged()));
-        connect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(stackChanged()));
+        connect(m_stack, SIGNAL(canRedoChanged(bool)), this, SLOT(scheduleStackChanged()));
+        connect(m_stack, SIGNAL(cleanChanged(bool)), this, SLOT(scheduleStackChanged()));
+        connect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(scheduleStackChanged()));
         connect(m_stack, SIGNAL(destroyed(QObject*)), this, SLOT(stackDestroyed(QObject*)));
         connect(m_stack, SIGNAL(indexChanged(int)), this, SLOT(addImage(int)));
     }
@@ -97,19 +102,52 @@ void KisUndoModel::stackDestroyed(QObject *obj)
 {
     if (obj != m_stack)
         return;
+    m_stackChangeCoalescer.stop();
+    m_imageMap.clear();
     m_stack = 0;
 
     stackChanged();
 }
 
+void KisUndoModel::scheduleStackChanged()
+{
+    if (!m_stackChangeCoalescer.isActive()) {
+        m_stackChangeCoalescer.start();
+    }
+}
+
 void KisUndoModel::stackChanged()
 {
+    if (m_inStackChanged) {
+        scheduleStackChanged();
+        return;
+    }
+    m_inStackChanged = true;
+    m_stackChangeCoalescer.stop();
+
+    if (m_stack && m_imageMap.size() > m_stack->count() + 64) {
+        QSet<const KUndo2Command *> live;
+        const int n = m_stack->count();
+        live.reserve(n);
+        for (int i = 0; i < n; ++i) {
+            live.insert(m_stack->command(i));
+        }
+        for (auto it = m_imageMap.begin(); it != m_imageMap.end(); ) {
+            if (!live.contains(it.key())) {
+                it = m_imageMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     beginResetModel();
     endResetModel();
 
     m_blockOutgoingHistoryChange = true;
     m_sel_model->setCurrentIndex(selectedIndex(), QItemSelectionModel::ClearAndSelect);
     m_blockOutgoingHistoryChange = false;
+    m_inStackChanged = false;
 }
 
 void KisUndoModel::setStackCurrentIndex(const QModelIndex &index)

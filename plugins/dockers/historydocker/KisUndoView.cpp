@@ -99,6 +99,7 @@ public:
 void KisUndoViewPrivate::init(KisUndoView* view)
 {
     q = view;
+    q->setUniformItemSizes(true);
     model = new KisUndoModel(q);
     model->setDevicePixelRatio(view->devicePixelRatioF());
     q->setModel(model);
