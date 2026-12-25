@@ -11,7 +11,7 @@ on:
       cuda_version:
         description: "NVIDIA CUDA Toolkit version (nvcc + cudart)"
         required: false
-        default: "12.6.3"
+        default: "12.8.1"
   push:
     tags:
       - "v*-linux*"
@@ -33,7 +33,7 @@ jobs:
       - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
         uses: Jimver/cuda-toolkit@v0.2.21
         with:
-          cuda: ${{ github.event.inputs.cuda_version || '12.6.3' }}
+          cuda: ${{ github.event.inputs.cuda_version || '12.8.1' }}
           method: network
           sub-packages: '["nvcc", "cudart"]'
 
