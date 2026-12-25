@@ -25,7 +25,7 @@ dnf -y install --setopt=install_weak_deps=False \
     kf6-kwidgetsaddons-devel kf6-kwindowsystem-devel kf6-karchive-devel \
     kf6-kcompletion-devel kf6-kcolorscheme-devel kf6-kcrash-devel \
     kf6-kconfigwidgets-devel \
-    boost-devel eigen3-devel lcms2-devel libpng-devel libjpeg-turbo-devel \
+    boost-devel eigen3-devel lcms2-devel libpng-devel libjpeg-turbo-devel turbojpeg-devel \
     libtiff-devel libwebp-devel openexr-devel openjpeg2-devel fftw-devel \
     gsl-devel zlib-devel quazip-qt6-devel exiv2-devel xsimd-devel \
     fribidi-devel harfbuzz-devel freetype-devel fontconfig-devel \
