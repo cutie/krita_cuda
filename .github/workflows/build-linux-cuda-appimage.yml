@@ -30,12 +30,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
-        uses: Jimver/cuda-toolkit@v0.2.21
-        with:
-          cuda: ${{ github.event.inputs.cuda_version || '12.6.3' }}
-          method: network
-          sub-packages: '["nvcc", "cudart"]'
+      - name: Install NVIDIA CUDA 12.8 Toolkit (nvcc + cudart, native GCC 14 support)
+        run: |
+          curl -fSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-8 cuda-cudart-dev-12-8
+          sudo ln -sfn /usr/local/cuda-12.8 /usr/local/cuda
+          /usr/local/cuda/bin/nvcc --version
 
       - name: Build portable Linux CUDA AppImage (Fedora 40 container)
         run: |
