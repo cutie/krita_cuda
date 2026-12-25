@@ -1,0 +1,63 @@
+# Manual / tagged Linux x86_64 CUDA portable Krita 6 AppImage build
+name: Build Linux CUDA AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "CUDA SM architectures (semicolon-separated, e.g. 75;86;89)"
+        required: false
+        default: "75;86;89"
+      cuda_version:
+        description: "NVIDIA CUDA Toolkit version (nvcc + cudart)"
+        required: false
+        default: "12.6.3"
+  push:
+    tags:
+      - "v*-linux*"
+
+jobs:
+  build-linux-cuda-appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NVIDIA CUDA Toolkit (compiler + cudart only)
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: ${{ github.event.inputs.cuda_version || '12.6.3' }}
+          method: network
+          sub-packages: '["nvcc", "cudart"]'
+
+      - name: Build portable Linux CUDA AppImage (Fedora 41 container)
+        run: |
+          SHA="${GITHUB_SHA:0:8}"
+          PKG_NAME="krita-cuda-x86_64-${SHA}"
+          echo "PACKAGE_NAME=${PKG_NAME}" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/krita-build" "${RUNNER_TEMP}/krita-appdir" "${RUNNER_TEMP}/krita-out"
+          chmod +x build-tools/linux/build-appimage-cuda.sh
+          docker run --rm \
+            -e CUDA_ARCHS="${{ github.event.inputs.cuda_architectures || '75;86;89' }}" \
+            -e PKG_NAME="${PKG_NAME}" \
+            -v "${GITHUB_WORKSPACE}:/work/src:ro" \
+            -v "${RUNNER_TEMP}/krita-build:/work/build" \
+            -v "${RUNNER_TEMP}/krita-appdir:/work/AppDir" \
+            -v "${RUNNER_TEMP}/krita-out:/work/out" \
+            -v "/usr/local/cuda:/usr/local/cuda:ro" \
+            fedora:41 \
+            bash /work/src/build-tools/linux/build-appimage-cuda.sh
+
+      - name: Upload portable Linux CUDA AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: ${{ runner.temp }}/krita-out/*.AppImage
+          retention-days: 30
