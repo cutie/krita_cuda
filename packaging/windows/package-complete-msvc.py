@@ -347,17 +347,28 @@ windeployqt = shutil.which("windeployqt6.exe") if use_qt6 else None
 if not windeployqt:
     windeployqt = shutil.which("windeployqt.exe") or "windeployqt.exe"
 deploy_targets = [f"{pkg_root}\\bin\\krita.exe"]
-if os.path.isfile(f"{pkg_root}\\bin\\krita.dll"):
-    deploy_targets.append(f"{pkg_root}\\bin\\krita.dll")
-if os.path.isfile(f"{pkg_root}\\bin\\kritagpu.dll"):
-    deploy_targets.append(f"{pkg_root}\\bin\\kritagpu.dll")
-qt_modules = ["--release", "--gui", "--core", "--concurrent", "--network",
-              "--printsupport", "--svg", "--xml", "--sql", "--opengl"]
+for extra_bin in ("krita.dll", "kritaui.dll", "kritagpu.dll", "kritaimage.dll"):
+    cand = f"{pkg_root}\\bin\\{extra_bin}"
+    if os.path.isfile(cand):
+        deploy_targets.append(cand)
 if use_qt6:
-    qt_modules.extend(["--openglwidgets", "--core5compat"])
-if QMLDIR_ARGS:
-    qt_modules.extend(["--qml", "--quick", "--quickwidgets"])
+    # Qt6 windeployqt6 auto-detects linked modules from PE imports (old Qt5 --gui/--core flags are rejected)
+    qt_modules = ["--release", "--no-system-d3d-compiler", "--dir", f"{pkg_root}\\bin"]
+else:
+    qt_modules = ["--release", "--gui", "--core", "--concurrent", "--network",
+                  "--printsupport", "--svg", "--xml", "--sql", "--opengl"]
+    if QMLDIR_ARGS:
+        qt_modules.extend(["--qml", "--quick", "--quickwidgets"])
 subprocess.run([windeployqt, *QMLDIR_ARGS, *qt_modules, *deploy_targets], check=True)
+if use_qt6:
+    # Ensure Qt6 DLLs used by dynamically-loaded Krita plugins are also present
+    for qt_dll in ("Qt6Core5Compat.dll", "Qt6Sql.dll", "Qt6Svg.dll", "Qt6SvgWidgets.dll",
+                   "Qt6OpenGL.dll", "Qt6OpenGLWidgets.dll", "Qt6PrintSupport.dll",
+                   "Qt6Concurrent.dll", "Qt6Xml.dll", "Qt6Network.dll", "Qt6Multimedia.dll"):
+        src = f"{DEPS_INSTALL_DIR}\\bin\\{qt_dll}"
+        dst = f"{pkg_root}\\bin\\{qt_dll}"
+        if os.path.isfile(src) and not os.path.isfile(dst):
+            shutil.copy(src, dst)
 
 # ffmpeg
 if os.path.exists(f"{DEPS_INSTALL_DIR}\\bin\\ffmpeg.exe"):
