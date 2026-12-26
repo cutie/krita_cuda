@@ -1212,4 +1212,52 @@ void launchColorSmudgeCarryUpdate(float4 *d_carryBuf,
     }
 }
 
+namespace {
+constexpr uint32_t kProbeMagic = 0x4B524954u; // "KRIT"
+
+__global__ void kProbeKernel(uint32_t *out)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *out = kProbeMagic;
+    }
+}
+} // namespace
+
+bool probeKernelLaunch(cudaStream_t stream, int *outErrorCode)
+{
+    if (outErrorCode) {
+        *outErrorCode = static_cast<int>(cudaSuccess);
+    }
+    uint32_t *d_out = nullptr;
+    cudaError_t err = cudaMalloc(&d_out, sizeof(uint32_t));
+    if (err != cudaSuccess) {
+        if (outErrorCode) *outErrorCode = static_cast<int>(err);
+        cudaGetLastError();
+        return false;
+    }
+    err = cudaMemsetAsync(d_out, 0, sizeof(uint32_t), stream);
+    if (err == cudaSuccess) {
+        kProbeKernel<<<1, 1, 0, stream>>>(d_out);
+        err = cudaGetLastError();
+    }
+    uint32_t hostVal = 0;
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(&hostVal, d_out, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    cudaFree(d_out);
+    if (err != cudaSuccess) {
+        if (outErrorCode) *outErrorCode = static_cast<int>(err);
+        cudaGetLastError();
+        return false;
+    }
+    if (hostVal != kProbeMagic) {
+        if (outErrorCode) *outErrorCode = static_cast<int>(cudaErrorUnknown);
+        return false;
+    }
+    return true;
+}
+
 } // namespace KisCuda

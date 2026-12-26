@@ -2,6 +2,7 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "KisCudaContext.h"
+#include "KisGpuBlendKernels.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -13,6 +14,7 @@
 #include <windows.h>
 #endif
 
+#include <QDebug>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QOpenGLContext>
@@ -119,6 +121,50 @@ KisCudaContext::KisCudaContext()
             cudaSetDevice(m_d->primaryDev);
             m_d->nvlinkP2P = (e0 == cudaSuccess && e1 == cudaSuccess);
         }
+    }
+
+    // Verify that our compiled CUDA kernels can actually launch on this GPU + driver
+    // (catches cudaErrorNoKernelImageForDevice / cudaErrorUnsupportedPtxVersion on GPUs
+    // whose SM architecture isn't in the binary or whose driver is older than the PTX
+    // version). Without this check, isAvailable() would return true while every Pixel,
+    // Color Smudge, and Filter kernel launch silently failed with no effect on canvas.
+    int probeErr = 0;
+    if (!KisCuda::probeKernelLaunch(m_d->computeStream, &probeErr)) {
+        int driverVer = 0, runtimeVer = 0;
+        cudaDriverGetVersion(&driverVer);
+        cudaRuntimeGetVersion(&runtimeVer);
+        const KisCudaDeviceInfo &dev0 = m_d->devices.first();
+        qWarning("KisCudaContext: CUDA kernel self-test failed on '%s' (sm_%d%d, driver=%d, runtime=%d): %s (%d). "
+                 "Disabling CUDA GPU canvas and falling back to CPU rendering.",
+                 qPrintable(dev0.name),
+                 dev0.major,
+                 dev0.minor,
+                 driverVer,
+                 runtimeVer,
+                 cudaGetErrorString(static_cast<cudaError_t>(probeErr)),
+                 probeErr);
+        if (m_d->computeStream) {
+            cudaStreamDestroy(m_d->computeStream);
+            m_d->computeStream = nullptr;
+        }
+        if (m_d->uploadStream) {
+            cudaStreamDestroy(m_d->uploadStream);
+            m_d->uploadStream = nullptr;
+        }
+        if (m_d->readbackStream) {
+            cudaStreamDestroy(m_d->readbackStream);
+            m_d->readbackStream = nullptr;
+        }
+        if (m_d->peerComputeStream) {
+            cudaSetDevice(1);
+            cudaStreamDestroy(m_d->peerComputeStream);
+            m_d->peerComputeStream = nullptr;
+            cudaSetDevice(m_d->primaryDev);
+        }
+        m_d->devices.clear();
+        m_d->totalVram = 0;
+        m_d->nvlinkP2P = false;
+        return;
     }
 
     // Pre-warm an 8 MiB pinned staging buffer at startup so the first brush dab never stalls on cudaHostAlloc

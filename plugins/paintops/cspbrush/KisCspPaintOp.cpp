@@ -452,12 +452,16 @@ float KisCspPaintOp::sampleTexture(double canvasX,
     float t = (g00 * (1.0f - tx) + g10 * tx) * (1.0f - ty)
             + (g01 * (1.0f - tx) + g11 * tx) * ty;
 
-    const float br = float(m_data.textureBrightness / 100.0);
-    const float ct = float(1.0 + m_data.textureContrast / 100.0);
-    t = clamp01((t - 0.5f) * ct + 0.5f + br);
+    // CSP applies "Invert texture" to the raw paper texture BEFORE Brightness/Contrast,
+    // and Brightness (-100..+100) shifts midtones by half-range so high positive brightness
+    // combined with negative contrast (e.g. Wet blotting ink: +70 / -70, Brush pen: +50 / -50)
+    // lifts the grain into light/subtle values instead of clipping the entire texture to 0.
     if (m_data.textureInvert) {
         t = 1.0f - t;
     }
+    const float br = float(m_data.textureBrightness / 100.0) * 0.5f;
+    const float ct = float(1.0 + m_data.textureContrast / 100.0);
+    t = clamp01((t - 0.5f) * ct + 0.5f + br);
     if (m_data.textureStressDensity) {
         // CSP "Emphasize density": steeper S-curve concentrating grain contrast
         t = clamp01(t * t * (3.0f - 2.0f * t));
@@ -466,7 +470,7 @@ float KisCspPaintOp::sampleTexture(double canvasX,
     const float d = clamp01(float(texDensity));
     switch (m_data.textureMode) {
     case 1: // Subtract
-        return clamp01(1.0f - (1.0f - t) * d * 1.5f);
+        return clamp01(1.0f - (1.0f - t) * d);
     case 2: // Compare density (hard paper grain threshold)
         return (t >= (1.0f - d)) ? 1.0f : clamp01(t / qMax(0.01f, 1.0f - d)) * 0.25f;
     case 3: // Height

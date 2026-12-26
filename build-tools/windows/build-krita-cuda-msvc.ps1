@@ -26,7 +26,7 @@
 [CmdletBinding()]
 param(
     [string]$BuildType = "RelWithDebInfo",
-    [string]$CudaArchitectures = "75;86;89",
+    [string]$CudaArchitectures = "61;75;80;86;89",
     [string]$CraftRoot = "C:\CraftRoot",
     [string]$DepsDir = "",
     [string]$BuildDir = "",

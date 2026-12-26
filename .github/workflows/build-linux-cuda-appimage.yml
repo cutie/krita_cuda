@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       cuda_architectures:
-        description: "CUDA SM architectures (semicolon-separated, e.g. 75;86;89)"
+        description: "CUDA SM architectures (semicolon-separated, e.g. 61;75;80;86;89;120)"
         required: false
-        default: "75;86;89"
+        default: "61;75;80;86;89;120"
       cuda_version:
         description: "NVIDIA CUDA Toolkit version (nvcc + cudart)"
         required: false
@@ -48,7 +48,7 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/krita-build" "${RUNNER_TEMP}/krita-appdir" "${RUNNER_TEMP}/krita-out"
           chmod +x build-tools/linux/build-appimage-cuda.sh
           docker run --rm \
-            -e CUDA_ARCHS="${{ github.event.inputs.cuda_architectures || '75;86;89' }}" \
+            -e CUDA_ARCHS="${{ github.event.inputs.cuda_architectures || '61;75;80;86;89;120' }}" \
             -e PKG_NAME="${PKG_NAME}" \
             -v "${GITHUB_WORKSPACE}:/work/src:ro" \
             -v "${RUNNER_TEMP}/krita-build:/work/build" \

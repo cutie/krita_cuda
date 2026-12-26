@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       cuda_architectures:
-        description: "CUDA SM architectures (semicolon-separated, e.g. 75;86;89)"
+        description: "CUDA SM architectures (semicolon-separated, e.g. 61;75;80;86;89)"
         required: false
-        default: "75;86;89"
+        default: "61;75;80;86;89"
       build_type:
         description: "CMake build type"
         required: false
@@ -78,7 +78,7 @@ jobs:
 
           $params = @{
             BuildType         = "${{ github.event.inputs.build_type || 'RelWithDebInfo' }}"
-            CudaArchitectures = "${{ github.event.inputs.cuda_architectures || '75;86;89' }}"
+            CudaArchitectures = "${{ github.event.inputs.cuda_architectures || '61;75;80;86;89' }}"
             CraftRoot         = $env:CRAFT_ROOT
             DepsDir           = $env:CRAFT_ROOT
             BuildDir          = "C:\krita-build"

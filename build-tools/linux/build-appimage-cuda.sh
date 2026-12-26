@@ -7,7 +7,7 @@ REPO_ROOT="${REPO_ROOT:-/work/src}"
 BUILD_DIR="${BUILD_DIR:-/work/build}"
 APPDIR="${APPDIR:-/work/AppDir}"
 OUT_DIR="${OUT_DIR:-/work/out}"
-CUDA_ARCHS="${CUDA_ARCHS:-75;86;89}"
+CUDA_ARCHS="${CUDA_ARCHS:-61;75;80;86;89;120}"
 PKG_NAME="${PKG_NAME:-krita-cuda-x86_64}"
 
 mkdir -p "$BUILD_DIR" "$APPDIR" "$OUT_DIR"

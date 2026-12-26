@@ -316,6 +316,11 @@ void launchColorSmudgeCarryUpdate(float4 *d_carryBuf,
                                   uint8_t *d_outMaskU8,
                                   cudaStream_t stream);
 
+// Verifies at startup that compiled CUDA kernels can actually launch and execute
+// on the active GPU + driver (catches cudaErrorNoKernelImageForDevice,
+// cudaErrorUnsupportedPtxVersion, etc. so KisCudaContext falls back cleanly to CPU).
+bool probeKernelLaunch(cudaStream_t stream, int *outErrorCode = nullptr);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_BLEND_KERNELS_H
