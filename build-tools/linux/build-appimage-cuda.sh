@@ -31,7 +31,7 @@ dnf -y install --setopt=install_weak_deps=False \
     fribidi-devel harfbuzz-devel freetype-devel fontconfig-devel \
     libunibreak-devel libheif-devel libjxl-devel giflib-devel \
     libmypaint-devel mesa-libGL-devel libXi-devel libxkbcommon-devel \
-    python3
+    python3 python3-devel python3-pyqt6 python3-pyqt6-devel python3-pyqt6-sip sip6
 
 echo "=== 2. Installing header-only immer, zug, lager ==="
 DEPS_TMP="/tmp/krita-hdr-deps"
@@ -83,9 +83,41 @@ cmake --build "$BUILD_DIR" --parallel
 echo "=== 5. Installing into AppDir ==="
 DESTDIR="$APPDIR" cmake --install "$BUILD_DIR"
 
+# Verify pykrita (Python 3 + PyQt6 scripting plugin) actually built and installed
+if [ ! -f "$APPDIR/usr/lib/kritaplugins/kritapykrita.so" ]; then
+    echo "ERROR: kritapykrita.so was not built! Check CMake Python/SIP/PyQt6 detection." >&2
+    exit 1
+fi
+
 # Bundle CUDA runtime library (libcudart.so.*) into AppDir/usr/lib
 mkdir -p "$APPDIR/usr/lib"
 cp -a /usr/local/cuda/lib64/libcudart.so* "$APPDIR/usr/lib/"
+
+# Bundle Python 3 runtime (libpython, stdlib, lib-dynload, PyQt6) so Python plugins work standalone
+PYVER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+echo "=== Bundling Python ${PYVER} runtime + PyQt6 into AppDir ==="
+cp -a /usr/lib64/libpython${PYVER}.so* "$APPDIR/usr/lib/"
+mkdir -p "$APPDIR/usr/lib/python${PYVER}/site-packages"
+cp -a "/usr/lib64/python${PYVER}/." "$APPDIR/usr/lib/python${PYVER}/"
+if [ -d "/usr/lib/python${PYVER}" ]; then
+    cp -an "/usr/lib/python${PYVER}/." "$APPDIR/usr/lib/python${PYVER}/" 2>/dev/null || true
+fi
+for sp in "/usr/lib64/python${PYVER}/site-packages" "/usr/lib/python${PYVER}/site-packages"; do
+    for mod in PyQt6 PyQt6_sip* PyQt6-*.dist-info sip*; do
+        for item in "$sp"/$mod; do
+            [ -e "$item" ] && cp -a "$item" "$APPDIR/usr/lib/python${PYVER}/site-packages/"
+        done
+    done
+done
+rm -rf "$APPDIR/usr/lib/python${PYVER}/test" "$APPDIR/usr/lib/python${PYVER}/idlelib" \
+       "$APPDIR/usr/lib/python${PYVER}/tkinter" "$APPDIR/usr/lib/python${PYVER}/turtle"*
+find "$APPDIR/usr/lib/python${PYVER}" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+
+# Copy org.krita.components QML module into usr/qml/ as well so qt.conf finds it natively
+if [ -d "$APPDIR/usr/lib64/qt6/qml/org" ]; then
+    mkdir -p "$APPDIR/usr/qml"
+    cp -a "$APPDIR/usr/lib64/qt6/qml/org" "$APPDIR/usr/qml/"
+fi
 
 # Ensure desktop file & icon are at AppDir root as expected by linuxdeploy
 DESKTOP_FILE="$(find "$APPDIR/usr/share/applications" -name '*krita*.desktop' | head -n 1)"
@@ -152,18 +184,20 @@ fi
 
 # Write a proper AppRun outside $APPDIR so linuxdeploy can copy it into $APPDIR/AppRun
 CUSTOM_APPRUN="/tmp/krita-AppRun"
-cat > "$CUSTOM_APPRUN" <<'EOF'
+cat > "$CUSTOM_APPRUN" <<EOF
 #!/usr/bin/env bash
-HERE="$(dirname "$(readlink -f "${0}")")"
-export APPDIR="$HERE"
-export PATH="$HERE/usr/bin:$PATH"
-export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/lib64:${LD_LIBRARY_PATH:-}"
-export QT_PLUGIN_PATH="$HERE/usr/plugins:$HERE/usr/lib/kritaplugins:$HERE/usr/lib64/qt6/plugins:${QT_PLUGIN_PATH:-}"
-export QML2_IMPORT_PATH="$HERE/usr/qml:$HERE/usr/lib64/qt6/qml:$HERE/usr/lib/qml:${QML2_IMPORT_PATH:-}"
-export QML_IMPORT_PATH="$HERE/usr/qml:$HERE/usr/lib64/qt6/qml:$HERE/usr/lib/qml:${QML_IMPORT_PATH:-}"
-export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export XDG_CONFIG_DIRS="$HERE/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
-exec "$HERE/usr/bin/krita" "$@"
+HERE="\$(dirname "\$(readlink -f "\${0}")")"
+export APPDIR="\$HERE"
+export PATH="\$HERE/usr/bin:\$PATH"
+export LD_LIBRARY_PATH="\$HERE/usr/lib:\$HERE/usr/lib64:\${LD_LIBRARY_PATH:-}"
+export QT_PLUGIN_PATH="\$HERE/usr/plugins:\$HERE/usr/lib/kritaplugins:\$HERE/usr/lib64/qt6/plugins:\${QT_PLUGIN_PATH:-}"
+export QML2_IMPORT_PATH="\$HERE/usr/qml:\$HERE/usr/lib64/qt6/qml:\$HERE/usr/lib/qml:\${QML2_IMPORT_PATH:-}"
+export QML_IMPORT_PATH="\$HERE/usr/qml:\$HERE/usr/lib64/qt6/qml:\$HERE/usr/lib/qml:\${QML_IMPORT_PATH:-}"
+export PYTHONHOME="\$HERE/usr"
+export PYTHONPATH="\$HERE/usr/lib/krita-python-libs:\$HERE/usr/share/krita/pykrita:\$HERE/usr/lib/python${PYVER}:\$HERE/usr/lib/python${PYVER}/lib-dynload:\$HERE/usr/lib/python${PYVER}/site-packages:\${PYTHONPATH:-}"
+export XDG_DATA_DIRS="\$HERE/usr/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_CONFIG_DIRS="\$HERE/etc/xdg:\${XDG_CONFIG_DIRS:-/etc/xdg}"
+exec "\$HERE/usr/bin/krita" "\$@"
 EOF
 chmod +x "$CUSTOM_APPRUN"
 
