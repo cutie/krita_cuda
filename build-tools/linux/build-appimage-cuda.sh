@@ -93,14 +93,22 @@ fi
 mkdir -p "$APPDIR/usr/lib"
 cp -a /usr/local/cuda/lib64/libcudart.so* "$APPDIR/usr/lib/"
 
-# Bundle Python 3 runtime (libpython, stdlib, lib-dynload, PyQt6) so Python plugins work standalone
+# Bundle Python 3 runtime (libpython, stdlib, lib-dynload, PyQt6 ONLY — exclude distro rpm/dnf/hawkey site-packages)
 PYVER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 echo "=== Bundling Python ${PYVER} runtime + PyQt6 into AppDir ==="
 cp -a /usr/lib64/libpython${PYVER}.so* "$APPDIR/usr/lib/"
 mkdir -p "$APPDIR/usr/lib/python${PYVER}/site-packages"
-cp -a "/usr/lib64/python${PYVER}/." "$APPDIR/usr/lib/python${PYVER}/"
+for item in "/usr/lib64/python${PYVER}"/*; do
+    base="$(basename "$item")"
+    [ "$base" = "site-packages" ] && continue
+    cp -a "$item" "$APPDIR/usr/lib/python${PYVER}/"
+done
 if [ -d "/usr/lib/python${PYVER}" ]; then
-    cp -an "/usr/lib/python${PYVER}/." "$APPDIR/usr/lib/python${PYVER}/" 2>/dev/null || true
+    for item in "/usr/lib/python${PYVER}"/*; do
+        base="$(basename "$item")"
+        [ "$base" = "site-packages" ] && continue
+        [ ! -e "$APPDIR/usr/lib/python${PYVER}/$base" ] && cp -a "$item" "$APPDIR/usr/lib/python${PYVER}/"
+    done
 fi
 for sp in "/usr/lib64/python${PYVER}/site-packages" "/usr/lib/python${PYVER}/site-packages"; do
     for mod in PyQt6 PyQt6_sip* PyQt6-*.dist-info sip*; do
