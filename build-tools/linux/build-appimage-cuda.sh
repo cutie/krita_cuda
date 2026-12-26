@@ -150,8 +150,26 @@ if [ -n "$MISSING_KRITA_DEPS" ]; then
     exit 1
 fi
 
+# Write a proper AppRun outside $APPDIR so linuxdeploy can copy it into $APPDIR/AppRun
+CUSTOM_APPRUN="/tmp/krita-AppRun"
+cat > "$CUSTOM_APPRUN" <<'EOF'
+#!/usr/bin/env bash
+HERE="$(dirname "$(readlink -f "${0}")")"
+export APPDIR="$HERE"
+export PATH="$HERE/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$HERE/usr/lib:$HERE/usr/lib64:${LD_LIBRARY_PATH:-}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins:$HERE/usr/lib/kritaplugins:$HERE/usr/lib64/qt6/plugins:${QT_PLUGIN_PATH:-}"
+export QML2_IMPORT_PATH="$HERE/usr/qml:$HERE/usr/lib64/qt6/qml:$HERE/usr/lib/qml:${QML2_IMPORT_PATH:-}"
+export QML_IMPORT_PATH="$HERE/usr/qml:$HERE/usr/lib64/qt6/qml:$HERE/usr/lib/qml:${QML_IMPORT_PATH:-}"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_CONFIG_DIRS="$HERE/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
+exec "$HERE/usr/bin/krita" "$@"
+EOF
+chmod +x "$CUSTOM_APPRUN"
+
 "$TOOLS_DIR/linuxdeploy-x86_64.AppImage" \
     --appdir "$APPDIR" \
+    --custom-apprun "$CUSTOM_APPRUN" \
     --output appimage
 
 ls -lh "$OUT_DIR"/*.AppImage
