@@ -115,20 +115,43 @@ export EXTRA_QT_PLUGINS="svg;sqldrivers;iconengines;wayland;platforms;xcbglinteg
 export LD_LIBRARY_PATH="$APPDIR/usr/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 export OUTPUT="$OUT_DIR/${PKG_NAME}.AppImage"
 
-# Deploy all Krita plugin .so dependencies as well
-PLUGIN_LIBS=()
-while IFS= read -r -d '' so; do
-    PLUGIN_LIBS+=("--library=$so")
-done < <(find "$APPDIR/usr/lib/kritaplugins" -maxdepth 1 -name '*.so' -print0 2>/dev/null || true)
+# Deploy Krita, Qt plugins, and all Krita plugin .so dependencies into AppDir
+DEPLOY_ARGS=(
+    --appdir "$APPDIR"
+    --executable "$APPDIR/usr/bin/krita"
+    --desktop-file "$DESKTOP_FILE"
+    --icon-file "$ICON_FILE"
+    --library "$APPDIR/usr/lib/libkritagpu.so"
+    --deploy-deps-only "$APPDIR/usr/lib/kritaplugins"
+    --plugin qt
+)
+if [ -d "$APPDIR/usr/lib/qml" ]; then
+    DEPLOY_ARGS+=(--deploy-deps-only "$APPDIR/usr/lib/qml")
+fi
 
 cd "$OUT_DIR"
+"$TOOLS_DIR/linuxdeploy-x86_64.AppImage" "${DEPLOY_ARGS[@]}"
+
+# Guarantee relative RPATHs so dlopen() of plugins resolves libkritalibpaintop,
+# libkritabasicflakes, libkritaqmlwidgets, etc. from $APPDIR/usr/lib
+find "$APPDIR/usr/lib/kritaplugins" -maxdepth 1 -name '*.so' -type f \
+    -exec patchelf --set-rpath '$ORIGIN/..' {} +
+find "$APPDIR/usr/lib" -maxdepth 1 -name 'libkrita*.so*' -type f \
+    -exec patchelf --set-rpath '$ORIGIN' {} +
+
+# Verify no plugin has unresolved libkrita* dependencies inside AppDir
+MISSING_KRITA_DEPS="$(
+    LD_LIBRARY_PATH="$APPDIR/usr/lib" ldd "$APPDIR/usr/lib/kritaplugins"/*.so 2>/dev/null \
+        | grep -E 'libkrita.*not found' || true
+)"
+if [ -n "$MISSING_KRITA_DEPS" ]; then
+    echo "ERROR: unresolved Krita library dependencies in AppDir plugins:" >&2
+    echo "$MISSING_KRITA_DEPS" >&2
+    exit 1
+fi
+
 "$TOOLS_DIR/linuxdeploy-x86_64.AppImage" \
     --appdir "$APPDIR" \
-    --executable "$APPDIR/usr/bin/krita" \
-    --desktop-file "$DESKTOP_FILE" \
-    --icon-file "$ICON_FILE" \
-    --library "$APPDIR/usr/lib/libkritagpu.so" \
-    --plugin qt \
     --output appimage
 
 ls -lh "$OUT_DIR"/*.AppImage
