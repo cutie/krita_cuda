@@ -9,8 +9,12 @@
 
 #include <kactioncollection.h>
 #include <QAction>
+#include <QIcon>
+#include <QPixmap>
 
 #include <KoCanvasResourceProvider.h>
+#include <KoCompositeOpRegistry.h>
+#include <KoToolManager.h>
 
 #include "kis_action.h"
 #include "kis_action_manager.h"
@@ -21,11 +25,13 @@
 #include <brushengine/kis_locked_properties_proxy.h>
 #include <brushengine/kis_locked_properties_server.h>
 #include <brushengine/kis_locked_properties.h>
+#include <brushengine/kis_paintop_preset.h>
 
 #include <klocalizedstring.h>
 #include <kconfiggroup.h>
 #include <ksharedconfig.h>
 
+#include <array>
 #include <math.h>
 
 const int STEP = 25;
@@ -99,6 +105,30 @@ void KisCanvasControlsManager::setup(KisActionManager *actionManager)
 
     KisAction *decreaseScatter = actionManager->createAction("decrease_scatter");
     connect(decreaseScatter, SIGNAL(triggered()), SLOT(decreaseScatter()));
+
+    static constexpr std::array<qreal, 10> kPresetLevels = {
+        0.03, 0.07, 0.15, 0.24, 0.65, 0.75, 0.90, 0.90, 0.90, 0.90
+    };
+    static constexpr std::array<char, 10> kSlotKeys = {
+        '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'
+    };
+    for (size_t i = 0; i < kSlotKeys.size(); ++i) {
+        const qreal amount = kPresetLevels[i];
+        const QString suffix = QString::fromLatin1(&kSlotKeys[i], 1);
+
+        KisAction *setOpacityAction = actionManager->createAction(QStringLiteral("set_brush_opacity_") + suffix);
+        connect(setOpacityAction, &QAction::triggered, this, [this, amount]() {
+            setBrushOpacity(amount);
+        });
+
+        KisAction *setFlowAction = actionManager->createAction(QStringLiteral("set_brush_flow_") + suffix);
+        connect(setFlowAction, &QAction::triggered, this, [this, amount]() {
+            setBrushFlow(amount);
+        });
+    }
+
+    KisAction *resetBrushControlsAction = actionManager->createAction("reset_brush_opacity_flow_blending");
+    connect(resetBrushControlsAction, &QAction::triggered, this, &KisCanvasControlsManager::resetBrushControls);
 }
 
 void KisCanvasControlsManager::setView(QPointer<KisView>imageView)
@@ -394,4 +424,66 @@ void KisCanvasControlsManager::decreaseScatter()
 void KisCanvasControlsManager::forcePaletteColors(bool force)
 {
     KisConfig(false).setForcePaletteColors(force);
+}
+
+bool KisCanvasControlsManager::isFreehandBrushActive() const
+{
+    return KoToolManager::instance()->activeToolId() == QLatin1String("KritaShape/KisToolBrush");
+}
+
+QIcon KisCanvasControlsManager::currentPresetIcon() const
+{
+    if (!m_view || !m_view->canvasResourceProvider()) {
+        return QIcon();
+    }
+    if (KisPaintOpPresetSP preset = m_view->canvasResourceProvider()->currentPreset()) {
+        const QImage img = preset->image();
+        if (!img.isNull()) {
+            return QIcon(QPixmap::fromImage(img));
+        }
+    }
+    return QIcon();
+}
+
+void KisCanvasControlsManager::setBrushOpacity(qreal opacity)
+{
+    if (!m_view || !m_view->canvasBase() || !m_view->canvasResourceProvider()) {
+        return;
+    }
+    if (!isFreehandBrushActive()) {
+        return;
+    }
+    const qreal clamped = qBound<qreal>(0.0, opacity, 1.0);
+    m_view->canvasResourceProvider()->setOpacity(clamped);
+    m_view->showFloatingMessage(i18n("OPACITY %1%", qRound(clamped * 100.0)),
+                                currentPresetIcon(), 1000, KisFloatingMessage::High);
+}
+
+void KisCanvasControlsManager::setBrushFlow(qreal flow)
+{
+    if (!m_view || !m_view->canvasBase() || !m_view->canvasResourceProvider()) {
+        return;
+    }
+    if (!isFreehandBrushActive()) {
+        return;
+    }
+    const qreal clamped = qBound<qreal>(0.0, flow, 1.0);
+    m_view->canvasResourceProvider()->setFlow(clamped);
+    m_view->showFloatingMessage(i18n("FLOW %1%", qRound(clamped * 100.0)),
+                                currentPresetIcon(), 1000, KisFloatingMessage::High);
+}
+
+void KisCanvasControlsManager::resetBrushControls()
+{
+    if (!m_view || !m_view->canvasBase() || !m_view->canvasResourceProvider()) {
+        return;
+    }
+    if (!isFreehandBrushActive()) {
+        return;
+    }
+    m_view->canvasResourceProvider()->setOpacity(1.0);
+    m_view->canvasResourceProvider()->setFlow(1.0);
+    m_view->canvasResourceProvider()->setCurrentCompositeOp(COMPOSITE_OVER);
+    m_view->showFloatingMessage(i18n("RESET BRUSH"),
+                                currentPresetIcon(), 1000, KisFloatingMessage::High);
 }

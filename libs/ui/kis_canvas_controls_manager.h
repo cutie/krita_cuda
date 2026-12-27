@@ -49,6 +49,8 @@ private Q_SLOTS:
     void increaseScatter();
     void decreaseScatter();
 
+    void resetBrushControls();
+
     void forcePaletteColors(bool force);
 private:
     void transformColor(int step);
@@ -60,6 +62,10 @@ private:
     void stepFlow(float step);
     void stepFade(float step);
     void stepScatter(float step);
+    void setBrushOpacity(qreal opacity);
+    void setBrushFlow(qreal flow);
+    bool isFreehandBrushActive() const;
+    QIcon currentPresetIcon() const;
 
 private:
     KisViewManager * m_view;

@@ -493,6 +493,258 @@
       <isCheckable>false</isCheckable>
       <statusTip/>
     </Action>
+    <Action name="set_brush_opacity_1">
+      <icon></icon>
+      <text>Set Brush Opacity 1 (3%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 1 (3%)</toolTip>
+      <iconText>Set Brush Opacity 1</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_2">
+      <icon></icon>
+      <text>Set Brush Opacity 2 (7%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 2 (7%)</toolTip>
+      <iconText>Set Brush Opacity 2</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_3">
+      <icon></icon>
+      <text>Set Brush Opacity 3 (15%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 3 (15%)</toolTip>
+      <iconText>Set Brush Opacity 3</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_4">
+      <icon></icon>
+      <text>Set Brush Opacity 4 (24%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 4 (24%)</toolTip>
+      <iconText>Set Brush Opacity 4</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_5">
+      <icon></icon>
+      <text>Set Brush Opacity 5 (65%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 5 (65%)</toolTip>
+      <iconText>Set Brush Opacity 5</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_6">
+      <icon></icon>
+      <text>Set Brush Opacity 6 (75%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 6 (75%)</toolTip>
+      <iconText>Set Brush Opacity 6</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_7">
+      <icon></icon>
+      <text>Set Brush Opacity 7 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 7 (90%)</toolTip>
+      <iconText>Set Brush Opacity 7</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_8">
+      <icon></icon>
+      <text>Set Brush Opacity 8 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 8 (90%)</toolTip>
+      <iconText>Set Brush Opacity 8</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_9">
+      <icon></icon>
+      <text>Set Brush Opacity 9 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 9 (90%)</toolTip>
+      <iconText>Set Brush Opacity 9</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_opacity_0">
+      <icon></icon>
+      <text>Set Brush Opacity 10 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush opacity to preset 10 (90%)</toolTip>
+      <iconText>Set Brush Opacity 10</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_1">
+      <icon></icon>
+      <text>Set Brush Flow 1 (3%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 1 (3%)</toolTip>
+      <iconText>Set Brush Flow 1</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_2">
+      <icon></icon>
+      <text>Set Brush Flow 2 (7%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 2 (7%)</toolTip>
+      <iconText>Set Brush Flow 2</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_3">
+      <icon></icon>
+      <text>Set Brush Flow 3 (15%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 3 (15%)</toolTip>
+      <iconText>Set Brush Flow 3</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_4">
+      <icon></icon>
+      <text>Set Brush Flow 4 (24%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 4 (24%)</toolTip>
+      <iconText>Set Brush Flow 4</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_5">
+      <icon></icon>
+      <text>Set Brush Flow 5 (65%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 5 (65%)</toolTip>
+      <iconText>Set Brush Flow 5</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_6">
+      <icon></icon>
+      <text>Set Brush Flow 6 (75%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 6 (75%)</toolTip>
+      <iconText>Set Brush Flow 6</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_7">
+      <icon></icon>
+      <text>Set Brush Flow 7 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 7 (90%)</toolTip>
+      <iconText>Set Brush Flow 7</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_8">
+      <icon></icon>
+      <text>Set Brush Flow 8 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 8 (90%)</toolTip>
+      <iconText>Set Brush Flow 8</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_9">
+      <icon></icon>
+      <text>Set Brush Flow 9 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 9 (90%)</toolTip>
+      <iconText>Set Brush Flow 9</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="set_brush_flow_0">
+      <icon></icon>
+      <text>Set Brush Flow 10 (90%)</text>
+      <whatsThis/>
+      <toolTip>Set brush flow to preset 10 (90%)</toolTip>
+      <iconText>Set Brush Flow 10</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+    <Action name="reset_brush_opacity_flow_blending">
+      <icon></icon>
+      <text>Reset Brush Opacity, Flow, and Blending Mode</text>
+      <whatsThis/>
+      <toolTip>Reset brush opacity and flow to 100% and blending mode to Normal</toolTip>
+      <iconText>Reset Brush</iconText>
+      <activationFlags>0</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
     <Action name="increase_fade">
       <icon></icon>
       <text>Increase Fade</text>
