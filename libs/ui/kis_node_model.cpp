@@ -49,6 +49,7 @@
 #include "kis_signal_auto_connection.h"
 #include "kis_signal_compressor.h"
 #include "KisLayerThumbnailCache.h"
+#include <kis_layer_properties_icons.h>
 
 
 struct KisNodeModel::Private
@@ -80,6 +81,11 @@ struct KisNodeModel::Private
     QPointer<KisNodeDummy> parentOfRemovedNode = 0;
 
     QSet<quintptr> dropEnabled;
+
+    // Optimistic GUI-thread property overrides while async property strokes
+    // (SimpleLodResettingStroke) are still queued on the image scheduler,
+    // so rapid consecutive toggles never read stale node state and drop clicks.
+    QHash<const KisNode*, QHash<QString, QVariant>> pendingProperties;
 
     KisLayerThumbnailCache thumbnalCache;
 };
@@ -291,6 +297,7 @@ void KisNodeModel::setDummiesFacade(KisDummiesFacadeBase *dummiesFacade,
     m_d->selectionActionsAdapter = selectionActionsAdapter;
 
     m_d->nodeDisplayModeAdapterConnections.clear();
+    m_d->pendingProperties.clear();
     m_d->nodeDisplayModeAdapter = nodeManager ? nodeManager->nodeDisplayModeAdapter() : nullptr;
     if (m_d->nodeDisplayModeAdapter) {
         m_d->nodeDisplayModeAdapterConnections.addConnection(
@@ -407,6 +414,7 @@ void KisNodeModel::slotBeginRemoveDummy(KisNodeDummy *dummy)
 
 void KisNodeModel::slotEndRemoveDummy()
 {
+    m_d->pendingProperties.clear();
     if(m_d->needFinishRemoveRows) {
         endRemoveRows();
         m_d->needFinishRemoveRows = false;
@@ -436,6 +444,10 @@ void addChangedIndex(const QModelIndex &idx, QSet<QModelIndex> *indexes)
 
 void KisNodeModel::processUpdateQueue()
 {
+    if (!m_d->pendingProperties.isEmpty() && (!m_d->image || m_d->image->isIdle(true))) {
+        m_d->pendingProperties.clear();
+    }
+
     QSet<QModelIndex> indexes;
 
     Q_FOREACH (KisNodeDummy *dummy, m_d->updateQueue) {
@@ -538,7 +550,23 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
         }
         return baseFont;
     }
-    case KisNodeModel::PropertiesRole: return QVariant::fromValue(node->sectionModelProperties());
+    case KisNodeModel::PropertiesRole: {
+        if (!m_d->pendingProperties.isEmpty() && (!m_d->image || m_d->image->isIdle(true))) {
+            m_d->pendingProperties.clear();
+        }
+        KisBaseNode::PropertyList props = node->sectionModelProperties();
+        auto pendingIt = m_d->pendingProperties.constFind(node.data());
+        if (pendingIt != m_d->pendingProperties.constEnd()) {
+            const auto &overrides = pendingIt.value();
+            for (KisBaseNode::Property &prop : props) {
+                auto ov = overrides.constFind(prop.id);
+                if (ov != overrides.constEnd()) {
+                    prop.state = ov.value();
+                }
+            }
+        }
+        return QVariant::fromValue(props);
+    }
     case KisNodeModel::AspectRatioRole: return double(m_d->image->width()) / m_d->image->height();
     case KisNodeModel::ProgressRole: {
         KisNodeProgressProxy *proxy = node->nodeProgressProxy();
@@ -548,7 +576,25 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
         return m_d->activeNodeIndex == index;
     }
     case KisNodeModel::ShouldGrayOutRole: {
-        return !node->visible(true);
+        if (!m_d->pendingProperties.isEmpty() && (!m_d->image || m_d->image->isIdle(true))) {
+            m_d->pendingProperties.clear();
+        }
+        if (m_d->pendingProperties.isEmpty()) {
+            return !node->visible(true);
+        }
+        const QString visId = KisLayerPropertiesIcons::visible.id();
+        for (KisNodeSP cur = node; cur; cur = cur->parent()) {
+            auto pendingIt = m_d->pendingProperties.constFind(cur.data());
+            if (pendingIt != m_d->pendingProperties.constEnd()) {
+                auto ov = pendingIt.value().constFind(visId);
+                if (ov != pendingIt.value().constEnd()) {
+                    if (!ov.value().toBool()) return true;
+                    continue;
+                }
+            }
+            if (!cur->visible(false)) return true;
+        }
+        return false;
     }
     case KisNodeModel::ColorLabelIndexRole: {
         return node->colorLabelIndex();
@@ -752,7 +798,14 @@ bool KisNodeModel::setData(const QModelIndex &index, const QVariant &value, int 
         {
             // don't record undo/redo for visibility, locked or alpha locked changes
             KisBaseNode::PropertyList proplist = value.value<KisBaseNode::PropertyList>();
-            m_d->nodeManager->trySetNodeProperties(node, m_d->image, proplist);
+            if (m_d->nodeManager->trySetNodeProperties(node, m_d->image, proplist)) {
+                auto &overrides = m_d->pendingProperties[node.data()];
+                for (const KisBaseNode::Property &prop : proplist) {
+                    if (prop.isMutable) {
+                        overrides[prop.id] = prop.state;
+                    }
+                }
+            }
             shouldUpdateRecursively = true;
 
             break;

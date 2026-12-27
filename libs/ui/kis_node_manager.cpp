@@ -127,6 +127,7 @@ struct KisNodeManager::Private {
     KisSignalMapper nodeConversionSignalMapper;
 
     bool lastRequestedIsolatedModeStatus {false};
+    QHash<const KisNode*, bool> pendingVisibility;
     KisSynchronizedConnection<KisNodeSP, KisNodeList> activateNodeConnection;
 
     void saveDeviceAsImage(KisPaintDeviceSP device,
@@ -1659,10 +1660,19 @@ void KisNodeManager::toggleVisibility()
     KisNodeSP active = activeNode();
     if (nodes.isEmpty() || !active) return;
 
-    bool isVisible = active->visible();
+    KisImageSP image = m_d->view->image();
+    if (!m_d->pendingVisibility.isEmpty() && (!image || image->isIdle(true))) {
+        m_d->pendingVisibility.clear();
+    }
+
+    const bool isVisible = m_d->pendingVisibility.contains(active.data())
+        ? m_d->pendingVisibility.value(active.data())
+        : active->visible();
+    const bool newVisible = !isVisible;
 
     for (auto &node : nodes) {
-        KisLayerPropertiesIcons::setNodePropertyAutoUndo(node, KisLayerPropertiesIcons::visible, !isVisible, m_d->view->image());
+        m_d->pendingVisibility[node.data()] = newVisible;
+        KisLayerPropertiesIcons::setNodePropertyAutoUndo(node, KisLayerPropertiesIcons::visible, newVisible, image);
     }
 }
 
