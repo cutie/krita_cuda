@@ -87,6 +87,11 @@ KoDockWidgetTitleBar::~KoDockWidgetTitleBar()
     delete d;
 }
 
+QSize KoDockWidgetTitleBar::minimumSizeHint() const
+{
+    return QSize(0, QWidget::minimumSizeHint().height());
+}
+
 void KoDockWidgetTitleBar::paintEvent(QPaintEvent*)
 {
     QStylePainter p(this);

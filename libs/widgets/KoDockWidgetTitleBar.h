@@ -24,6 +24,7 @@ public:
     ~KoDockWidgetTitleBar() override;
 
     void updateIcons();
+    QSize minimumSizeHint() const override;
 
 public Q_SLOTS:
     void setLocked(bool locked);

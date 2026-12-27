@@ -41,6 +41,7 @@
 #include <QMimeData>
 #include <QStackedWidget>
 #include <QProxyStyle>
+#include <QStyleOptionTab>
 #include <QScreen>
 #include <QAction>
 #include <QWindow>
@@ -2482,6 +2483,15 @@ QDockWidget* KisMainWindow::createDockWidget(KoDockFactoryBase* factory)
         if (dockWidget->widget() && dockWidget->widget()->layout())
             dockWidget->widget()->layout()->setContentsMargins(1, 1, 1, 1);
 
+        // Allow docked sidebars to be dragged arbitrarily narrow (near zero width)
+        // instead of locking the entire dock area to the widest child minimumSizeHint.
+        dockWidget->setMinimumWidth(0);
+        dockWidget->setSizePolicy(QSizePolicy::Ignored, dockWidget->sizePolicy().verticalPolicy());
+        if (QWidget *contentWidget = dockWidget->widget()) {
+            contentWidget->setMinimumWidth(0);
+            contentWidget->setSizePolicy(QSizePolicy::Ignored, contentWidget->sizePolicy().verticalPolicy());
+        }
+
         Qt::DockWidgetArea side = Qt::RightDockWidgetArea;
         bool visible = true;
 
@@ -2537,11 +2547,45 @@ QDockWidget* KisMainWindow::createDockWidget(KoDockFactoryBase* factory)
     return dockWidget;
 }
 
+namespace {
+
+class DockTabBarNarrowStyle : public QProxyStyle
+{
+public:
+    DockTabBarNarrowStyle() : QProxyStyle(nullptr) {}
+
+    QSize sizeFromContents(ContentsType ct,
+                           const QStyleOption *opt,
+                           const QSize &size,
+                           const QWidget *widget = nullptr) const override
+    {
+        QSize s = QProxyStyle::sizeFromContents(ct, opt, size, widget);
+        if (ct == QStyle::CT_TabBarTab) {
+            if (const auto *tabOpt = qstyleoption_cast<const QStyleOptionTab *>(opt)) {
+                if (tabOpt->text.endsWith(QLatin1String("..."))
+                    || tabOpt->text.endsWith(QChar(0x2026))) {
+                    return QSize(0, s.height());
+                }
+            }
+        }
+        return s;
+    }
+};
+
+} // namespace
+
 void KisMainWindow::forceDockTabFonts()
 {
     Q_FOREACH (QObject *child, children()) {
-        if (child->inherits("QTabBar")) {
-            ((QTabBar *)child)->setFont(KisUiFont::dockFont());
+        if (QTabBar *tabBar = qobject_cast<QTabBar *>(child)) {
+            tabBar->setFont(KisUiFont::dockFont());
+            tabBar->setUsesScrollButtons(false);
+            tabBar->setElideMode(Qt::ElideRight);
+            if (!dynamic_cast<DockTabBarNarrowStyle *>(tabBar->style())) {
+                auto *narrowStyle = new DockTabBarNarrowStyle();
+                narrowStyle->setParent(tabBar);
+                tabBar->setStyle(narrowStyle);
+            }
         }
     }
 }

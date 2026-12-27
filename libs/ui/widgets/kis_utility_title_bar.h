@@ -39,6 +39,10 @@ public:
     {
         return QSize(32, 32);
     }
+    QSize minimumSizeHint() const override
+    {
+        return QSize(0, sizeHint().height());
+    }
 
     QWidget* widgetArea();
     void setWidgetArea(QWidget* widgetArea);
