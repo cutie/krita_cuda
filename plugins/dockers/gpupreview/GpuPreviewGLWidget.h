@@ -34,12 +34,14 @@ class KoColorProfile;
 enum class GpuPreviewFilter {
     Normal = 0,
     LabL,
+    HsvSInv,
     HsvS,
     HsvV,
     HsvH1,
     HsvH2,
     HsvH3,
     HsvHColor,
+    TwoSplitAlt,
     FourSplit,
     FourSplitAlt,
     FourSplitAltLadder,
@@ -281,7 +283,7 @@ private:
     GpuPreviewFilter m_paneFilters[MaxPanes] = {
         GpuPreviewFilter::Normal,
         GpuPreviewFilter::LabL,
-        GpuPreviewFilter::HsvS,
+        GpuPreviewFilter::HsvSInv,
         GpuPreviewFilter::WaveletBase,
         GpuPreviewFilter::WaveletCoarse,
         GpuPreviewFilter::WaveletMid,

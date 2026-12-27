@@ -265,45 +265,55 @@ void main() {
     vec3 rgb = vec3(0.0);
 
     // Filter mode enum values must match GpuPreviewFilter
-    if (uMode == 0 || (uMode >= 17 && uMode <= 20)) {
+    if (uMode == 0 || (uMode >= 19 && uMode <= 22)) {
         // Normal or Distance 1..4 (already scaled in uBase)
         rgb = overChecker(texture(uBase, vTex));
     } else if (uMode == 1) {
         // Lab(L)
         rgb = vec3(labL(texture(uBase, vTex)));
     } else if (uMode == 2) {
-        // HSV(S) (inverted 1 - S, matching custompreview.py)
+        // HSV(S) (inv) (inverted 1 - S, matching 4-split (alt) saturation pane)
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = vec3(clamp(1.0 - hsv.y, 0.0, 1.0));
     } else if (uMode == 3) {
+        // HSV(S) (non-inverted S, matching 4-split saturation pane)
+        vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
+        rgb = vec3(clamp(hsv.y, 0.0, 1.0));
+    } else if (uMode == 4) {
         // HSV(V)
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = vec3(hsv.z);
-    } else if (uMode == 4) {
+    } else if (uMode == 5) {
         // HSV(H)(1)
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = vec3(fract((hsv.x * 1.9225) / 255.0));
-    } else if (uMode == 5) {
+    } else if (uMode == 6) {
         // HSV(H)(2)
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = vec3(fract((hsv.x * 2.845) / 255.0));
-    } else if (uMode == 6) {
+    } else if (uMode == 7) {
         // HSV(H)(3)
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = vec3(fract((hsv.x * 0.71125) / 255.0));
-    } else if (uMode == 7) {
+    } else if (uMode == 8) {
         // HSV(H) color
         vec3 hsv = rgbToHsv(texture(uBase, vTex).rgb);
         rgb = hueColorRgb(hsv.x, hsv.y);
-    } else if (uMode == 8 || uMode == 9) {
-        // 4-split (8) or 4-split alt (9): 2x2 contact sheet (top-to-bottom)
-        bool alt = (uMode == 9);
+    } else if (uMode == 9) {
+        // 2-split (alt) fallback inside a multi-view cell: inverted saturation + normal
+        vec2 cellUv = vec2(fract(vTex.x * 2.0), vTex.y);
+        rgb = (vTex.x < 0.5)
+            ? evalSplitPane(1, true, cellUv)
+            : overChecker(texture(uBase, cellUv));
+    } else if (uMode == 10 || uMode == 11) {
+        // 4-split (10) or 4-split alt (11): 2x2 contact sheet (top-to-bottom)
+        bool alt = (uMode == 11);
         float topDownY = 1.0 - vTex.y;
         int col = (vTex.x >= 0.5) ? 1 : 0;
         int row = (topDownY >= 0.5) ? 1 : 0;
         vec2 cellUv = vec2(fract(vTex.x * 2.0), 1.0 - fract(topDownY * 2.0));
         rgb = evalSplitPane(row * 2 + col, alt, cellUv);
-    } else if (uMode == 10) {
+    } else if (uMode == 12) {
         // 4-split (alt) + ladder: 3x3 contact sheet
         float topDownY = 1.0 - vTex.y;
         int col = clamp(int(floor(vTex.x * 3.0)), 0, 2);
@@ -323,11 +333,11 @@ void main() {
         } else {
             rgb = vec3(32.0 / 255.0);
         }
-    } else if (uMode == 11) {
+    } else if (uMode == 13) {
         // NTSC
         vec3 c = texture(uBase, vTex).rgb;
         rgb = vec3(dot(c, vec3(0.2126, 0.7152, 0.0722)));
-    } else if (uMode == 12) {
+    } else if (uMode == 14) {
         // Wavelet ladder - all four (2x2: base, coarse, mid, fine)
         float topDownY = 1.0 - vTex.y;
         int col = (vTex.x >= 0.5) ? 1 : 0;
@@ -338,21 +348,21 @@ void main() {
         else if (idx == 1) rgb = overChecker(texture(uWav2, cellUv));
         else if (idx == 2) rgb = overChecker(texture(uWav1, cellUv));
         else rgb = overChecker(texture(uWav0, cellUv));
-    } else if (uMode == 13) {
-        rgb = overChecker(texture(uWav3, vTex));
-    } else if (uMode == 14) {
-        rgb = overChecker(texture(uWav2, vTex));
     } else if (uMode == 15) {
-        rgb = overChecker(texture(uWav1, vTex));
+        rgb = overChecker(texture(uWav3, vTex));
     } else if (uMode == 16) {
+        rgb = overChecker(texture(uWav2, vTex));
+    } else if (uMode == 17) {
+        rgb = overChecker(texture(uWav1, vTex));
+    } else if (uMode == 18) {
         rgb = overChecker(texture(uWav0, vTex));
-    } else if (uMode == 21) {
-        rgb = evalKuwahara4(vTex);
-    } else if (uMode == 22) {
-        rgb = evalPosterize(vTex);
     } else if (uMode == 23) {
-        rgb = evalLocalContrastLce(vTex);
+        rgb = evalKuwahara4(vTex);
     } else if (uMode == 24) {
+        rgb = evalPosterize(vTex);
+    } else if (uMode == 25) {
+        rgb = evalLocalContrastLce(vTex);
+    } else if (uMode == 26) {
         rgb = evalCartoonMid(vTex);
     }
 
@@ -373,12 +383,14 @@ struct FilterEntry {
 constexpr FilterEntry kFilters[] = {
     { GpuPreviewFilter::Normal,             "Normal" },
     { GpuPreviewFilter::LabL,               "Lab(L)" },
+    { GpuPreviewFilter::HsvSInv,            "HSV(S) (inv)" },
     { GpuPreviewFilter::HsvS,               "HSV(S)" },
     { GpuPreviewFilter::HsvV,               "HSV(V)" },
     { GpuPreviewFilter::HsvH1,              "HSV(H)(1)" },
     { GpuPreviewFilter::HsvH2,              "HSV(H)(2)" },
     { GpuPreviewFilter::HsvH3,              "HSV(H)(3)" },
     { GpuPreviewFilter::HsvHColor,          "HSV(H)" },
+    { GpuPreviewFilter::TwoSplitAlt,        "2-split (alt)" },
     { GpuPreviewFilter::FourSplit,          "4-split" },
     { GpuPreviewFilter::FourSplitAlt,       "4-split (alt)" },
     { GpuPreviewFilter::FourSplitAltLadder, "4-split (alt) + ladder" },
@@ -2040,20 +2052,35 @@ void GpuPreviewGLWidget::paintGL()
     int gridCols = 1, gridRows = 1;
     gridDimensions(m_gridLayout, gridCols, gridRows);
     const bool multiPane = (gridCols > 1 || gridRows > 1);
-    const int cellGap = multiPane ? qMax(2, int(std::round(2.0 * dpr))) : 0;
+    const bool twoSplitSingle = (!multiPane && m_filter == GpuPreviewFilter::TwoSplitAlt);
+    int twoSplitCols = 1, twoSplitRows = 1;
+    if (twoSplitSingle) {
+        const int gap = qMax(2, int(std::round(2.0 * dpr)));
+        const double scaleH = std::min(double(qMax(1, vpW - gap)) / (2.0 * srcW), double(vpH) / srcH);
+        const double scaleV = std::min(double(vpW) / srcW, double(qMax(1, vpH - gap)) / (2.0 * srcH));
+        if (scaleH >= scaleV) {
+            twoSplitCols = 2; twoSplitRows = 1;
+        } else {
+            twoSplitCols = 1; twoSplitRows = 2;
+        }
+    }
+    const bool tiledLayout = multiPane || twoSplitSingle;
+    const int layoutCols = multiPane ? gridCols : twoSplitCols;
+    const int layoutRows = multiPane ? gridRows : twoSplitRows;
+    const int cellGap = tiledLayout ? qMax(2, int(std::round(2.0 * dpr))) : 0;
 
     int drawW = 1, drawH = 1, drawX = 0, drawY = 0;
     int fboW = 1, fboH = 1;
-    if (multiPane) {
-        const int availW = qMax(1, vpW - cellGap * (gridCols - 1));
-        const int availH = qMax(1, vpH - cellGap * (gridRows - 1));
-        const double cellBoxW = double(availW) / gridCols;
-        const double cellBoxH = double(availH) / gridRows;
+    if (tiledLayout) {
+        const int availW = qMax(1, vpW - cellGap * (layoutCols - 1));
+        const int availH = qMax(1, vpH - cellGap * (layoutRows - 1));
+        const double cellBoxW = double(availW) / layoutCols;
+        const double cellBoxH = double(availH) / layoutRows;
         const double scale = std::min(cellBoxW / srcW, cellBoxH / srcH);
         drawW = qMax(1, int(std::round(srcW * scale)));
         drawH = qMax(1, int(std::round(srcH * scale)));
-        const int totalW = gridCols * drawW + cellGap * (gridCols - 1);
-        const int totalH = gridRows * drawH + cellGap * (gridRows - 1);
+        const int totalW = layoutCols * drawW + cellGap * (layoutCols - 1);
+        const int totalH = layoutRows * drawH + cellGap * (layoutRows - 1);
         drawX = (vpW - totalW) / 2;
         drawY = (vpH - totalH) / 2;
         fboW = drawW;
@@ -2172,6 +2199,21 @@ void GpuPreviewGLWidget::paintGL()
                 drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
             }
         }
+    } else if (twoSplitSingle) {
+        const GpuPreviewFilter panes[2] = {
+            GpuPreviewFilter::HsvSInv,
+            GpuPreviewFilter::Normal,
+        };
+        int idx = 0;
+        for (int r = 0; r < twoSplitRows; ++r) {
+            for (int c = 0; c < twoSplitCols; ++c, ++idx) {
+                const int cx = drawX + c * (drawW + cellGap);
+                const int cy = drawY + (twoSplitRows - 1 - r) * (drawH + cellGap);
+                glViewport(cx, cy, drawW, drawH);
+                m_filterProgram->setUniformValue("uMode", int(panes[idx]));
+                drawQuad(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+            }
+        }
     } else if (m_filter == GpuPreviewFilter::WaveletSheet) {
         // Draw each of the 4 wavelet rungs into its own quadrant
         // (TL=base/wav3, TR=coarse/wav2, BL=mid/wav1, BR=fine/wav0)
@@ -2230,7 +2272,7 @@ void GpuPreviewGLWidget::paintGL()
         };
         const int splitModes[4] = {
             int(GpuPreviewFilter::LabL),
-            int(GpuPreviewFilter::HsvS),
+            int(GpuPreviewFilter::HsvSInv),
             int(GpuPreviewFilter::Normal),
             int(GpuPreviewFilter::HsvHColor),
         };
