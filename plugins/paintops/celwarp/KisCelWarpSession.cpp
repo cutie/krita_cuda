@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include <QCoreApplication>
 #include <KoCompositeOpRegistry.h>
 #include <kis_algebra_2d.h>
 #include <kis_default_bounds_base.h>
@@ -25,6 +26,7 @@ QMutex s_registryMutex;
 QVector<QSharedPointer<KisCelWarpSession>> s_registry;
 quint64 s_nextEpoch = 0;
 quint64 s_useCounter = 0;
+bool s_cleanupRegistered = false;
 
 const int MAX_HISTORY = 6;           // undo steps that keep the grid (bounds RAM per layer)
 const int MAX_SESSIONS = 12;         // LRU cap on active sessions across layers/docs
@@ -61,6 +63,12 @@ QSharedPointer<KisCelWarpSession> KisCelWarpSession::acquireOneLocked(KisPaintDe
 
     QSharedPointer<KisCelWarpSession> s(new KisCelWarpSession(dev));
     s->m_lastUsedOrder = ++s_useCounter;
+    if (!s_cleanupRegistered) {
+        s_cleanupRegistered = true;
+        // Release cached KisPaintDeviceSP snapshots inside ~QCoreApplication(),
+        // before static destruction tears down KisTileDataStore.
+        qAddPostRoutine(KisCelWarpSession::commitAll);
+    }
     s_registry.append(s);
     return s;
 }

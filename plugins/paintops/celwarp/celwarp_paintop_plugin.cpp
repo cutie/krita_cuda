@@ -14,6 +14,7 @@
 
 #include "kis_celwarp_paintop.h"
 #include "kis_celwarp_paintop_settings.h"
+#include "KisCelWarpSession.h"
 
 class CelWarpPaintOpPlugin : public QObject
 {
@@ -26,6 +27,11 @@ public:
             new KisSimplePaintOpFactory<KisCelWarpPaintOp, KisCelWarpPaintOpSettings, KisCelWarpPaintOpSettingsWidget>(
                 "celwarpbrush", i18n("Cel Warp"), KisPaintOpFactory::categoryStable(), "krita-deform.png",
                 QString(), QStringList(COMPOSITE_COPY), 17, false));
+    }
+
+    ~CelWarpPaintOpPlugin() override
+    {
+        KisCelWarpSession::commitAll();
     }
 };
 
