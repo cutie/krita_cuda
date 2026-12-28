@@ -12,6 +12,8 @@
 
 #include <QAbstractItemView>
 #include <QAction>
+#include <QActionGroup>
+#include <QColorDialog>
 #include <QEvent>
 #include <QFrame>
 #include <QGridLayout>
@@ -36,6 +38,8 @@
 #include <algorithm>
 
 #include <KisViewManager.h>
+#include <kis_config.h>
+#include <kis_config_notifier.h>
 
 BrushBrowserWidget::BrushBrowserWidget(BrushBrowserController *controller, bool isPopout, QWidget *parent)
     : QWidget(parent)
@@ -1717,6 +1721,45 @@ void BrushBrowserWidget::showOverflowMenu()
     actBadges->setCheckable(true);
     actBadges->setChecked(m_controller->showHotkeyBadges());
     connect(actBadges, &QAction::triggered, m_controller, &BrushBrowserController::setShowHotkeyBadges);
+
+    // Brush Cursor Outline contrast mode (live updates open canvas immediately)
+    {
+        QMenu *cursorMenu = menu.addMenu(QStringLiteral("Brush Cursor Outline"));
+        KisConfig cfg(true);
+        const int curMode = cfg.cursorOutlineMode();
+        auto *grp = new QActionGroup(cursorMenu);
+        grp->setExclusive(true);
+
+        const QPair<QString, int> modes[] = {
+            {QStringLiteral("Negative (Default)"), 0},
+            {QStringLiteral("High-Contrast Halo (Black + Color)"), 1},
+            {QStringLiteral("Snap Black/White (1px)"), 2},
+        };
+        for (const auto &m : modes) {
+            QAction *a = cursorMenu->addAction(m.first);
+            a->setCheckable(true);
+            a->setChecked(curMode == m.second);
+            grp->addAction(a);
+            connect(a, &QAction::triggered, this, [mode = m.second]() {
+                KisConfig wcfg(false);
+                wcfg.setCursorOutlineMode(mode);
+                KisConfigNotifier::instance()->notifyConfigChanged();
+            });
+        }
+
+        cursorMenu->addSeparator();
+        QAction *actCol = cursorMenu->addAction(QStringLiteral("Outline Color…"));
+        connect(actCol, &QAction::triggered, this, [this]() {
+            KisConfig rcfg(true);
+            const QColor cur = rcfg.getCursorMainColor();
+            const QColor chosen = QColorDialog::getColor(cur, this, QStringLiteral("Brush Outline Color"));
+            if (chosen.isValid()) {
+                KisConfig wcfg(false);
+                wcfg.setCursorMainColor(chosen);
+                KisConfigNotifier::instance()->notifyConfigChanged();
+            }
+        });
+    }
 
     menu.addSeparator();
     QAction *actNew = menu.addAction(QStringLiteral("New Folder…\tCtrl+Shift+N"));

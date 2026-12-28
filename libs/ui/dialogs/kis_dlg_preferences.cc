@@ -271,6 +271,11 @@ GeneralTab::GeneralTab(QWidget *_parent, const char *_name)
     KoColor cursorColor(KoColorSpaceRegistry::instance()->rgb8());
     cursorColor.fromQColor(cfg.getCursorMainColor());
     cursorColorButton->setColor(cursorColor);
+    m_cmbCursorOutlineMode->addItems(QStringList()
+                                     << i18n("Negative (Default)")
+                                     << i18n("High-Contrast Halo (Black + Color)")
+                                     << i18n("Snap Black/White (1px)"));
+    m_cmbCursorOutlineMode->setCurrentIndex(cfg.cursorOutlineMode());
 
     // eraser
 
@@ -845,6 +850,7 @@ void GeneralTab::setDefault()
     KoColor cursorColor(KoColorSpaceRegistry::instance()->rgb8());
     cursorColor.fromQColor(cfg.getCursorMainColor(true));
     cursorColorButton->setColor(cursorColor);
+    m_cmbCursorOutlineMode->setCurrentIndex(cfg.cursorOutlineMode(true));
 
     KoColor eraserCursorColor(KoColorSpaceRegistry::instance()->rgb8());
     eraserCursorColor.fromQColor(cfg.getEraserCursorMainColor(true));
@@ -3080,6 +3086,7 @@ bool KisDlgPreferences::editPreferences(std::optional<PageDesc>page)
         cfg.setHideToolbarFullscreen(m_fullscreenSettings->chkToolbar->checkState());
 
         cfg.setCursorMainColor(m_general->cursorColorButton->color().toQColor());
+        cfg.setCursorOutlineMode(m_general->m_cmbCursorOutlineMode->currentIndex());
         cfg.setEraserCursorMainColor(m_general->eraserCursorColorButton->color().toQColor());
         cfg.setPixelGridColor(m_displaySettings->pixelGridColorButton->color().toQColor());
         cfg.setPixelGridDrawingThreshold(m_displaySettings->pixelGridDrawingThresholdBox->value() / 100);

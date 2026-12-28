@@ -392,6 +392,32 @@ void KisConfig::setCursorMainColor(const QColor &v) const
     m_cfg.writeEntry("cursorMaincColor", v);
 }
 
+bool KisConfig::cursorOutlineHalo(bool defaultValue) const
+{
+    return cursorOutlineMode(defaultValue) == 1;
+}
+
+void KisConfig::setCursorOutlineHalo(bool value) const
+{
+    setCursorOutlineMode(value ? 1 : 0);
+}
+
+int KisConfig::cursorOutlineMode(bool defaultValue) const
+{
+    if (defaultValue) {
+        return 0;
+    }
+    if (m_cfg.hasKey("cursorOutlineMode")) {
+        return qBound(0, m_cfg.readEntry("cursorOutlineMode", 0), 2);
+    }
+    return m_cfg.readEntry("cursorOutlineHalo", false) ? 1 : 0;
+}
+
+void KisConfig::setCursorOutlineMode(int mode) const
+{
+    m_cfg.writeEntry("cursorOutlineMode", qBound(0, mode, 2));
+}
+
 OutlineStyle KisConfig::newOutlineStyle(bool defaultValue) const
 {
     if (defaultValue) {

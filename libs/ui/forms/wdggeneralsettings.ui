@@ -748,7 +748,21 @@
          </property>
         </widget>
        </item>
-       <item row="3" column="0" colspan="2">
+       <item row="3" column="0">
+        <widget class="QLabel" name="label_cursorOutlineMode">
+         <property name="text">
+          <string>Outline Contrast Mode:</string>
+         </property>
+        </widget>
+       </item>
+       <item row="3" column="1">
+        <widget class="QComboBox" name="m_cmbCursorOutlineMode">
+         <property name="toolTip">
+          <string>Choose how the brush outline contrasts against the canvas: Negative (default), High-Contrast Halo (1px black halo + outline color), or Snap Black/White (strictly 1px per-pixel luminance flip).</string>
+         </property>
+        </widget>
+       </item>
+       <item row="4" column="0" colspan="2">
         <widget class="QGroupBox" name="m_chkSeparateEraserCursor">
          <property name="title">
           <string>Use separate settings for eraser</string>

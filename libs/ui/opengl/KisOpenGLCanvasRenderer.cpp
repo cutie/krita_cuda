@@ -84,6 +84,10 @@ public:
     KisShaderProgram *displayShader{0};
     KisShaderProgram *checkerShader{0};
     KisShaderProgram *solidColorShader{0};
+    QScopedPointer<QOpenGLShaderProgram> snapOutlineShader;
+    int snapMvpLoc {-1};
+    int snapTexLoc {-1};
+    int snapInvVpLoc {-1};
 
     QScopedPointer<QOpenGLFramebufferObject> canvasFBO;
 
@@ -117,6 +121,7 @@ public:
     bool pixelGridEnabled;
     QColor gridColor;
     QColor cursorColor;
+    int cursorOutlineMode {0};
 
     std::atomic<bool> lodSwitchInProgress{false};
 
@@ -309,6 +314,55 @@ void KisOpenGLCanvasRenderer::initializeShaders()
         reportFailedShaderCompilation(e.what());
     }
 
+    // Inline per-pixel luminance-snapping outline shader (strictly 1px black or white)
+    {
+        auto prog = new QOpenGLShaderProgram();
+        const bool isGL3 = KisOpenGL::hasOpenGL3();
+        const char *vsrc = isGL3
+            ? "#version 330 core\n"
+              "in vec3 a_vertexPosition;\n"
+              "uniform mat4 u_modelViewProjection;\n"
+              "void main() { gl_Position = u_modelViewProjection * vec4(a_vertexPosition, 1.0); }\n"
+            : "#version 120\n"
+              "attribute vec3 a_vertexPosition;\n"
+              "uniform mat4 u_modelViewProjection;\n"
+              "void main() { gl_Position = u_modelViewProjection * vec4(a_vertexPosition, 1.0); }\n";
+        const char *fsrc = isGL3
+            ? "#version 330 core\n"
+              "uniform sampler2D u_canvasTex;\n"
+              "uniform vec2 u_invViewport;\n"
+              "out vec4 fragColor;\n"
+              "void main() {\n"
+              "    vec2 uv = clamp(gl_FragCoord.xy * u_invViewport, vec2(0.0), vec2(1.0));\n"
+              "    vec3 c = texture(u_canvasTex, uv).rgb;\n"
+              "    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+              "    float bw = (luma >= 0.5) ? 0.0 : 1.0;\n"
+              "    fragColor = vec4(bw, bw, bw, 1.0);\n"
+              "}\n"
+            : "#version 120\n"
+              "uniform sampler2D u_canvasTex;\n"
+              "uniform vec2 u_invViewport;\n"
+              "void main() {\n"
+              "    vec2 uv = clamp(gl_FragCoord.xy * u_invViewport, vec2(0.0), vec2(1.0));\n"
+              "    vec3 c = texture2D(u_canvasTex, uv).rgb;\n"
+              "    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+              "    float bw = (luma >= 0.5) ? 0.0 : 1.0;\n"
+              "    gl_FragColor = vec4(bw, bw, bw, 1.0);\n"
+              "}\n";
+        prog->bindAttributeLocation("a_vertexPosition", PROGRAM_VERTEX_ATTRIBUTE);
+        if (prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vsrc) &&
+            prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fsrc) &&
+            prog->link()) {
+            d->snapMvpLoc = prog->uniformLocation("u_modelViewProjection");
+            d->snapTexLoc = prog->uniformLocation("u_canvasTex");
+            d->snapInvVpLoc = prog->uniformLocation("u_invViewport");
+            d->snapOutlineShader.reset(prog);
+        } else {
+            delete prog;
+            d->snapOutlineShader.reset();
+        }
+    }
+
     initializeDisplayShader();
 }
 
@@ -403,7 +457,18 @@ void KisOpenGLCanvasRenderer::paintCanvasOnly(const QRect &canvasImageDirtyRect,
 
 void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &path, const QRect &viewportUpdateRect, const int thickness)
 {
-    if (!d->solidColorShader->bind()) {
+    const bool useSnap = (d->cursorOutlineMode == 2) &&
+                         d->snapOutlineShader &&
+                         d->canvasFBO && d->canvasFBO->isValid() &&
+                         d->viewportDevicePixelSize.width() > 0 &&
+                         d->viewportDevicePixelSize.height() > 0;
+    // If Snap mode was requested but FBO isn't available, fall back to Halo so it never vanishes.
+    const bool useHalo = !useSnap && (d->cursorOutlineMode == 1 || d->cursorOutlineMode == 2);
+
+    QOpenGLShaderProgram *activeShader = useSnap
+        ? static_cast<QOpenGLShaderProgram *>(d->snapOutlineShader.data())
+        : static_cast<QOpenGLShaderProgram *>(d->solidColorShader);
+    if (!activeShader || !activeShader->bind()) {
         return;
     }
 
@@ -420,15 +485,59 @@ void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &p
     QMatrix4x4 modelMatrix(coordinatesConverter()->flakeToWidgetTransform());
     modelMatrix.optimize();
     modelMatrix = projectionMatrix * modelMatrix;
-    d->solidColorShader->setUniformValue(d->solidColorShader->location(Uniform::ModelViewProjection), modelMatrix);
+    const int mvpLoc = useSnap ? d->snapMvpLoc : d->solidColorShader->location(Uniform::ModelViewProjection);
+    const int colorLoc = useSnap ? -1 : d->solidColorShader->location(Uniform::FragmentColor);
+    activeShader->setUniformValue(mvpLoc, modelMatrix);
 
-    d->solidColorShader->setUniformValue(
-                d->solidColorShader->location(Uniform::FragmentColor),
-                QVector4D(d->cursorColor.redF(), d->cursorColor.greenF(), d->cursorColor.blueF(), 1.0f));
+    const QVector4D mainColor(d->cursorColor.redF(), d->cursorColor.greenF(), d->cursorColor.blueF(), 1.0f);
 
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_ONE, GL_SRC_COLOR, GL_ZERO, GL_ONE);
-    glBlendEquationSeparate(GL_FUNC_SUBTRACT, GL_FUNC_ADD);
+    if (useSnap) {
+        glDisable(GL_BLEND);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, d->canvasFBO->texture());
+        d->snapOutlineShader->setUniformValue(d->snapTexLoc, 0);
+        d->snapOutlineShader->setUniformValue(
+            d->snapInvVpLoc,
+            QVector2D(1.0f / float(d->viewportDevicePixelSize.width()),
+                      1.0f / float(d->viewportDevicePixelSize.height())));
+    } else if (useHalo) {
+        glEnable(GL_BLEND);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+    } else {
+        glEnable(GL_BLEND);
+        d->solidColorShader->setUniformValue(colorLoc, mainColor);
+        glBlendFuncSeparate(GL_ONE, GL_SRC_COLOR, GL_ZERO, GL_ONE);
+        glBlendEquationSeparate(GL_FUNC_SUBTRACT, GL_FUNC_ADD);
+    }
+
+    const float haloStep = 1.0f / float(qMax(1.0, devicePixelRatioF()));
+    const float ndcDx = (widgetSize.width() > 0.0) ? (2.0f * haloStep / float(widgetSize.width())) : 0.0f;
+    const float ndcDy = (widgetSize.height() > 0.0) ? (2.0f * haloStep / float(widgetSize.height())) : 0.0f;
+    const QVector4D haloColor(0.0f, 0.0f, 0.0f, 0.92f);
+    auto drawSubpath = [&](GLenum mode, GLsizei count) {
+        if (!useHalo) {
+            glDrawArrays(mode, 0, count);
+            return;
+        }
+        d->solidColorShader->setUniformValue(colorLoc, haloColor);
+        const float offsets[4][2] = {
+            {-ndcDx, 0.0f},
+            { ndcDx, 0.0f},
+            {0.0f, -ndcDy},
+            {0.0f,  ndcDy},
+        };
+        for (const auto &off : offsets) {
+            QMatrix4x4 shifted = modelMatrix;
+            shifted(0, 3) += off[0];
+            shifted(1, 3) += off[1];
+            d->solidColorShader->setUniformValue(mvpLoc, shifted);
+            glDrawArrays(mode, 0, count);
+        }
+        d->solidColorShader->setUniformValue(mvpLoc, modelMatrix);
+        d->solidColorShader->setUniformValue(colorLoc, mainColor);
+        glDrawArrays(mode, 0, count);
+    };
 
 
     if (!viewportUpdateRect.isEmpty()) {
@@ -531,11 +640,11 @@ void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &p
                 d->lineVertexBuffer.allocate(d->lineVerticesStagingBuffer.constData(), 3 * d->lineVerticesStagingBuffer.size() * sizeof(float));
             }
             else {
-                d->solidColorShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
-                d->solidColorShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->lineVerticesStagingBuffer.constData());
+                activeShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
+                activeShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->lineVerticesStagingBuffer.constData());
             }
 
-            glDrawArrays(GL_TRIANGLES, 0, triangleCount * 3);
+            drawSubpath(GL_TRIANGLES, triangleCount * 3);
         }
     } else {
         // Convert every disjointed subpath to a polygon and draw that polygon
@@ -562,13 +671,13 @@ void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &p
                 d->lineVertexBuffer.allocate(d->lineVerticesStagingBuffer.constData(), 3 * verticesCount * sizeof(float));
             }
             else {
-                d->solidColorShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
-                d->solidColorShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->lineVerticesStagingBuffer.constData());
+                activeShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
+                activeShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->lineVerticesStagingBuffer.constData());
             }
 
 
 
-            glDrawArrays(GL_LINE_STRIP, 0, verticesCount);
+            drawSubpath(GL_LINE_STRIP, verticesCount);
         }
     }
 
@@ -581,11 +690,15 @@ void KisOpenGLCanvasRenderer::paintToolOutline(const KisOptimizedBrushOutline &p
         glDisable(GL_SCISSOR_TEST);
     }
 
+    if (useSnap) {
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ZERO);
     glDisable(GL_BLEND);
 
-    d->solidColorShader->release();
+    activeShader->release();
 }
 
 void KisOpenGLCanvasRenderer::setLodResetInProgress(bool value)
@@ -1027,6 +1140,7 @@ void KisOpenGLCanvasRenderer::updateCursorColor()
             canvas()->resourceManager()->resource(KoCanvasResource::CurrentEffectiveCompositeOp).toString() == COMPOSITE_ERASE;
 
     d->cursorColor = (!useSeparateEraserCursor) ? cfg.getCursorMainColor() : cfg.getEraserCursorMainColor();
+    d->cursorOutlineMode = cfg.cursorOutlineMode();
 }
 
 void KisOpenGLCanvasRenderer::updatePixelGridMode()

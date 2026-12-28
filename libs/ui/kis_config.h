@@ -117,6 +117,13 @@ public:
     QColor getCursorMainColor(bool defaultValue = false) const;
     void setCursorMainColor(const QColor& v) const;
 
+    bool cursorOutlineHalo(bool defaultValue = false) const;
+    void setCursorOutlineHalo(bool value) const;
+
+    // 0 = Negative (default), 1 = High-Contrast Halo (black + color), 2 = Snap Black/White (1px)
+    int cursorOutlineMode(bool defaultValue = false) const;
+    void setCursorOutlineMode(int mode) const;
+
     OutlineStyle newOutlineStyle(bool defaultValue = false) const;
     void setNewOutlineStyle(OutlineStyle style);
 
