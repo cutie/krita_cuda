@@ -17,6 +17,9 @@ set(kritaqmicinterface_HEADERS
 kis_add_library(kritaqmicinterface SHARED ${kritaqmicinterface_SOURCES})
 generate_export_header(kritaqmicinterface)
 target_link_libraries(kritaqmicinterface kritaui kritaimage)
+if (TARGET kritagpu)
+    target_link_libraries(kritaqmicinterface kritagpu)
+endif()
 
 set_target_properties(kritaqmicinterface
     PROPERTIES
@@ -43,5 +46,15 @@ kis_add_library(kritaqmic MODULE ${kritaqmic_SOURCES})
 target_link_libraries(kritaqmic kritaqmicinterface)
 
 install(TARGETS kritaqmic LIBRARY DESTINATION ${KRITA_PLUGIN_INSTALL_DIR})
+
+option(KRITA_BUILD_INTRINSIC_GMIC "Build intrinsic krita_gmic_qt from libs/gmic" ON)
+if (KRITA_BUILD_INTRINSIC_GMIC AND EXISTS "${CMAKE_SOURCE_DIR}/libs/gmic/gmic-qt/CMakeLists.txt")
+    set(GMIC_QT_HOST "krita-plugin" CACHE STRING "" FORCE)
+    set(GMIC_PATH "${CMAKE_SOURCE_DIR}/libs/gmic/src" CACHE STRING "" FORCE)
+    set(ENABLE_SYSTEM_GMIC OFF CACHE BOOL "" FORCE)
+    set(ENABLE_DYNAMIC_LINKING OFF CACHE BOOL "" FORCE)
+    set(BUILD_WITH_QT6 ON CACHE BOOL "" FORCE)
+    add_subdirectory("${CMAKE_SOURCE_DIR}/libs/gmic/gmic-qt" "${CMAKE_CURRENT_BINARY_DIR}/gmic-qt")
+endif()
 
 add_subdirectory(tests)

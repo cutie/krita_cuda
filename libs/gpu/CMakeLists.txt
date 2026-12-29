@@ -28,17 +28,25 @@ add_library(kritagpu_kernels STATIC
     KisCudaKernels.cu
     KisGpuBlendKernels.cu
     KisGpuImageOpsKernels.cu
+    KisGpuGmicKernels.cu
+    KisGpuGmicPrimitivesKernels.cu
 )
 
 if (MSVC)
     set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=/bigobj;-Xcompiler=/EHsc;-Xcompiler=/utf-8;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
+    set(_krita_cuda_exact_opts "-Xcompiler=/bigobj;-Xcompiler=/EHsc;-Xcompiler=/utf-8;-Xcompiler=/wd4244;-Xcompiler=/wd4267")
 else()
     set(_krita_cuda_compile_opts "--use_fast_math;-Xcompiler=-fPIC")
+    set(_krita_cuda_exact_opts "-Xcompiler=-fPIC")
 endif()
 
-set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu KisGpuImageOpsKernels.cu PROPERTIES
+set_source_files_properties(KisCudaKernels.cu KisGpuBlendKernels.cu KisGpuImageOpsKernels.cu KisGpuGmicKernels.cu PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     COMPILE_OPTIONS "${_krita_cuda_compile_opts}"
+)
+set_source_files_properties(KisGpuGmicPrimitivesKernels.cu PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    COMPILE_OPTIONS "${_krita_cuda_exact_opts}"
 )
 
 set_target_properties(kritagpu_kernels PROPERTIES
@@ -72,6 +80,9 @@ set(kritagpu_LIB_SRCS
     KisGpuCanvasPresenter.cpp
     KisGpuProfiler.cpp
     KisGpuImageOps.cpp
+    KisGpuGmicOps.cpp
+    KisGpuGmicPrimitives.cpp
+    KisGpuGmicShim.cpp
     KisGpuStrokeSession.cpp
 )
 
@@ -107,6 +118,7 @@ target_link_libraries(kritagpu
     PRIVATE
         kritagpu_kernels
         OpenGL::GL
+        $<$<PLATFORM_ID:Linux>:dl>
 )
 
 generate_export_header(kritagpu BASE_NAME kritagpu)

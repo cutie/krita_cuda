@@ -22,6 +22,10 @@
 #include <KoColorSpaceTraits.h>
 #include <KoCompositeOpRegistry.h>
 
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisGpuGmicOps.h>
+#endif
+
 #define SCALE_TO_FLOAT(v) KoColorSpaceMaths<_channel_type_, float>::scaleToA(v)
 #define SCALE_FROM_FLOAT(v)                                                    \
     KoColorSpaceMaths<float, _channel_type_>::scaleToA(v)
@@ -370,6 +374,16 @@ void KisQmicSimpleConvertor::convertFromGmicFast(const KisQMicImage &gmicImage,
                                                  float gmicUnitValue)
 {
     dbgPlugins << "convertFromGmicFast";
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (KisGpuGmicOps::convertPlanarF32ToDevice(gmicImage.m_data,
+                                                gmicImage.m_width,
+                                                gmicImage.m_height,
+                                                gmicImage.m_spectrum,
+                                                dst,
+                                                gmicUnitValue)) {
+        return;
+    }
+#endif
     const KoColorSpace *dstColorSpace = dst->colorSpace();
     const KoColorTransformationSP gmicToDstPixelFormat(
         createTransformationFromGmic(dstColorSpace,
@@ -515,6 +529,16 @@ void KisQmicSimpleConvertor::convertToGmicImageFast(KisPaintDeviceSP dev,
                                                     KisQMicImage &gmicImage,
                                                     QRect rc)
 {
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    if (KisGpuGmicOps::convertDeviceToPlanarF32(dev,
+                                                rc,
+                                                gmicImage.m_data,
+                                                gmicImage.m_width,
+                                                gmicImage.m_height,
+                                                255.0f)) {
+        return;
+    }
+#endif
     KoColorTransformationSP pixelToGmicPixelFormat(
         createTransformation(dev->colorSpace()));
     if (!pixelToGmicPixelFormat) {

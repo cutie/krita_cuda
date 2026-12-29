@@ -225,7 +225,10 @@ public:
         optLbl->setObjectName(QStringLiteral("secLbl"));
         root->addWidget(optLbl);
 
-        auto *optRow = new QHBoxLayout();
+        auto *optGrid = new QGridLayout();
+        optGrid->setContentsMargins(0, 0, 0, 0);
+        optGrid->setHorizontalSpacing(12);
+        optGrid->setVerticalSpacing(6);
         m_cropCb = new QCheckBox(i18n("Respect [crop] layer"), this);
         connect(m_cropCb, &QCheckBox::toggled, this, [this](bool on) {
             if (m_syncing) return;
@@ -238,10 +241,17 @@ public:
             m_gl->setGreyscale(on);
             if (m_onChanged) m_onChanged();
         });
-        optRow->addWidget(m_cropCb);
-        optRow->addStretch();
-        optRow->addWidget(m_greyCb);
-        root->addLayout(optRow);
+        m_aaCb = new QCheckBox(i18n("Anti-aliasing pre-step"), this);
+        m_aaCb->setToolTip(i18n("Apply supersampled downscaling and edge anti-aliasing before preview filters"));
+        connect(m_aaCb, &QCheckBox::toggled, this, [this](bool on) {
+            if (m_syncing) return;
+            m_gl->setAntiAliasing(on);
+            if (m_onChanged) m_onChanged();
+        });
+        optGrid->addWidget(m_cropCb, 0, 0);
+        optGrid->addWidget(m_greyCb, 0, 1);
+        optGrid->addWidget(m_aaCb, 1, 0, 1, 2);
+        root->addLayout(optGrid);
     }
 
     void showAbove(QWidget *anchor)
@@ -343,6 +353,7 @@ private:
         m_blurValLbl->setText(QStringLiteral("%1×").arg(blur, 0, 'f', 2));
         m_cropCb->setChecked(m_gl->respectCrop());
         m_greyCb->setChecked(m_gl->greyscale());
+        m_aaCb->setChecked(m_gl->antiAliasing());
         m_syncing = false;
         if (isVisible()) {
             positionOnAnchorScreen();
@@ -364,6 +375,7 @@ private:
     QLabel *m_blurValLbl = nullptr;
     QCheckBox *m_cropCb = nullptr;
     QCheckBox *m_greyCb = nullptr;
+    QCheckBox *m_aaCb = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -412,22 +424,11 @@ GpuPreviewDock::GpuPreviewDock(int slot)
     }
     controls->addWidget(m_filterCombo, 1);
 
-    m_rotBtn = new QToolButton(root);
-    m_rotBtn->setText(QStringLiteral("0°"));
-    m_rotBtn->setToolTip(i18n("Rotate preview 90° clockwise (or middle-click preview)"));
-    controls->addWidget(m_rotBtn);
-
-    m_flipBtn = new QToolButton(root);
-    m_flipBtn->setText(i18n("Flip"));
-    m_flipBtn->setCheckable(true);
-    m_flipBtn->setToolTip(i18n("Mirror preview horizontally"));
-    controls->addWidget(m_flipBtn);
-
     m_lockBtn = new QToolButton(root);
     m_lockBtn->setIcon(KisIconUtils::loadIcon(QStringLiteral("object-unlocked")));
     m_lockBtn->setIconSize(QSize(16, 16));
     m_lockBtn->setCheckable(true);
-    m_lockBtn->setToolTip(i18n("Lock preview region per document (or right-click preview)"));
+    m_lockBtn->setToolTip(i18n("Lock preview region per document"));
     m_lockBtn->setStyleSheet(QStringLiteral(
         "QToolButton { padding: 2px 4px; border: 1px solid transparent; border-radius: 3px; }"
         "QToolButton:checked { background-color: #d9822b; border: 1px solid #f5c06b; }"));
@@ -452,7 +453,7 @@ GpuPreviewDock::GpuPreviewDock(int slot)
 
     m_gearBtn = new QToolButton(root);
     m_gearBtn->setText(QStringLiteral("⚙"));
-    m_gearBtn->setToolTip(i18n("Preview settings: multi-view grid, wavelet blur, crop & greyscale"));
+    m_gearBtn->setToolTip(i18n("Preview settings: multi-view grid, wavelet blur, crop, greyscale & anti-aliasing"));
     controls->addWidget(m_gearBtn);
 
     m_settingsPopup = new GpuPreviewSettingsPopup(m_glWidget, [this]() {
@@ -465,10 +466,6 @@ GpuPreviewDock::GpuPreviewDock(int slot)
 
     connect(m_filterCombo, SIGNAL(currentIndexChanged(int)),
             this, SLOT(slotFilterIndexChanged(int)));
-    connect(m_rotBtn, &QToolButton::clicked,
-            m_glWidget, &GpuPreviewGLWidget::rotateClockwise);
-    connect(m_flipBtn, &QToolButton::toggled,
-            m_glWidget, &GpuPreviewGLWidget::setFlipOverride);
     connect(m_lockBtn, &QToolButton::toggled,
             m_glWidget, &GpuPreviewGLWidget::setLocked);
     connect(m_playBtn, &QToolButton::toggled,
@@ -478,12 +475,8 @@ GpuPreviewDock::GpuPreviewDock(int slot)
     connect(m_gearBtn, &QToolButton::clicked,
             this, &GpuPreviewDock::slotShowSettings);
 
-    connect(m_glWidget, &GpuPreviewGLWidget::rotationChanged,
-            this, &GpuPreviewDock::slotRotationChanged);
     connect(m_glWidget, &GpuPreviewGLWidget::lockChanged,
             this, &GpuPreviewDock::slotLockChanged);
-    connect(m_glWidget, &GpuPreviewGLWidget::flipChanged,
-            this, &GpuPreviewDock::slotFlipChanged);
     connect(m_glWidget, &GpuPreviewGLWidget::playingChanged,
             this, &GpuPreviewDock::slotPlayingChanged);
     connect(m_glWidget, &GpuPreviewGLWidget::playableChanged,
@@ -527,6 +520,7 @@ void GpuPreviewDock::loadSettings()
     m_glWidget->setWaveletBlurScale(float(cfg.readEntry(QStringLiteral("waveletBlurScale"), 1.0)));
     m_glWidget->setRespectCrop(cfg.readEntry(QStringLiteral("respectCrop"), true));
     m_glWidget->setGreyscale(cfg.readEntry(QStringLiteral("greyscale"), false));
+    m_glWidget->setAntiAliasing(cfg.readEntry(QStringLiteral("antiAliasing"), false));
 
     const bool hist = cfg.readEntry(QStringLiteral("histogramVisible"), false);
     m_histBtn->setChecked(hist);
@@ -550,6 +544,7 @@ void GpuPreviewDock::saveSettings()
     cfg.writeEntry(QStringLiteral("waveletBlurScale"), double(m_glWidget->waveletBlurScale()));
     cfg.writeEntry(QStringLiteral("respectCrop"), m_glWidget->respectCrop());
     cfg.writeEntry(QStringLiteral("greyscale"), m_glWidget->greyscale());
+    cfg.writeEntry(QStringLiteral("antiAliasing"), m_glWidget->antiAliasing());
     cfg.writeEntry(QStringLiteral("histogramVisible"), m_glWidget->histogramEnabled());
 }
 
@@ -574,6 +569,7 @@ void GpuPreviewDock::slotShowSettings()
 
 void GpuPreviewDock::setViewManager(KisViewManager *viewManager)
 {
+    m_glWidget->setViewManager(viewManager);
     m_actionConnections.clear();
     if (m_slot != 1 || !viewManager || !viewManager->actionManager()) {
         return;
@@ -653,11 +649,6 @@ void GpuPreviewDock::slotLock()
     m_glWidget->toggleLock();
 }
 
-void GpuPreviewDock::slotRotationChanged(int steps)
-{
-    m_rotBtn->setText(QStringLiteral("%1°").arg(steps * 90));
-}
-
 void GpuPreviewDock::slotLockChanged(bool locked)
 {
     if (m_lockBtn->isChecked() != locked) {
@@ -665,13 +656,6 @@ void GpuPreviewDock::slotLockChanged(bool locked)
     }
     m_lockBtn->setIcon(KisIconUtils::loadIcon(
         locked ? QStringLiteral("object-locked") : QStringLiteral("object-unlocked")));
-}
-
-void GpuPreviewDock::slotFlipChanged(bool flipped)
-{
-    if (m_flipBtn->isChecked() != flipped) {
-        m_flipBtn->setChecked(flipped);
-    }
 }
 
 void GpuPreviewDock::slotHistogramToggled(bool checked)

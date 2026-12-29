@@ -187,6 +187,95 @@ public:
     }
 };
 
+class KisMdiArea : public QMdiArea
+{
+public:
+    explicit KisMdiArea(QWidget *parent = nullptr)
+        : QMdiArea(parent)
+    {
+    }
+
+    void cycleTab(int delta)
+    {
+        if (viewMode() == QMdiArea::TabbedView) {
+            if (QTabBar *tabBar = findChild<QTabBar *>(QString(), Qt::FindDirectChildrenOnly)) {
+                const int count = tabBar->count();
+                if (count > 1) {
+                    const int cur = tabBar->currentIndex();
+                    const int next = (cur + delta + count) % count;
+                    tabBar->setCurrentIndex(next);
+                    return;
+                }
+            }
+        }
+        if (delta > 0) {
+            activateNextSubWindow();
+        } else {
+            activatePreviousSubWindow();
+        }
+    }
+
+protected:
+    bool isTabCycleKey(const QKeyEvent *event) const
+    {
+        return (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab)
+            && (event->modifiers() & Qt::ControlModifier)
+            && !(event->modifiers() & (Qt::AltModifier | Qt::MetaModifier));
+    }
+
+    bool handleTabCycleKey(QKeyEvent *event)
+    {
+        if (isTabCycleKey(event)) {
+            const bool backwards = (event->key() == Qt::Key_Backtab)
+                || (event->modifiers() & Qt::ShiftModifier);
+            cycleTab(backwards ? -1 : 1);
+            event->accept();
+            return true;
+        }
+        return false;
+    }
+
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride) {
+            auto *ke = static_cast<QKeyEvent *>(event);
+            if (isTabCycleKey(ke)) {
+                ke->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::KeyPress) {
+            if (handleTabCycleKey(static_cast<QKeyEvent *>(event))) {
+                return true;
+            }
+        }
+        return QMdiArea::event(event);
+    }
+
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride) {
+            auto *ke = static_cast<QKeyEvent *>(event);
+            if (isTabCycleKey(ke)) {
+                ke->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::KeyPress) {
+            if (handleTabCycleKey(static_cast<QKeyEvent *>(event))) {
+                return true;
+            }
+        }
+        return QMdiArea::eventFilter(object, event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (handleTabCycleKey(event)) {
+            return;
+        }
+        QMdiArea::keyPressEvent(event);
+    }
+};
+
 class Q_DECL_HIDDEN KisMainWindow::Private
 {
 public:
@@ -200,7 +289,7 @@ public:
         , workspaceMenu(new KActionMenu(i18nc("@action:inmenu", "Wor&kspace"), parent))
         , welcomePage(new KisWelcomePageWidget(parent))
         , widgetStack(new QStackedWidget(parent))
-        , mdiArea(new QMdiArea(parent))
+        , mdiArea(new KisMdiArea(parent))
         , windowMapper(new KisSignalMapper(parent))
         , documentMapper(new KisSignalMapper(parent))
     {
@@ -215,7 +304,7 @@ public:
         widgetStack->addWidget(welcomeScroller);
         widgetStack->addWidget(mdiArea);
         mdiArea->setTabsMovable(true);
-        mdiArea->setActivationOrder(QMdiArea::ActivationHistoryOrder);
+        mdiArea->setActivationOrder(QMdiArea::CreationOrder);
         mdiArea->setDocumentMode(true);
         mdiArea->setOption(QMdiArea::DontMaximizeSubWindowOnActivation);
 #ifdef HAVE_QMDIAREA_ALWAYS_SHOW_SUBWINDOW_TITLE
@@ -313,7 +402,7 @@ public:
 
     QStackedWidget *widgetStack {nullptr};
 
-    QMdiArea *mdiArea {nullptr};
+    KisMdiArea *mdiArea {nullptr};
     QMdiSubWindow *activeSubWindow  {nullptr};
     KisSignalMapper *windowMapper {nullptr};
     KisSignalMapper *documentMapper {nullptr};
@@ -3186,10 +3275,14 @@ void KisMainWindow::createActions()
     connect(d->mdiTile, SIGNAL(triggered()), d->mdiArea, SLOT(tileSubWindows()));
 
     d->mdiNextWindow = actionManager->createAction("windows_next");
-    connect(d->mdiNextWindow, SIGNAL(triggered()), d->mdiArea, SLOT(activateNextSubWindow()));
+    connect(d->mdiNextWindow, &QAction::triggered, d->mdiArea, [mdi = d->mdiArea]() {
+        mdi->cycleTab(1);
+    });
 
     d->mdiPreviousWindow = actionManager->createAction("windows_previous");
-    connect(d->mdiPreviousWindow, SIGNAL(triggered()), d->mdiArea, SLOT(activatePreviousSubWindow()));
+    connect(d->mdiPreviousWindow, &QAction::triggered, d->mdiArea, [mdi = d->mdiArea]() {
+        mdi->cycleTab(-1);
+    });
 
 #ifdef Q_OS_ANDROID
     d->showDonationManagementDialog = actionManager->createAction("manage_donations");

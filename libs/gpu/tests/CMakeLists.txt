@@ -23,3 +23,12 @@ kis_add_test(
     TEST_NAME KisGpuFloodSelectionTest
     LINK_LIBRARIES kritagpu kritaimage kritapigment Qt${QT_MAJOR_VERSION}::Test CUDA::cudart kritatestsdk
 )
+
+if (EXISTS "${CMAKE_SOURCE_DIR}/libs/gmic/src/CImg.h")
+    kis_add_test(
+        KisGpuGmicPrimitivesParityTest.cpp
+        TEST_NAME KisGpuGmicPrimitivesParityTest
+        LINK_LIBRARIES kritagpu Qt${QT_MAJOR_VERSION}::Test CUDA::cudart
+    )
+    target_include_directories(KisGpuGmicPrimitivesParityTest PRIVATE "${CMAKE_SOURCE_DIR}/libs/gmic/src")
+endif()

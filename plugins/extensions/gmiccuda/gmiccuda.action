@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ActionCollection version="2" name="Krita">
+  <Actions category="Filters">
+    <text>Filters</text>
+    <Action name="GmicCuda">
+      <icon></icon>
+      <text>Start G'MIC-CUDA Favorites...</text>
+      <whatsThis/>
+      <toolTip>Run CUDA-accelerated G'MIC favorite filters on the GPU</toolTip>
+      <iconText>G'MIC-CUDA</iconText>
+      <activationFlags>10000</activationFlags>
+      <activationConditions>0</activationConditions>
+      <shortcut></shortcut>
+      <isCheckable>false</isCheckable>
+      <statusTip/>
+    </Action>
+  </Actions>
+</ActionCollection>

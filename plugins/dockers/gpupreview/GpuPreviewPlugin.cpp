@@ -45,7 +45,7 @@ public:
     GpuPreviewPlugin(QObject *parent, const QVariantList &)
         : QObject(parent)
     {
-        for (int slot = 1; slot <= 3; ++slot) {
+        for (int slot = 1; slot <= 4; ++slot) {
             KoDockRegistry::instance()->add(new GpuPreviewDockFactory(slot));
         }
     }

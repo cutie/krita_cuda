@@ -376,6 +376,7 @@ xsi:schemaLocation="http://www.kde.org/standards/kxmlgui/1.0  http://www.kde.org
       <Separator/>
       <Action name="QMic"/>
       <Action name="QMicAgain"/>
+      <Action name="GmicCuda"/>
     </Menu>
     <Menu name="tools">
       <text>&amp;Tools</text>

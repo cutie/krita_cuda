@@ -1,0 +1,9 @@
+{
+    "Id": "G'MIC CUDA Favorites",
+    "Type": "Service",
+    "X-KDE-Library": "kritagmiccuda",
+    "X-KDE-ServiceTypes": [
+        "Krita/ViewPlugin"
+    ],
+    "X-Krita-Version": "28"
+}
