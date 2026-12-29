@@ -19,6 +19,8 @@ public:
 
     virtual void initializePainting() = 0;
 
+    virtual void setCrispEdge(bool crispEdge) { Q_UNUSED(crispEdge); }
+
     virtual void updateMask(KisDabCache *dabCache,
                             const KisPaintInformation& info,
                             const KisDabShape &shape,

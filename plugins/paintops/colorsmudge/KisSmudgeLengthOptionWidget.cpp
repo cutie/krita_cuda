@@ -54,12 +54,17 @@ KisSmudgeLengthOptionWidget::KisSmudgeLengthOptionWidget(lager::cursor<KisSmudge
 
     QCheckBox *chkSmearAlpha = new QCheckBox(page);
     QCheckBox *chkUseNewEngine = new QCheckBox(page);
+    QCheckBox *chkCrispEdge = new QCheckBox(page);
+    chkCrispEdge->setToolTip(i18nc("@info:tooltip",
+        "Copies exact source pixels through a hard binary brush mask with zero alpha blending or interpolation "
+        "(palette-exact, no new colors invented; pressure controls pull distance)."));
 
     QFormLayout *formLayout = new QFormLayout();
     formLayout->addRow(i18n("Smudge mode:"), m_d->cmbSmudgeMode);
     formLayout->addRow(i18n("Smear alpha:"), chkSmearAlpha);
     formLayout->addRow(i18n("Use new smudge algorithm:"), chkUseNewEngine);
     formLayout->addRow(new QLabel(i18n("(required for Color Image, Lightness Map, and Gradient Map brushes)")));
+    formLayout->addRow(i18n("Crisp edge (no color blending):"), chkCrispEdge);
 
     QVBoxLayout *pageLayout = new QVBoxLayout(page);
     pageLayout->setContentsMargins(0, 0, 0, 0);
@@ -72,6 +77,7 @@ KisSmudgeLengthOptionWidget::KisSmudgeLengthOptionWidget(lager::cursor<KisSmudge
     connectControl(m_d->cmbSmudgeMode, &m_d->model, "mode");
     connectControl(chkSmearAlpha, &m_d->model, "smearAlpha");
     connectControlState(chkUseNewEngine, &m_d->model, "useNewEngineState", "useNewEngine");
+    connectControl(chkCrispEdge, &m_d->model, "crispEdge");
 
     m_d->isBrushPierced.bind(std::bind(&KisSmudgeLengthOptionWidget::updateBrushPierced, this, std::placeholders::_1));
     m_d->model.optionData.bind(std::bind(&KisSmudgeLengthOptionWidget::emitSettingChanged, this));

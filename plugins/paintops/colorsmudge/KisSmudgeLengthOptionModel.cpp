@@ -19,6 +19,7 @@ KisSmudgeLengthOptionModel::KisSmudgeLengthOptionModel(lager::cursor<KisSmudgeLe
     , LAGER_QT(mode) {optionData[&KisSmudgeLengthOptionMixIn::mode].zoom(kislager::lenses::do_static_cast<KisSmudgeLengthOptionMixIn::Mode, int>)}
     , LAGER_QT(smearAlpha) {optionData[&KisSmudgeLengthOptionMixIn::smearAlpha]}
     , LAGER_QT(useNewEngine) {optionData[&KisSmudgeLengthOptionMixIn::useNewEngine]}
+    , LAGER_QT(crispEdge) {optionData[&KisSmudgeLengthOptionMixIn::crispEdge]}
     , LAGER_QT(useNewEngineState) {
         lager::with(optionData[&KisSmudgeLengthOptionMixIn::useNewEngine],
                     forceUseNewEngine)

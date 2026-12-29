@@ -24,6 +24,7 @@ public:
     LAGER_QT_CURSOR(int, mode);
     LAGER_QT_CURSOR(bool, smearAlpha);
     LAGER_QT_CURSOR(bool, useNewEngine);
+    LAGER_QT_CURSOR(bool, crispEdge);
     LAGER_QT_READER(CheckBoxState, useNewEngineState);
 
     KisSmudgeLengthOptionMixIn backedOptionData() const;

@@ -19,12 +19,14 @@ struct KisSmudgeLengthOptionMixInImpl
     inline friend bool operator==(const KisSmudgeLengthOptionMixInImpl &lhs, const KisSmudgeLengthOptionMixInImpl &rhs) {
         return lhs.mode == rhs.mode &&
                 lhs.smearAlpha == rhs.smearAlpha &&
-                lhs.useNewEngine == rhs.useNewEngine;
+                lhs.useNewEngine == rhs.useNewEngine &&
+                lhs.crispEdge == rhs.crispEdge;
     }
 
     Mode mode {SMEARING_MODE};
     bool smearAlpha {true};
     bool useNewEngine {false};
+    bool crispEdge {false};
 
     bool read(const KisPropertiesConfiguration *setting);
     void write(KisPropertiesConfiguration *setting) const;

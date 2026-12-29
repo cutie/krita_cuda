@@ -280,6 +280,7 @@ struct GpuSmudgeParams {
     int dullX;           // dulling colour: the centre pixel of the previous dab
     int dullY;
     float dullRadiusPx;  // > 0 when SmudgeRadius is enabled: circular averaging radius in px
+    int crispEdge;       // 1 = palette-exact verbatim pixel copy + binary tip mask (no blending)
 };
 
 void launchStampAndCompositeMacroTiles(const GpuMacroTileStrokeJob *d_jobs,

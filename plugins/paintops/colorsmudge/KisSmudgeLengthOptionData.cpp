@@ -12,6 +12,7 @@ bool KisSmudgeLengthOptionMixInImpl::read(const KisPropertiesConfiguration *sett
     mode = (Mode)setting->getInt("SmudgeRateMode", SMEARING_MODE);
     smearAlpha = setting->getBool("SmudgeRateSmearAlpha", true);
     useNewEngine = setting->getBool("SmudgeRateUseNewEngine", false);
+    crispEdge = setting->getBool("SmudgeRateCrispEdge", false);
 
     return true;
 }
@@ -21,4 +22,5 @@ void KisSmudgeLengthOptionMixInImpl::write(KisPropertiesConfiguration *setting) 
     setting->setProperty("SmudgeRateMode", mode);
     setting->setProperty("SmudgeRateSmearAlpha", smearAlpha);
     setting->setProperty("SmudgeRateUseNewEngine", useNewEngine);
+    setting->setProperty("SmudgeRateCrispEdge", crispEdge);
 }

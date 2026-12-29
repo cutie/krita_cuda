@@ -2725,7 +2725,8 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
                                               QRect *outDirtyRect,
                                               bool dabFlipH,
                                               bool dabFlipV,
-                                              qreal smudgeRadiusPortion)
+                                              qreal smudgeRadiusPortion,
+                                              bool crispEdge)
 {
     if (!m_d->active || !brush) return false;
     QMutexLocker lock(&m_d->strokeMutex);
@@ -2825,6 +2826,7 @@ bool KisGpuStrokeSession::stampColorSmudgeDab(const KisBrushSP &brush,
     sp.colorFmt = m_d->cudaColorFmt;
     sp.isDulling = isDullingMode ? 1 : 0;
     sp.smearAlpha = smearAlpha ? 1 : 0;
+    sp.crispEdge = crispEdge ? 1 : 0;
     sp.smudgeRate = float(std::clamp(smudgeRate, 0.0, 1.0));
     sp.colorRate = float(std::clamp(colorRate, 0.0, 1.0));
     sp.opacity = float(std::clamp(opacity, 0.0, 1.0));

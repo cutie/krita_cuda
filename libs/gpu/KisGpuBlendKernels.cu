@@ -1055,53 +1055,70 @@ __global__ void colorSmudgeCarryUpdateKernel(float4 *carryBuf,
     constexpr bool isFloatFmt = (FMT == FmtRGBA16F || FMT == FmtRGBA32F);
     const int smearOp = sp.smearAlpha ? BlendCopy : BlendOver;
     float4 blend = fetch(dstX, dstY);
-    if (!sp.isDulling) {
-        // smearing: the previous dab's area over this one at smudgeRate * opacity
-        applyGeneralBlend(smearOp, canvasPx, 1.0f, sp.smudgeRate * sp.opacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
-    } else {
-        // dulling: towards the previous dab's centre colour (or circular average when SmudgeRadius > 0)
-        float4 dullCol;
-        if (sp.dullRadiusPx > 0.75f) {
-            const float r = sp.dullRadiusPx;
-            const float r2 = r * r;
-            const float step = fmaxf(1.0f, r * 0.25f);
-            const int halfN = min(4, int(ceilf(r / step)));
-            float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f, sumA = 0.0f;
-            float wColor = 0.0f;
-            float wCount = 0.0f;
-            for (int oy = -halfN; oy <= halfN; ++oy) {
-                const float dy = float(oy) * step;
-                for (int ox = -halfN; ox <= halfN; ++ox) {
-                    const float dx = float(ox) * step;
-                    if (dx * dx + dy * dy > r2) continue;
-                    const float4 s = fetch(sp.dullX + __float2int_rn(dx), sp.dullY + __float2int_rn(dy));
-                    const float a = clamp01(s.w);
-                    sumR += s.x * a;
-                    sumG += s.y * a;
-                    sumB += s.z * a;
-                    sumA += a;
-                    wColor += a;
-                    wCount += 1.0f;
-                }
-            }
-            if (wCount > 0.0f && wColor > 1e-6f) {
-                dullCol = make_float4(sumR / wColor, sumG / wColor, sumB / wColor, sumA / wCount);
-            } else {
-                dullCol = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (sp.crispEdge != 0) {
+        if (!sp.isDulling) {
+            if (sp.smearAlpha || canvasPx.w >= 0.5f) {
+                blend = canvasPx;
             }
         } else {
-            dullCol = fetch(sp.dullX, sp.dullY);
+            const float4 dullCol = fetch(sp.dullX, sp.dullY);
+            if (sp.smearAlpha || dullCol.w >= 0.5f) {
+                blend = dullCol;
+            }
         }
-        applyGeneralBlend(smearOp, dullCol, 1.0f, 0.8f * sp.smudgeRate * sp.opacity,
-                          CHANNEL_MASK_ALL, isFloatFmt, blend);
-    }
-    const float colorRateOpacity = sp.colorRate * sp.colorRate * sp.opacity;
-    if (colorRateOpacity > 0.0f) {
-        const float4 pc = make_float4(sp.paintColor[0], sp.paintColor[1], sp.paintColor[2], sp.paintColor[3]);
-        if (sp.colorRateMode == BlendAlphaDarken) {
-            applyAlphaDarken(pc, 1.0f, colorRateOpacity, 1.0f, colorRateOpacity, 1, blend);
+        const float colorRateOpacity = sp.colorRate * sp.colorRate * sp.opacity;
+        if (colorRateOpacity >= 0.5f) {
+            blend = make_float4(sp.paintColor[0], sp.paintColor[1], sp.paintColor[2], sp.paintColor[3]);
+        }
+    } else {
+        if (!sp.isDulling) {
+            // smearing: the previous dab's area over this one at smudgeRate * opacity
+            applyGeneralBlend(smearOp, canvasPx, 1.0f, sp.smudgeRate * sp.opacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
         } else {
-            applyGeneralBlend(sp.colorRateMode, pc, 1.0f, colorRateOpacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
+            // dulling: towards the previous dab's centre colour (or circular average when SmudgeRadius > 0)
+            float4 dullCol;
+            if (sp.dullRadiusPx > 0.75f) {
+                const float r = sp.dullRadiusPx;
+                const float r2 = r * r;
+                const float step = fmaxf(1.0f, r * 0.25f);
+                const int halfN = min(4, int(ceilf(r / step)));
+                float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f, sumA = 0.0f;
+                float wColor = 0.0f;
+                float wCount = 0.0f;
+                for (int oy = -halfN; oy <= halfN; ++oy) {
+                    const float dy = float(oy) * step;
+                    for (int ox = -halfN; ox <= halfN; ++ox) {
+                        const float dx = float(ox) * step;
+                        if (dx * dx + dy * dy > r2) continue;
+                        const float4 s = fetch(sp.dullX + __float2int_rn(dx), sp.dullY + __float2int_rn(dy));
+                        const float a = clamp01(s.w);
+                        sumR += s.x * a;
+                        sumG += s.y * a;
+                        sumB += s.z * a;
+                        sumA += a;
+                        wColor += a;
+                        wCount += 1.0f;
+                    }
+                }
+                if (wCount > 0.0f && wColor > 1e-6f) {
+                    dullCol = make_float4(sumR / wColor, sumG / wColor, sumB / wColor, sumA / wCount);
+                } else {
+                    dullCol = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            } else {
+                dullCol = fetch(sp.dullX, sp.dullY);
+            }
+            applyGeneralBlend(smearOp, dullCol, 1.0f, 0.8f * sp.smudgeRate * sp.opacity,
+                              CHANNEL_MASK_ALL, isFloatFmt, blend);
+        }
+        const float colorRateOpacity = sp.colorRate * sp.colorRate * sp.opacity;
+        if (colorRateOpacity > 0.0f) {
+            const float4 pc = make_float4(sp.paintColor[0], sp.paintColor[1], sp.paintColor[2], sp.paintColor[3]);
+            if (sp.colorRateMode == BlendAlphaDarken) {
+                applyAlphaDarken(pc, 1.0f, colorRateOpacity, 1.0f, colorRateOpacity, 1, blend);
+            } else {
+                applyGeneralBlend(sp.colorRateMode, pc, 1.0f, colorRateOpacity, CHANNEL_MASK_ALL, isFloatFmt, blend);
+            }
         }
     }
     const float4 carry = blend;
@@ -1112,7 +1129,9 @@ __global__ void colorSmudgeCarryUpdateKernel(float4 *carryBuf,
 
     storePx<FMT>(outDabPixels, off, carry);
     // the final painter writes with COPY at full opacity through the mask
-    outMaskU8[off] = static_cast<uint8_t>(__float2uint_rn(clamp01(maskVal) * 255.0f));
+    outMaskU8[off] = (sp.crispEdge != 0)
+        ? ((maskVal >= 0.5f) ? 255 : 0)
+        : static_cast<uint8_t>(__float2uint_rn(clamp01(maskVal) * 255.0f));
 }
 
 } // namespace

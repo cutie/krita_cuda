@@ -29,6 +29,7 @@ public:
 
 private:
     DabColoringStrategyMask m_coloringStrategy;
+    KisFixedPaintDeviceSP m_crispMaskDab;
 };
 
 #endif //KRITA_KISCOLORSMUDGESTRATEGYMASK_H

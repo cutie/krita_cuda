@@ -189,6 +189,68 @@ KisColorSmudgeStrategyBase::blendBrush(const QVector<KisPainter *> dstPainters, 
 {
     const qreal colorRateOpacity = this->colorRateOpacity(opacity, smudgeRateValue, colorRateValue, maxPossibleSmudgeRateValue);
 
+    if (m_crispEdge) {
+        m_blendDevice->setRect(dstRect);
+        m_blendDevice->lazyGrowBufferWithoutInitialization();
+
+        if (!m_useDullingMode) {
+            if (m_smearOp->id() == COMPOSITE_COPY) {
+                srcSampleDevice->readBytes(m_blendDevice->data(), srcRect);
+            } else {
+                srcSampleDevice->readBytes(m_blendDevice->data(), dstRect);
+                KisFixedPaintDevice tempDevice(srcSampleDevice->colorSpace(), m_memoryAllocator);
+                tempDevice.setRect(srcRect);
+                tempDevice.lazyGrowBufferWithoutInitialization();
+                srcSampleDevice->readBytes(tempDevice.data(), srcRect);
+
+                const KoColorSpace *cs = m_blendDevice->colorSpace();
+                const int pxSz = int(cs->pixelSize());
+                const int numPx = dstRect.width() * dstRect.height();
+                quint8 *dstPtr = m_blendDevice->data();
+                const quint8 *srcPtr = tempDevice.data();
+                for (int i = 0; i < numPx; ++i) {
+                    if (cs->opacityU8(srcPtr) >= 128) {
+                        std::memcpy(dstPtr, srcPtr, size_t(pxSz));
+                    }
+                    dstPtr += pxSz;
+                    srcPtr += pxSz;
+                }
+            }
+        } else {
+            // Single exact center pixel, no multi-pixel averaging
+            const QPoint c = srcRect.center();
+            const QRect onePx(c.x(), c.y(), 1, 1);
+            KisFixedPaintDevice oneDev(srcSampleDevice->colorSpace(), m_memoryAllocator);
+            oneDev.setRect(onePx);
+            oneDev.lazyGrowBufferWithoutInitialization();
+            srcSampleDevice->readBytes(oneDev.data(), onePx);
+            KoColor exactCol(oneDev.data(), srcSampleDevice->colorSpace());
+            exactCol.convertTo(m_blendDevice->colorSpace());
+            if (m_smearOp->id() == COMPOSITE_COPY || exactCol.opacityU8() >= 128) {
+                m_blendDevice->fill(m_blendDevice->bounds(), exactCol);
+            } else {
+                srcSampleDevice->readBytes(m_blendDevice->data(), dstRect);
+            }
+        }
+
+        if (colorRateOpacity >= 0.5) {
+            m_blendDevice->fill(m_blendDevice->bounds(),
+                                currentPaintColor.convertedTo(m_blendDevice->colorSpace()));
+        }
+
+        const bool preserveDab = preserveMaskDab && dstPainters.size() > 1;
+        Q_FOREACH (KisPainter *dstPainter, dstPainters) {
+            dstPainter->setOpacityF(OPACITY_OPAQUE_F);
+            dstPainter->bltFixedWithFixedSelection(dstRect.x(), dstRect.y(),
+                                                   m_blendDevice, maskDab,
+                                                   maskDab->bounds().x(), maskDab->bounds().y(),
+                                                   m_blendDevice->bounds().x(), m_blendDevice->bounds().y(),
+                                                   dstRect.width(), dstRect.height());
+            dstPainter->renderMirrorMaskSafe(dstRect, m_blendDevice, maskDab, preserveDab);
+        }
+        return;
+    }
+
     if (m_useDullingMode) {
         this->sampleDullingColor(srcRect,
                                  smudgeRadiusValue,

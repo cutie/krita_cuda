@@ -36,4 +36,20 @@ void KisColorSmudgeStrategyMask::updateMask(KisDabCache *dabCache, const KisPain
                                    lightnessStrength);
 
     m_shouldPreserveMaskDab = !dabCache->needSeparateOriginal();
+
+    if (crispEdge() && m_maskDab && !m_maskDab->bounds().isEmpty()) {
+        if (!m_crispMaskDab) {
+            m_crispMaskDab = new KisFixedPaintDevice(cs, m_memoryAllocator);
+        }
+        m_crispMaskDab->setRect(m_maskDab->bounds());
+        m_crispMaskDab->lazyGrowBufferWithoutInitialization();
+        const int numPx = m_maskDab->bounds().width() * m_maskDab->bounds().height();
+        const quint8 *src = m_maskDab->constData();
+        quint8 *dst = m_crispMaskDab->data();
+        for (int i = 0; i < numPx; ++i) {
+            dst[i] = (src[i] >= 128) ? 255 : 0;
+        }
+        m_maskDab = m_crispMaskDab;
+        m_shouldPreserveMaskDab = false;
+    }
 }

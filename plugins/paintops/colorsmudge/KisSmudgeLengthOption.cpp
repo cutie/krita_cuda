@@ -19,6 +19,7 @@ KisSmudgeLengthOption::KisSmudgeLengthOption(const KisSmudgeLengthOptionData &da
     : KisCurveOption(data)
     , m_useNewEngine(data.useNewEngine)
     , m_smearAlpha(data.smearAlpha)
+    , m_crispEdge(data.crispEdge)
     , m_mode(data.mode)
 {
 }
@@ -31,6 +32,11 @@ KisSmudgeLengthOptionData::Mode KisSmudgeLengthOption::mode() const
 bool KisSmudgeLengthOption::smearAlpha() const
 {
     return m_smearAlpha;
+}
+
+bool KisSmudgeLengthOption::crispEdge() const
+{
+    return m_crispEdge;
 }
 
 bool KisSmudgeLengthOption::useNewEngine() const

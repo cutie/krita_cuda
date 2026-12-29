@@ -83,6 +83,9 @@ public:
                                 bool smearAlpha,
                                 const QString &colorRateCompositeOpId);
 
+    void setCrispEdge(bool crispEdge) override { m_crispEdge = crispEdge; }
+    bool crispEdge() const { return m_crispEdge; }
+
     virtual DabColoringStrategy& coloringStrategy() = 0;
 
     const KoColorSpace* preciseColorSpace() const override;
@@ -121,6 +124,7 @@ protected:
 private:
     KisFixedPaintDeviceSP m_blendDevice;
     bool m_useDullingMode {true};
+    bool m_crispEdge {false};
 };
 
 

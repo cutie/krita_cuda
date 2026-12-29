@@ -116,6 +116,7 @@ KisColorSmudgeOp::KisColorSmudgeOp(const KisPaintOpSettingsSP settings, KisPaint
                                                               useOverlayMode));
     }
 
+    m_strategy->setCrispEdge(m_smudgeRateOption.crispEdge());
     m_strategy->initializePainting();
     m_paintColor = painter->paintColor().convertedTo(m_strategy->preciseColorSpace());
 
@@ -229,6 +230,20 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                 : shape;
 
             const bool isDulling = (m_smudgeRateOption.mode() == KisSmudgeLengthOptionData::DULLING_MODE);
+            const bool crispEdge = m_smudgeRateOption.crispEdge();
+            const qreal pullScale = crispEdge ? std::clamp(smudgeRate * fpOpacity, 0.0, 1.0) : 1.0;
+            if (crispEdge) {
+                if (pullScale <= 1e-4) {
+                    m_lastPaintPos = prevPos;
+                    return spacingInfo;
+                }
+                const QPointF scaledDelta = (prevPos - newCenterPos) * pullScale;
+                const QPoint intDelta(qRound(scaledDelta.x()), qRound(scaledDelta.y()));
+                if (!isDulling && intDelta.isNull()) {
+                    m_lastPaintPos = prevPos;
+                    return spacingInfo;
+                }
+            }
             const QVector<QPointF> prevPts = painter()->hasMirroring()
                 ? painter()->calculateAllMirroredPoints(prevPos)
                 : QVector<QPointF>{prevPos};
@@ -257,9 +272,14 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                 }
                 const bool flipH = mp.horizontalMirror ^ instSymH;
                 const bool flipV = mp.verticalMirror ^ instSymV;
+                QPointF effPrevPt = prevPts[pi];
+                if (crispEdge) {
+                    const QPointF sd = (prevPts[pi] - newPts[pi]) * pullScale;
+                    effPrevPt = newPts[pi] + QPointF(qRound(sd.x()), qRound(sd.y()));
+                }
                 QRect gpuDirty;
                 if (gpu->stampColorSmudgeDab(brush,
-                                             prevPts[pi],
+                                             effPrevPt,
                                              newPts[pi],
                                              gpuShape,
                                              info,
@@ -273,7 +293,8 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
                                              &gpuDirty,
                                              flipH,
                                              flipV,
-                                             smudgeRadiusPortion)) {
+                                             smudgeRadiusPortion,
+                                             crispEdge)) {
                     totalDirty |= gpuDirty;
                 } else {
                     allOk = false;
@@ -297,18 +318,10 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
     m_strategy->updateMask(m_dabCache, info, shape, scatteredPos, &m_dstDabRect, paintThickness);
 
     QPointF newCenterPos = QRectF(m_dstDabRect).center();
-    /**
-     * Save the center of the current dab to know where to read the
-     * data during the next pass. We do not save scatteredPos here,
-     * because it may differ slightly from the real center of the
-     * brush (due to rounding effects), which will result in a
-     * really weird quality.
-     */
-    QRect srcDabRect = m_dstDabRect.translated((m_lastPaintPos - newCenterPos).toPoint());
-
-    m_lastPaintPos = newCenterPos;
+    const QPointF prevCenterPos = m_lastPaintPos;
 
     if (m_firstRun) {
+        m_lastPaintPos = newCenterPos;
         m_firstRun = false;
         return spacingInfo;
     }
@@ -317,6 +330,23 @@ KisSpacingInformation KisColorSmudgeOp::paintAt(const KisPaintInformation& info)
     const qreal smudgeRate = m_smudgeRateOption.isChecked() ? m_smudgeRateOption.computeSizeLikeValue(info) : 1.0;
     const qreal maxSmudgeRate = m_smudgeRateOption.strengthValue();
     const qreal fpOpacity = m_opacityOption.apply(info);
+
+    QPoint srcDelta = (prevCenterPos - newCenterPos).toPoint();
+    if (m_smudgeRateOption.crispEdge()) {
+        const qreal pullScale = std::clamp(smudgeRate * fpOpacity, 0.0, 1.0);
+        if (pullScale <= 1e-4) {
+            return spacingInfo;
+        }
+        const QPointF scaledDelta = (prevCenterPos - newCenterPos) * pullScale;
+        srcDelta = QPoint(qRound(scaledDelta.x()), qRound(scaledDelta.y()));
+        const bool isDulling = (m_smudgeRateOption.mode() == KisSmudgeLengthOptionData::DULLING_MODE);
+        if (!isDulling && srcDelta.isNull()) {
+            return spacingInfo;
+        }
+    }
+
+    QRect srcDabRect = m_dstDabRect.translated(srcDelta);
+    m_lastPaintPos = newCenterPos;
 
     KoColor paintColor = m_paintColor;
 

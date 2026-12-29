@@ -16,6 +16,7 @@ public:
 
     bool useNewEngine() const;
     bool smearAlpha() const;
+    bool crispEdge() const;
     KisSmudgeLengthOptionData::Mode mode() const;
 
 private:
@@ -24,6 +25,7 @@ private:
 private:
     bool m_useNewEngine {false};
     bool m_smearAlpha {true};
+    bool m_crispEdge {false};
     KisSmudgeLengthOptionData::Mode m_mode {KisSmudgeLengthOptionData::SMEARING_MODE};
 };
 
