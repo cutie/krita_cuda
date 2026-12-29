@@ -13,8 +13,19 @@ on:
         required: false
         default: "12.6.3"
   push:
+    branches:
+      - feat/gpu-canvas
+      - main
     tags:
-      - "v*-linux*"
+      - "v*"
+    paths-ignore:
+      - "**.md"
+      - "AGENTS.md"
+      - "LICENSES/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build-linux-cuda-appimage:
