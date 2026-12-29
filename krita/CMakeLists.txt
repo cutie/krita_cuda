@@ -1,54 +1,12 @@
 add_subdirectory( dtd )
 add_subdirectory( data )
-add_subdirectory( integration )
 # Install the application icons following the freedesktop icon theme spec
 add_subdirectory( "pics/branding/${BRANDING}" )
-
-if (ANDROID)
-    if (QT_MAJOR_VERSION STREQUAL "5")
-        set (QtAndroidExtras_INCLUDE_DIRS ${Qt5AndroidExtras_INCLUDE_DIRS})
-        include_directories (${QtAndroidExtras_INCLUDE_DIRS})
-    endif()
-endif()
 
 set(krita_SRCS main.cc)
 
 # Set the application icon on the application
-if (NOT APPLE)
-	file(GLOB ICON_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/*-apps-krita.png")
-else()
-    # XCode below 26 cannot work with .icon format
-    if(${XCODE_VERSION} VERSION_GREATER_EQUAL "26.0")
-        find_program(XCRUN_EXECUTABLE NAMES xcrun)
-        set(KRITA_ASSETS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/krita.icon")
-        cmake_path(SET ASSETS_PATH "${CMAKE_CURRENT_BINARY_DIR}/assets")
-
-        set(ASSETS_FILES "${ASSETS_PATH}/Assets.car" "${ASSETS_PATH}/krita.icns")
-        add_custom_command(
-          OUTPUT ${ASSETS_FILES}
-          COMMAND ${CMAKE_COMMAND} ARGS -E make_directory "${ASSETS_PATH}"
-          COMMAND ${XCRUN_EXECUTABLE} ARGS actool "${KRITA_ASSETS_ICON}"
-            --compile ${ASSETS_PATH}
-            --platform macosx --minimum-deployment-target ${MACOS_MINIMUM_VERSION}
-            --app-icon krita --output-partial-info-plist "${CMAKE_CURRENT_BINARY_DIR}/krita_icon.plist"
-            --output-format human-readable-text
-            --standalone-icon-behavior all
-          DEPENDS
-            "${KRITA_ASSETS_ICON}"
-          WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        )
-    else()
-        set(ICON_SRCS
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/16-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/32-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/48-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/128-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/256-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/512-apps-krita.png"
-             "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/1024-apps-krita.png"
-        )
-    endif() # XCode version
-endif()
+file(GLOB ICON_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/pics/branding/${BRANDING}/*-apps-krita.png")
 
 if (WIN32)
     # Private headers are needed for main.cc to enable WinTab support
@@ -77,12 +35,6 @@ if (WIN32)
             ${CMAKE_CURRENT_BINARY_DIR}/kritafile.ico
         DESTINATION ${CMAKE_INSTALL_PREFIX}/installer
     )
-elseif(APPLE)
-    if(${XCODE_VERSION} VERSION_GREATER_EQUAL "26.0")
-      set_source_files_properties(${ASSETS_FILES} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-    else()
-      ecm_add_app_icon(krita_SRCS OUTFILE_BASENAME krita ICONS ${ICON_SRCS})
-    endif()
 else()
     ecm_add_app_icon(krita_SRCS ICONS ${ICON_SRCS})
 endif()
@@ -100,12 +52,7 @@ ecm_install_icons(ICONS
     "${CMAKE_CURRENT_SOURCE_DIR}/pics/mimetypes/1024-mimetypes-application-x-krita.png"
     DESTINATION ${KDE_INSTALL_ICONDIR} THEME hicolor)
 
-# Android has a different splash screen.
-if(ANDROID)
-    set(krita_splash_qrc splash-android.qrc)
-else()
-    set(krita_splash_qrc splash.qrc)
-endif()
+set(krita_splash_qrc splash.qrc)
 
 # ==============================================================================
 # KRITA5.XMLGUI UPDATE
@@ -193,10 +140,7 @@ endif()
 
 qt_add_resources(krita_SRCS ${krita_QRCS})
 
-if (ANDROID AND QT_MAJOR_VERSION STREQUAL "5")
-    kis_add_library(krita SHARED ${krita_SRCS})
-    target_link_libraries(krita PRIVATE Qt5::AndroidExtras)
-elseif (WIN32)
+if (WIN32)
     # Build the main implementation into a DLL to be called by a stub EXE.
     kis_add_library(krita SHARED ${krita_SRCS})
     set_target_properties(krita PROPERTIES PREFIX "")
@@ -218,70 +162,20 @@ if(HAVE_KCRASH)
     target_link_libraries(krita PRIVATE KF${KF_MAJOR}::Crash)
 endif()
 
-if (APPLE)
-    set(KRITA_VERSION_NUMBER_STRING "${KRITA_STABLE_VERSION_MAJOR}.${KRITA_STABLE_VERSION_MINOR}.${KRITA_VERSION_RELEASE}")
-    set_target_properties(krita PROPERTIES INSTALL_RPATH "@loader_path/../../../../lib;@loader_path/../lib;
-        @loader_path/../Frameworks;@executable_path/../../../../lib;@executable_path/../lib;@executable_path/../Frameworks")
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.template)
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_GUI_IDENTIFIER "org.krita")
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_BUNDLE_NAME "Krita")
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_ICON_FILE "krita")
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_LONG_VERSION_STRING ${KRITA_VERSION_STRING})
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_SHORT_VERSION_STRING ${KRITA_VERSION_NUMBER_STRING})
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_BUNDLE_VERSION ${KRITA_VERSION_NUMBER_STRING})
-    set_target_properties(krita PROPERTIES MACOSX_BUNDLE_COPYRIGHT "GNU Public License, V2 or, at your option, any later version.")
-endif ()
+set(KRITAVERSION_SRCS kritaversion.cpp)
+add_executable(krita_version ${KRITAVERSION_SRCS})
+target_link_libraries(krita_version
+  PRIVATE
+      Qt${QT_MAJOR_VERSION}::Core
+      kritaversion
+)
 
-if (NOT ANDROID)
-  set(KRITAVERSION_SRCS kritaversion.cpp)
-  add_executable(krita_version ${KRITAVERSION_SRCS})
-  target_link_libraries(krita_version
-    PRIVATE
-        Qt${QT_MAJOR_VERSION}::Core
-        kritaversion
-  )
+install(TARGETS krita_version ${INSTALL_TARGETS_DEFAULT_ARGS})
 
-  if(APPLE)
-      set_target_properties(krita_version PROPERTIES INSTALL_RPATH "@loader_path/../Frameworks;@executable_path/../lib;@executable_path/../Frameworks")
-      set_property(TARGET krita_version PROPERTY MACOSX_BUNDLE OFF)
-  endif ()
-
-  install(TARGETS krita_version ${INSTALL_TARGETS_DEFAULT_ARGS})
-endif()
-
-
-if(APPLE)
-    set(KRITA_ASSET_KRZ_ICNS "krita-krz.icns" "krita-kra.icns")
-    add_custom_command(
-      OUTPUT ${KRITA_ASSET_KRZ_ICNS}
-      COMMAND ${CMAKE_COMMAND}
-      ARGS -E copy
-      "./pics/mimetypes/krz/krita-krz.icns"
-      "./pics/mimetypes/krita-kra.icns"
-      "${CMAKE_CURRENT_BINARY_DIR}"
-      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    set_source_files_properties(${KRITA_ASSET_KRZ_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-
-    # make krita depend on assets icons
-    if(${XCODE_VERSION} VERSION_GREATER_EQUAL "26.0")
-      target_sources(krita PRIVATE ${ASSETS_FILES})
-    endif()
-    target_sources(krita PRIVATE ${KRITA_ASSET_KRZ_ICNS})
-
-    install(TARGETS krita ${INSTALL_TARGETS_DEFAULT_ARGS} BUNDLE DESTINATION bin)
-else()
-    install(TARGETS krita ${INSTALL_TARGETS_DEFAULT_ARGS})
-endif()
+install(TARGETS krita ${INSTALL_TARGETS_DEFAULT_ARGS})
 install(FILES org.kde.krita.desktop DESTINATION ${KDE_INSTALL_APPDIR})
 
 set(actions_files krita.action kritamenu.action)
-if (ANDROID)
-    # In-app-purchase-related actions are only relevant on Android. They
-    # wouldn't show up in the menu anyway because the application doesn't
-    # instantiate them, but they'd still appear in the keyboard shortcuts.
-    list(APPEND actions_files kritamenu_android.action)
-endif()
 install(FILES ${actions_files} DESTINATION ${KDE_INSTALL_DATADIR}/krita/actions)
 
 install(FILES  org.kde.krita.appdata.xml DESTINATION ${KDE_INSTALL_METAINFODIR} )

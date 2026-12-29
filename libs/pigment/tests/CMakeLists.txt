@@ -34,6 +34,3 @@ kis_add_tests(
     LINK_LIBRARIES kritapigment kritatestsdk
     )
 
-
-macos_test_fixrpath(CCSGraph)
-

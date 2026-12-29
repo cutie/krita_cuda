@@ -154,10 +154,3 @@ krita_add_broken_unit_tests(
     kis_perspective_transform_worker_test.cpp
     LINK_LIBRARIES kritaimage kritatestsdk
     )
-
-if(APPLE)
-    set_property(TARGET kis_image_animation_interface_test PROPERTY MACOSX_BUNDLE ON)
-    set_property(TARGET kis_cage_transform_worker_test PROPERTY MACOSX_BUNDLE ON)
-
-    macos_test_fixrpath(KisRandomGenerator2DDemo)
-endif()

@@ -1,7 +1,4 @@
 add_subdirectory( version )
-if(APPLE)
-    add_subdirectory( macosutils )
-endif()
 add_subdirectory( global )
 add_subdirectory( koplugin )
 add_subdirectory( widgetutils )
@@ -18,7 +15,7 @@ add_subdirectory( image )
 # Optional CUDA GPU canvas (VRAM-resident painting + zero-copy display seam).
 # Builds without CUDA fall back to the stock CPU pipeline transparently.
 option(KRITA_ENABLE_CUDA_CANVAS "Build the CUDA GPU canvas library (libkritagpu)" ON)
-if (KRITA_ENABLE_CUDA_CANVAS AND NOT ANDROID AND NOT APPLE)
+if (KRITA_ENABLE_CUDA_CANVAS)
     if (NOT DEFINED CMAKE_CUDA_COMPILER AND NOT WIN32 AND EXISTS "/opt/cuda/bin/nvcc")
         set(CMAKE_CUDA_COMPILER "/opt/cuda/bin/nvcc")
     endif()

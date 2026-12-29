@@ -136,19 +136,6 @@ if (HAVE_DBUS)
    set (KRITA_WIDGET_UTILS_EXTRA_LIBS ${KRITA_WIDGET_UTILS_EXTRA_LIBS} Qt${QT_MAJOR_VERSION}::DBus)
 endif ()
 
-if (APPLE)
-    find_library(FOUNDATION_LIBRARY Foundation)
-    set(KRITA_WIDGET_UTILS_EXTRA_LIBS ${KRITA_WIDGET_UTILS_EXTRA_LIBS} ${FOUNDATION_LIBRARY})
-    target_include_directories(kritawidgetutils PRIVATE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../macosutils>
-    )
-    target_link_libraries(kritawidgetutils PRIVATE kritamacosutils)
-endif ()
-
-if (ANDROID)
-    target_link_libraries(kritawidgetutils PRIVATE Qt${QT_MAJOR_VERSION}::AndroidExtras)
-endif()
-
 target_link_libraries(kritawidgetutils
     PUBLIC
         Qt${QT_MAJOR_VERSION}::Widgets

@@ -74,10 +74,3 @@ krita_add_broken_unit_test( TestSvgText.cpp
     LINK_LIBRARIES kritaflake kritatestsdk
     )
 target_compile_definitions(TestSvgTextRoundTrip PRIVATE USE_ROUND_TRIP)
-
-if (APPLE)
-    set_property(TARGET TestKoMarkerCollection PROPERTY MACOSX_BUNDLE ON)
-    set_property(TARGET TestSvgParser PROPERTY MACOSX_BUNDLE ON)
-    set_property(TARGET TestSvgParserCloned PROPERTY MACOSX_BUNDLE ON)
-    set_property(TARGET TestSvgParserRoundTrip PROPERTY MACOSX_BUNDLE ON)
-endif()

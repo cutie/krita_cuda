@@ -2,10 +2,6 @@ cmake_minimum_required(VERSION 3.19.0 FATAL_ERROR)
 
 set(SUPPORTED_LANGUAGES CXX C)
 
-if (APPLE)
-    list (APPEND SUPPORTED_LANGUAGES OBJC OBJCXX)
-endif()
-
 project(krita LANGUAGES ${SUPPORTED_LANGUAGES})
 message(STATUS "Using CMake version: ${CMAKE_VERSION}")
 
@@ -83,43 +79,6 @@ if (POLICY CMP0167)
 endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-if (APPLE)
-    add_subdirectory(packaging/macos)
-
-    if(NOT CMAKE_GENERATOR MATCHES "Xcode")
-      execute_process(COMMAND
-        xcodebuild -version -sdk macosx ProductVersion
-        OUTPUT_VARIABLE XCODE_VERSION)
-    endif()
-    message(STATUS "XCode version: ${XCODE_VERSION}")
-    set(MACOSX_RPATH TRUE)
-    set(APPLE_SUPPRESS_X11_WARNING TRUE)
-    set(KDE_SKIP_RPATH_SETTINGS TRUE)
-    set(CMAKE_FIND_FRAMEWORK LAST)
-    set(CMAKE_MACOSX_RPATH 1)
-    set(BUILD_WITH_INSTALL_RPATH 1)
-    set(MACOS_GUI_TEST "GUI")
-    if (BUILD_WITH_QT6)
-        set(MACOS_MINIMUM_VERSION 12)
-    else()
-        set(MACOS_MINIMUM_VERSION 10.15)
-    endif()
-    add_definitions(-mmacosx-version-min=${MACOS_MINIMUM_VERSION} -Wno-macro-redefined -Wno-deprecated-register)
-    if (CMAKE_OSX_ARCHITECTURES)
-        message(STATUS "CMake OSX architectures: ${CMAKE_OSX_ARCHITECTURES}")
-    endif()
-
-endif()
-
-function(macos_test_fixrpath)
-    if (APPLE AND BUILD_TESTING)
-    foreach(TEST IN LISTS ARGN)
-        set_property(TARGET ${TEST}
-                     PROPERTY BUILD_RPATH "@loader_path/../../../../lib;@loader_path/../lib;@loader_path/../Frameworks;${CMAKE_INSTALL_PREFIX}/${KDE_INSTALL_LIBDIR}")
-    endforeach()
-    endif()
-endfunction()
 
 if (CMAKE_COMPILER_IS_GNUCXX AND NOT CMAKE_CXX_COMPILER_VERSION VERSION_LESS 4.9 AND NOT WIN32)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-suggest-override> -Wextra -Wno-class-memaccess)
@@ -299,18 +258,6 @@ add_feature_info("Dr. Mingw" USE_DRMINGW "Enable the Dr. Mingw crash handler")
             add_link_options(/GUARD:CF)
         endif (USE_CONTROL_FLOW_GUARD)
     endif (MINGW)
-elseif(ANDROID)
-    # Increase the stack size to match MinGW's. Prevents crashes with GMic.
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,stack-size=4194304")
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,stack-size=4194304")
-    set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,stack-size=4194304")
-
-    if (${CMAKE_ANDROID_NDK_VERSION} VERSION_GREATER_EQUAL "27.0.0"
-            AND (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64"))
-        message(STATUS "Enable 16K page alignment for Android NDK 27")
-        set(PAGE_ALIGN_16K_LINKER_FLAGS -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
-        add_link_options(${PAGE_ALIGN_16K_LINKER_FLAGS})
-    endif()
 endif ()
 
 option(HIDE_SAFE_ASSERTS "Don't show message box for \"safe\" asserts, just ignore them automatically and dump a message to the terminal." ON)
@@ -349,12 +296,6 @@ option(KRITA_ENABLE_PCH "Enable precompiled headers support" OFF)
 add_feature_info("Precompiled Headers" KRITA_ENABLE_PCH "precompiled headers make build process faster on some systems")
 
 option(USE_EXTERNAL_RAQM "Fetch Raqm dependency online instead of the embedded one" OFF)
-
-if(ANDROID)
-option(ANDROID_ENABLE_STDIO_FORWARDING "Enable forwarding of qDebug() and stdio messages to logcat" OFF)
-configure_file(config-android-stdio-forwarding.h.cmake ${CMAKE_CURRENT_BINARY_DIR}/config-android-stdio-forwarding.h)
-add_feature_info("Enable debug logging on Android" ANDROID_ENABLE_STDIO_FORWARDING "Enable forwarding of qDebug() and stdio messages to logcat")
-endif()
 
 set(ADDRESS_SANITIZER_ENABLED FALSE)
 if (ECM_ENABLE_SANITIZERS MATCHES address)
@@ -568,15 +509,6 @@ find_package(Qt${QT_MAJOR_VERSION} ${MIN_QT_VERSION}
         Concurrent
         Sql
 )
-
-if (ANDROID)
-    if (QT_MAJOR_VERSION STREQUAL "5")
-        find_package(Qt${QT_MAJOR_VERSION} ${MIN_QT_VERSION}
-            REQUIRED COMPONENTS
-            AndroidExtras
-        )
-    endif()
-endif()
 
 if (QT_MAJOR_VERSION STREQUAL "6")
     find_package(Qt${QT_MAJOR_VERSION} ${MIN_QT_VERSION}
@@ -888,10 +820,6 @@ set_package_properties(Qt${QT_MAJOR_VERSION}QuickWidgets PROPERTIES
         PURPOSE "Optionally used for the touch gui for Krita")
 
 if (Qt${QT_MAJOR_VERSION}QuickWidgets_FOUND)
-    # This is needed because Qt dependencies aren't added by ECM but by androideployqt,
-    # so it doesn't benefit from our patch in ECM.
-    list (APPEND ANDROID_EXTRA_LIBS $<TARGET_FILE:Qt${QT_MAJOR_VERSION}::QuickWidgets>)
-
     find_package(Qt${QT_MAJOR_VERSION}QuickControls2 ${MIN_QT_VERSION})
     set_package_properties(Qt${QT_MAJOR_VERSION}QuickControls2 PROPERTIES
             DESCRIPTION "QtQuickControls"
@@ -902,7 +830,7 @@ if (Qt${QT_MAJOR_VERSION}QuickWidgets_FOUND)
 endif()
 
 
-if (NOT WIN32 AND NOT APPLE AND NOT ANDROID AND NOT HAIKU)
+if (NOT WIN32 AND NOT HAIKU)
     if (QT_MAJOR_VERSION STREQUAL "5")
         find_package(Qt${QT_MAJOR_VERSION} ${MIN_QT_VERSION} REQUIRED X11Extras)
     endif()
@@ -1119,26 +1047,7 @@ if(WIN32)
 endif()
 
 # set custom krita plugin installdir
-if (ANDROID)
-    # use default ABI
-    if (NOT DEFINED ANDROID_ABI)
-        set (ANDROID_ABI arm64-v8a)
-    endif()
-    if (NOT DEFINED ANDROID_SDK_ROOT)
-        message (FATAL_ERROR "ANDROID_SDK_ROOT argument is not set")
-    endif()
-
-    set (KRITA_PLUGIN_INSTALL_DIR ${KDE_INSTALL_LIBDIR})
-    # set (KDE_INSTALL_DATADIR ${CMAKE_INSTALL_PREFIX}/assets)
-
-    # From ECM
-    # Because Qt changes library suffix (to include arch), this changes name of
-    # libraries that depend on Qt, but its Find file may not necessarily be
-    # adapted for this.
-    set(CMAKE_FIND_LIBRARY_SUFFIXES "_${CMAKE_ANDROID_ARCH_ABI}.so" ".so" ".a")
-else()
-    set (KRITA_PLUGIN_INSTALL_DIR ${KDE_INSTALL_LIBDIR}/kritaplugins)
-endif()
+set (KRITA_PLUGIN_INSTALL_DIR ${KDE_INSTALL_LIBDIR}/kritaplugins)
 
 
  ###########################
@@ -1147,18 +1056,7 @@ endif()
 ############################
 ###########################
 
-# FIXME: Still hardcoded
-if (ANDROID)
-    set (Boost_COMPILER clang)
-    find_package(unwindstack REQUIRED)
-endif()
-
 find_package(PNG REQUIRED "1.2.6")
-
-if (APPLE)
-    # this is not added correctly on OSX -- see https://forum.kde.org/viewtopic.php?f=139&t=101867&p=221242#p221242
-    include_directories(SYSTEM ${PNG_INCLUDE_DIR})
-endif()
 
 if (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     string(REGEX REPLACE "([0-9])\\.([0-9])(\\.[0-9])?" "\\1"
@@ -1522,45 +1420,6 @@ set_package_properties(Poppler PROPERTIES
     PURPOSE "Required by the Krita PDF filter.")
 
 ##
-## Test for libav on Android
-##
-if(ANDROID)
-    find_package(PkgConfig REQUIRED)
-    set_package_properties(PkgConfig PROPERTIES
-        DESCRIPTION "pkg-config"
-        URL "https://www.freedesktop.org/wiki/Software/pkg-config/"
-        TYPE REQUIRED
-        PURPOSE "Needed to find ffmpeg libraries on Android."
-    )
-
-    pkg_check_modules(LibAV REQUIRED IMPORTED_TARGET GLOBAL
-        libavcodec
-        libavfilter
-        libavformat
-        libavutil
-        libswscale
-    )
-    if(TARGET PkgConfig::LibAV)
-        add_library(LibAV ALIAS PkgConfig::LibAV)
-    endif()
-
-    # The PkgConfig and FeatureSummary modules don't play nice with each other
-    # on their own, so this has to be set manually for the summary to show up.
-    if(TARGET LibAV)
-        set_property(GLOBAL APPEND PROPERTY PACKAGES_FOUND LibAV)
-    else()
-        set_property(GLOBAL APPEND PROPERTY PACKAGES_NOT_FOUND LibAV)
-    endif()
-
-    set_package_properties(LibAV PROPERTIES
-        DESCRIPTION "FFmpeg libraries"
-        URL "https://ffmpeg.org/"
-        TYPE REQUIRED
-        PURPOSE "Needed to render animations and timelapses on Android."
-    )
-endif()
-
-##
 ## Test for quazip
 ##
 find_package(QUAZIP 0.6)
@@ -1617,9 +1476,6 @@ set_package_properties(HarfBuzz PROPERTIES
     TYPE REQUIRED
     PURPOSE "Needed for rendering text vector shapes."
 )
-if (HarfBuzz_FOUND)
-    list(APPEND ANDROID_EXTRA_LIBS ${HarfBuzz_LIBRARIES})
-endif()
 
 # Note: We now build a patched raqm from source with Krita.
 
@@ -1724,55 +1580,6 @@ foreach(tst ${KRITA_BROKEN_TESTS})
     message("    * ${tst}")
 endforeach()
 
-if(APPLE)
-    # fix macos test rpath
-    macos_test_fixrpath(${KRITA_TESTS_TARGET})
-endif()
-
 feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)
-
-if (ANDROID)
-  # ECM passes this to Qt, which was already capable of detecting it..
-  set (ANDROID_SDK_COMPILE_API "36")
-
-  # To assist stdcpp-path in deployment.json file
-  set(ANDROID_SYSROOT_PREFIX "${ANDROID_TOOLCHAIN_ROOT}/sysroot/usr" CACHE STRING "" FORCE)
-
-  # copied regex from ECM's toolchain
-  string(REGEX REPLACE "-(clang)?([0-9].[0-9])?$" "" ECM_ANDROID_STL_ARCH ${ANDROID_TOOLCHAIN_NAME})
-
-  if (NOT (CMAKE_CXX_STANDARD_LIBRARIES MATCHES "[^ ]*c\\+\\+[^ ]*\\.so"))
-
-    set (KRITA_ANDROID_STL_PATH "${ANDROID_TOOLCHAIN_ROOT}/sysroot/usr/lib/${ECM_ANDROID_STL_ARCH}/lib${ANDROID_STL}.so")
-    if (NOT EXISTS ${KRITA_ANDROID_STL_PATH})
-      message(FATAL_ERROR "STL does not exist at the right location, please use NDK r20+")
-    endif()
-
-    set (CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES} \"${KRITA_ANDROID_STL_PATH}\"" CACHE STRING "" FORCE)
-  endif()
-endif()
-
-if(DEFINED QTANDROID_EXPORTED_TARGET AND NOT TARGET "create-apk")
-    set (_CMAKE_ANDROID_DIR "${ECM_DIR}/../toolchain")
-    list(LENGTH QTANDROID_EXPORTED_TARGET targetsCount)
-    include(${_CMAKE_ANDROID_DIR}/ECMAndroidDeployQt.cmake)
-
-    math(EXPR last "${targetsCount}-1")
-    foreach(idx RANGE 0 ${last})
-        list(GET QTANDROID_EXPORTED_TARGET ${idx} exportedTarget)
-        list(GET ANDROID_APK_DIR ${idx} APK_DIR)
-        if(APK_DIR AND NOT EXISTS "${ANDROID_APK_DIR}/AndroidManifest.xml" AND IS_ABSOLUTE ANDROID_APK_DIR)
-            message(FATAL_ERROR "Cannot find ${APK_DIR}/AndroidManifest.xml according to ANDROID_APK_DIR. ${ANDROID_APK_DIR} ${exportedTarget}")
-        elseif(NOT APK_DIR)
-            get_filename_component(_qt5Core_install_prefix "${Qt5Core_DIR}/../../../" ABSOLUTE)
-            set(APK_DIR "${_qt5Core_install_prefix}/src/android/templates/")
-        endif()
-
-        ecm_androiddeployqt("${exportedTarget}" "${ECM_ADDITIONAL_FIND_ROOT_PATH}")
-        set_target_properties(create-apk-${exportedTarget} PROPERTIES ANDROID_APK_DIR "${APK_DIR}")
-    endforeach()
-elseif(ANDROID)
-    message(STATUS "You can export a target by specifying -DQTANDROID_EXPORTED_TARGET=<targetname> and -DANDROID_APK_DIR=<paths>")
-endif()
 
 ki18n_install(po)
