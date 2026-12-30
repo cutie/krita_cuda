@@ -40,6 +40,7 @@
 #include <kis_layer.h>
 #include <kis_node.h>
 #include <kis_paint_device.h>
+#include <kis_paint_device_frames_interface.h>
 #include <kis_paint_layer.h>
 #include <KisSpriteLayer.h>
 #include <kis_painter.h>
@@ -322,13 +323,21 @@ static QHash<const KisPaintDevice *, QVector<std::weak_ptr<GpuImageResidency>>> 
     return s_map;
 }
 
+static inline int backdropDeviceFrameId(const KisPaintDevice *dev)
+{
+    KisPaintDevice *d = const_cast<KisPaintDevice *>(dev);
+    return (d && d->framesInterface()) ? d->framesInterface()->currentFrameId() : -1;
+}
+
 struct BackdropLayerKey {
     const KisPaintDevice *dev = nullptr;
     int seqNo = 0;
+    int frameId = -1;
     int offX = 0;
     int offY = 0;
     const KisPaintDevice *tmDev = nullptr;
     int tmSeqNo = 0;
+    int tmFrameId = -1;
     int tmOffX = 0;
     int tmOffY = 0;
     int blendMode = 0;
@@ -337,8 +346,8 @@ struct BackdropLayerKey {
 
     bool operator==(const BackdropLayerKey &o) const
     {
-        return dev == o.dev && seqNo == o.seqNo && offX == o.offX && offY == o.offY &&
-               tmDev == o.tmDev && tmSeqNo == o.tmSeqNo && tmOffX == o.tmOffX && tmOffY == o.tmOffY &&
+        return dev == o.dev && seqNo == o.seqNo && frameId == o.frameId && offX == o.offX && offY == o.offY &&
+               tmDev == o.tmDev && tmSeqNo == o.tmSeqNo && tmFrameId == o.tmFrameId && tmOffX == o.tmOffX && tmOffY == o.tmOffY &&
                blendMode == o.blendMode && opacity == o.opacity && channelMask == o.channelMask;
     }
 };
@@ -2517,10 +2526,12 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
                 BackdropLayerKey k;
                 k.dev = bl.device.data();
                 k.seqNo = bl.device ? bl.device->sequenceNumber() : 0;
+                k.frameId = backdropDeviceFrameId(bl.device.data());
                 k.offX = bl.device ? bl.device->x() : 0;
                 k.offY = bl.device ? bl.device->y() : 0;
                 k.tmDev = bl.transMaskDev.data();
                 k.tmSeqNo = bl.transMaskDev ? bl.transMaskDev->sequenceNumber() : 0;
+                k.tmFrameId = backdropDeviceFrameId(bl.transMaskDev.data());
                 k.tmOffX = bl.transMaskDev ? bl.transMaskDev->x() : 0;
                 k.tmOffY = bl.transMaskDev ? bl.transMaskDev->y() : 0;
                 k.blendMode = int(bl.blendMode);
@@ -3464,10 +3475,12 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginTransformPrevi
                 BackdropLayerKey k;
                 k.dev = bl.device.data();
                 k.seqNo = bl.device ? bl.device->sequenceNumber() : 0;
+                k.frameId = backdropDeviceFrameId(bl.device.data());
                 k.offX = bl.device ? bl.device->x() : 0;
                 k.offY = bl.device ? bl.device->y() : 0;
                 k.tmDev = bl.transMaskDev.data();
                 k.tmSeqNo = bl.transMaskDev ? bl.transMaskDev->sequenceNumber() : 0;
+                k.tmFrameId = backdropDeviceFrameId(bl.transMaskDev.data());
                 k.tmOffX = bl.transMaskDev ? bl.transMaskDev->x() : 0;
                 k.tmOffY = bl.transMaskDev ? bl.transMaskDev->y() : 0;
                 k.blendMode = int(bl.blendMode);

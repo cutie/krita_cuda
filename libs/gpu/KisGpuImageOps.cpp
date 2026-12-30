@@ -22,6 +22,7 @@
 #include <kis_convolution_kernel.h>
 #include <kis_cubic_curve.h>
 #include <kis_paint_device.h>
+#include <kis_paint_device_frames_interface.h>
 #include <kis_random_accessor_ng.h>
 
 #include <algorithm>
@@ -260,11 +261,18 @@ uint8_t channelMaskFor(const QBitArray &flags, int cudaFmt)
     return m;
 }
 
+inline int deviceFrameId(KisPaintDevice *dev)
+{
+    return (dev && dev->framesInterface()) ? dev->framesInterface()->currentFrameId() : -1;
+}
+
 struct CachedTransformTex {
     cudaArray_t array = nullptr;
     cudaTextureObject_t texObj = 0;
     QRect bounds;
     int seqNo = -1;
+    int frameId = -1;
+    QPoint offset;
     const KoColorSpace *cs = nullptr;
     size_t bytes = 0;
     uint64_t lastUsed = 0;
@@ -353,7 +361,10 @@ public:
         drainPendingEvictionsLocked();
         const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
         auto it = m_entries.find(key);
-        if (it != m_entries.end() && it->seqNo == srcDevice->sequenceNumber() && it->cs == srcDevice->colorSpace()) {
+        if (it != m_entries.end() && it->seqNo == srcDevice->sequenceNumber() &&
+            it->frameId == deviceFrameId(srcDevice.data()) &&
+            it->offset == QPoint(srcDevice->x(), srcDevice->y()) &&
+            it->cs == srcDevice->colorSpace()) {
             *outBounds = it->bounds;
             return true;
         }
@@ -368,8 +379,11 @@ public:
         drainPendingEvictionsLocked();
         const quintptr key = reinterpret_cast<quintptr>(srcDevice.data());
         const int seq = srcDevice->sequenceNumber();
+        const int fid = deviceFrameId(srcDevice.data());
+        const QPoint off(srcDevice->x(), srcDevice->y());
         auto it = m_entries.find(key);
-        if (allowCache && it != m_entries.end() && it->seqNo == seq && it->bounds == srcBounds && it->cs == srcDevice->colorSpace()) {
+        if (allowCache && it != m_entries.end() && it->seqNo == seq && it->frameId == fid &&
+            it->offset == off && it->bounds == srcBounds && it->cs == srcDevice->colorSpace()) {
             it->lastUsed = ++m_clock;
             return it->texObj;
         }
@@ -451,6 +465,8 @@ public:
             e.texObj = texObj;
             e.bounds = srcBounds;
             e.seqNo = seq;
+            e.frameId = fid;
+            e.offset = off;
             e.cs = srcDevice->colorSpace();
             e.bytes = f4Bytes;
             e.lastUsed = ++m_clock;
@@ -2006,6 +2022,8 @@ struct FloodSourceCache {
     KisPaintDeviceWSP device;
     const KisPaintDevice *devicePtr = nullptr;
     int seqNo = -1;
+    int frameId = -1;
+    QPoint offset;
     QRect rect;
     const KoColorSpace *cs = nullptr;
     int pixelSize = 0;
@@ -2031,6 +2049,7 @@ struct FloodSourceCache {
     {
         KisPaintDeviceSP cached = device.toStrongRef();
         return cached && cached.data() == dev.data() && seqNo == dev->sequenceNumber() &&
+               frameId == deviceFrameId(dev.data()) && offset == QPoint(dev->x(), dev->y()) &&
                rect == rc && cs == dev->colorSpace();
     }
 
@@ -2138,6 +2157,8 @@ struct FloodSourceCache {
         device = dev;
         devicePtr = dev.data();
         seqNo = dev->sequenceNumber();
+        frameId = deviceFrameId(dev.data());
+        offset = QPoint(dev->x(), dev->y());
         rect = rc;
         cs = dev->colorSpace();
         pixelSize = ps;
@@ -2168,6 +2189,8 @@ struct FloodSourceCache {
         device = KisPaintDeviceWSP();
         devicePtr = nullptr;
         seqNo = -1;
+        frameId = -1;
+        offset = QPoint();
     }
 };
 

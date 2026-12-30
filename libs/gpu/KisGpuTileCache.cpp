@@ -15,6 +15,7 @@
 #include <KoColorModelStandardIds.h>
 #include <KoColorSpace.h>
 #include <kis_paint_device.h>
+#include <kis_paint_device_frames_interface.h>
 #include <kis_random_accessor_ng.h>
 
 #include <algorithm>
@@ -395,10 +396,18 @@ struct KisGpuLayerMirror::Private {
     KisGpuPixelFormat format = KisGpuPixelFormat::Unsupported;
     int bpp = 0;
     int syncedSeqNo = -1;
+    int syncedFrameId = -1;
+    int syncedOffX = 0;
+    int syncedOffY = 0;
     bool hasSyncedSeqNo = false;
     std::atomic<uint64_t> lastUsed{0};
     QHash<uint64_t, MacroTileRecord> tiles;
 };
+
+static inline int mirrorDeviceFrameId(KisPaintDevice *dev)
+{
+    return (dev && dev->framesInterface()) ? dev->framesInterface()->currentFrameId() : -1;
+}
 
 KisGpuLayerMirror::KisGpuLayerMirror(const KoColorSpace *colorSpace)
     : m_d(new Private)
@@ -553,6 +562,9 @@ bool KisGpuLayerMirror::ensureGpuValid(KisPaintDeviceSP dev, const QRect &rect, 
     }
     cudaStreamSynchronize(st);
     m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->syncedFrameId = mirrorDeviceFrameId(dev.data());
+    m_d->syncedOffX = dev->x();
+    m_d->syncedOffY = dev->y();
     m_d->hasSyncedSeqNo = true;
     return true;
 }
@@ -746,9 +758,16 @@ void KisGpuLayerMirror::syncSequenceNumber(KisPaintDeviceSP dev)
 {
     if (!dev) return;
     const int seq = dev->sequenceNumber();
-    if (!m_d->hasSyncedSeqNo || m_d->syncedSeqNo != seq) {
+    const int fid = mirrorDeviceFrameId(dev.data());
+    const int ox = dev->x();
+    const int oy = dev->y();
+    if (!m_d->hasSyncedSeqNo || m_d->syncedSeqNo != seq ||
+        m_d->syncedFrameId != fid || m_d->syncedOffX != ox || m_d->syncedOffY != oy) {
         invalidateAllFromCpu();
         m_d->syncedSeqNo = seq;
+        m_d->syncedFrameId = fid;
+        m_d->syncedOffX = ox;
+        m_d->syncedOffY = oy;
         m_d->hasSyncedSeqNo = true;
     }
 }
@@ -757,6 +776,9 @@ void KisGpuLayerMirror::recordSequenceNumber(KisPaintDeviceSP dev)
 {
     if (!dev) return;
     m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->syncedFrameId = mirrorDeviceFrameId(dev.data());
+    m_d->syncedOffX = dev->x();
+    m_d->syncedOffY = dev->y();
     m_d->hasSyncedSeqNo = true;
 }
 
@@ -854,6 +876,9 @@ bool KisGpuLayerMirror::flushToCpu(KisPaintDeviceSP dev, const QRect &rect, cuda
         for (int i = 0; i < dirty.size(); ++i) writeTileFn(i);
     }
     m_d->syncedSeqNo = dev->sequenceNumber();
+    m_d->syncedFrameId = mirrorDeviceFrameId(dev.data());
+    m_d->syncedOffX = dev->x();
+    m_d->syncedOffY = dev->y();
     m_d->hasSyncedSeqNo = true;
     return true;
 }
