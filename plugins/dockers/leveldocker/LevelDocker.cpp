@@ -574,6 +574,9 @@ void LevelDock::onNewPaintLevel()
 
     KisPaintLayerSP lvl = KisLevelCast::createPaintLevel(img, name.trimmed(), m_selectedFolder);
     if (!lvl) return;
+    // OpenToonz-native behavior: auto-expose the new Level at the current frame on the Xsheet
+    const int curFrame = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
+    KisLevelCast::exposeLevel(img, lvl, curFrame);
     m_selectedLevelUuid = lvl->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {
@@ -592,6 +595,9 @@ void LevelDock::onNewSymbolLevel()
 
     KisGroupLayerSP sym = KisLevelCast::createSymbolLevel(img, name.trimmed(), m_selectedFolder);
     if (!sym) return;
+    // OpenToonz-native behavior: auto-expose the new Symbol at the current frame on the Xsheet
+    const int curFrame = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
+    KisLevelCast::exposeLevel(img, sym, curFrame);
     m_selectedLevelUuid = sym->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {
