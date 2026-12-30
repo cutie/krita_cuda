@@ -88,6 +88,7 @@ private Q_SLOTS:
     void slotSaturation();
     void slotColor();
     void slotLuminosity();
+    void slotLuminosityToSaturation();
 
 private:
     void selectNeighbouringBlendMode(bool down);

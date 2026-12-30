@@ -177,6 +177,9 @@ void KisCompositeOpComboBox::connectBlendmodeActions(KisActionManager *manager)
 
     action = manager->createAction("Select Luminosity Blending Mode");
     connect(action, SIGNAL(triggered()), SLOT(slotLuminosity()));
+
+    action = manager->createAction("Select Luminosity to Saturation Blending Mode");
+    connect(action, SIGNAL(triggered()), SLOT(slotLuminosityToSaturation()));
 }
 
 void KisCompositeOpComboBox::validate(const KoColorSpace *cs) {
@@ -376,6 +379,11 @@ void KisCompositeOpComboBox::slotColor()
 void KisCompositeOpComboBox::slotLuminosity()
 {
     selectCompositeOp(KoCompositeOpRegistry::instance().getKoID(COMPOSITE_LUMINIZE));
+}
+
+void KisCompositeOpComboBox::slotLuminosityToSaturation()
+{
+    selectCompositeOp(KoCompositeOpRegistry::instance().getKoID(COMPOSITE_LUM_TO_SATURATION));
 }
 
 void KisCompositeOpComboBox::selectNeighbouringBlendMode(bool down)
