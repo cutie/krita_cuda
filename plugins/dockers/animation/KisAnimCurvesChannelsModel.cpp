@@ -8,6 +8,7 @@
 
 #include <QApplication>
 #include <QPalette>
+#include <QPointer>
 
 #include "KisAnimCurvesModel.h"
 #include "kis_dummies_facade_base.h"
@@ -28,7 +29,7 @@ struct NodeListItem
         : dummy(dummy)
     {}
 
-    KisNodeDummy *dummy;
+    QPointer<KisNodeDummy> dummy;
     QList<KisAnimationCurve*> curves;
 };
 
@@ -82,28 +83,44 @@ KisAnimCurvesChannelsModel::~KisAnimCurvesChannelsModel()
 void KisAnimCurvesChannelsModel::setDummiesFacade(KisDummiesFacadeBase *facade)
 {
     m_d->dummiesFacadeConnections.clear();
+    if (m_d->dummiesFacade != facade && !m_d->items.isEmpty()) {
+        beginResetModel();
+        for (NodeListItem *item : m_d->items) {
+            if (!item) continue;
+            for (KisAnimationCurve *curve : item->curves) {
+                m_d->curvesModel->removeCurve(curve);
+            }
+            if (item->dummy && !item->dummy->node().isNull()) {
+                item->dummy->node()->disconnect(this);
+            }
+        }
+        qDeleteAll(m_d->items);
+        m_d->items.clear();
+        endResetModel();
+    }
     m_d->dummiesFacade = facade;
-    m_d->dummiesFacadeConnections.addConnection(m_d->dummiesFacade, SIGNAL(sigBeginRemoveDummy(KisNodeDummy*)),
-                                                this, SLOT(slotNotifyDummyRemoved(KisNodeDummy*)));
+    if (m_d->dummiesFacade) {
+        m_d->dummiesFacadeConnections.addConnection(m_d->dummiesFacade, SIGNAL(sigBeginRemoveDummy(KisNodeDummy*)),
+                                                    this, SLOT(slotNotifyDummyRemoved(KisNodeDummy*)));
+    }
 }
 
 void KisAnimCurvesChannelsModel::selectedNodesChanged(const QList<KisNodeSP> &nodes)
 {
-    // Remove unselected nodes
+    // Remove unselected or destroyed-dummy nodes
     for (int i = m_d->items.count()-1; i >= 0; i--) {
         NodeListItem *item = m_d->items.at(i);
-        if (item && item->dummy) {
-            if (!nodes.contains(item->dummy->node())) {
-                beginRemoveRows(QModelIndex(), i, i);
-                m_d->items.removeAt(i);
-                endRemoveRows();
+        if (!item || !item->dummy || !nodes.contains(item->dummy->node())) {
+            beginRemoveRows(QModelIndex(), i, i);
+            m_d->items.removeAt(i);
+            endRemoveRows();
 
+            if (item) {
                 Q_FOREACH(KisAnimationCurve *curve, item->curves) {
                     m_d->curvesModel->removeCurve(curve);
-
                 }
 
-                if (!item->dummy->node().isNull()) {
+                if (item->dummy && !item->dummy->node().isNull()) {
                     item->dummy->node()->disconnect(this);
                 }
 
@@ -111,6 +128,8 @@ void KisAnimCurvesChannelsModel::selectedNodesChanged(const QList<KisNodeSP> &no
             }
         }
     }
+
+    if (!m_d->dummiesFacade) return;
 
     // Add newly selected nodes
     Q_FOREACH(KisNodeSP node, nodes) {
@@ -142,6 +161,7 @@ void KisAnimCurvesChannelsModel::reset(const QModelIndex &index)
 
     if (indexIsNode) {
         NodeListItem *item = m_d->itemForRow(index.row());
+        if (!item || !item->dummy) return;
 
         KisNodeSP node = item->dummy->node();
         if (!node || !node->image())
@@ -159,6 +179,7 @@ void KisAnimCurvesChannelsModel::reset(const QModelIndex &index)
 
     } else {
         NodeListItem *item = m_d->itemForRow(parentRow);
+        if (!item || !item->dummy) return;
 
         KisAnimationCurve* curve = item->curves.at(index.row());
 
@@ -197,9 +218,9 @@ void KisAnimCurvesChannelsModel::slotNotifyDummyRemoved(KisNodeDummy *dummy)
     KisNodeList newSelectedNodes;
 
     Q_FOREACH (NodeListItem *item, m_d->items) {
-        if (item->dummy == dummy) {
+        if (!item || !item->dummy || item->dummy == dummy) {
             shouldChangeSelection = true;
-            break;
+            continue;
         }
 
         newSelectedNodes << item->dummy->node();
@@ -271,7 +292,7 @@ QVariant KisAnimCurvesChannelsModel::data(const QModelIndex &index, int role) co
     switch (role) {
     case Qt::DisplayRole: {
         if (indexIsNode) {
-            return item->dummy->node()->name();
+            return (item && item->dummy && item->dummy->node()) ? item->dummy->node()->name() : QString();
         } else {
             KisKeyframeChannel *channel = item->curves.at(index.row())->channel();
             return channel->name();
@@ -310,7 +331,7 @@ QVariant KisAnimCurvesChannelsModel::data(const QModelIndex &index, int role) co
 
         KisNodeViewColorScheme nodeColorScheme;
         const QColor backgroundColor = qApp->palette().color(QPalette::Button);
-        const int colorLabelIndex = item->dummy->node()->colorLabelIndex();
+        const int colorLabelIndex = (item && item->dummy && item->dummy->node()) ? item->dummy->node()->colorLabelIndex() : 0;
         const QColor nodeColor = nodeColorScheme.colorFromLabelIndex(colorLabelIndex);
         return colorLabelIndex > 0 ? KisPaintingTweaks::blendColors(nodeColor, backgroundColor, 0.3) : backgroundColor;
     }
