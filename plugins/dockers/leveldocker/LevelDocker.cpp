@@ -451,17 +451,8 @@ void LevelDock::refreshAll()
 
 void LevelDock::refreshBanner()
 {
-    KisImageSP img = image();
-    auto *ctrl = KisLevelViewController::instance();
-    if (img && ctrl->isInLevelView(img)) {
-        KisNodeSP lvl = ctrl->activeLevel(img);
-        const int t = img->animationInterface()->currentUITime();
-        const QString lbl = lvl ? KisLevelCast::drawingLabel(img, lvl, t) : QString();
-        m_bannerLabel->setText(i18n("LEVEL VIEW: %1 · %2", lvl ? lvl->name() : QString(), lbl));
-        m_bannerWidget->show();
-    } else {
-        m_bannerWidget->hide();
-    }
+    // Level View / Sub-Xsheet banner now floats directly over the canvas (AnimToolsPlugin)
+    m_bannerWidget->hide();
 }
 
 void LevelDock::refreshFolders()

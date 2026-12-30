@@ -6,15 +6,22 @@
 #include "AnimShiftTrace.h"
 #include "AnimTimelineRuler.h"
 
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
 #include <QTimer>
+#include <klocalizedstring.h>
 #include <kpluginfactory.h>
 
 #include <KisLevelCast.h>
 #include <KisSpriteLayer.h>
+#include <KisView.h>
 #include <KisViewManager.h>
 #include <KisXsheetTimingOps.h>
 #include <kis_action.h>
 #include <kis_action_manager.h>
+#include <kis_canvas2.h>
 #include <kis_image.h>
 #include <kis_image_animation_interface.h>
 #include <kis_keyframe_channel.h>
@@ -79,6 +86,9 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     bind(QStringLiteral("anim_exit_level_view"), &AnimToolsPlugin::slotExitLevelView);
     bind(QStringLiteral("anim_toggle_level_view"), &AnimToolsPlugin::slotToggleLevelView);
 
+    connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
+            this, [this](bool, KisNodeSP, int) { refreshLevelViewBanner(); });
+
     for (int i = 1; i <= 9; ++i) {
         KisAction *a = createAction(QStringLiteral("anim_go_to_keyframe_%1").arg(i));
         connect(a, &KisAction::triggered, this, [this, i]() { jumpToKeyframeIndex(i); });
@@ -98,6 +108,12 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
 
 AnimToolsPlugin::~AnimToolsPlugin()
 {
+    if (m_bannerCanvasWidget) {
+        m_bannerCanvasWidget->removeEventFilter(this);
+    }
+    if (m_levelBanner) {
+        delete m_levelBanner.data();
+    }
     if (m_ruler) {
         delete m_ruler.data();
     }
@@ -136,6 +152,7 @@ void AnimToolsPlugin::slotViewChanged()
     if (m_shiftTrace) {
         m_shiftTrace->refreshHud();
     }
+    refreshLevelViewBanner();
 }
 
 void AnimToolsPlugin::slotActiveNodeChanged(KisNodeSP node)
@@ -426,6 +443,78 @@ void AnimToolsPlugin::slotToggleLevelView()
             ctrl->enterLevelView(viewManager(), set, qMax(0, d));
         }
     }
+}
+
+bool AnimToolsPlugin::eventFilter(QObject *obj, QEvent *ev)
+{
+    if (obj == m_bannerCanvasWidget.data() && ev->type() == QEvent::Resize) {
+        positionLevelViewBanner();
+    }
+    return KisActionPlugin::eventFilter(obj, ev);
+}
+
+void AnimToolsPlugin::positionLevelViewBanner()
+{
+    if (!m_levelBanner || !m_bannerCanvasWidget) return;
+    m_levelBanner->adjustSize();
+    const int x = qMax(8, (m_bannerCanvasWidget->width() - m_levelBanner->width()) / 2);
+    m_levelBanner->move(x, 12);
+    m_levelBanner->raise();
+}
+
+void AnimToolsPlugin::refreshLevelViewBanner()
+{
+    KisImageSP img = viewManager() ? KisImageSP(viewManager()->image()) : KisImageSP();
+    KisCanvas2 *canvas = viewManager() ? viewManager()->canvasBase() : nullptr;
+    QWidget *cw = canvas ? canvas->canvasWidget() : nullptr;
+    auto *ctrl = KisLevelViewController::instance();
+
+    if (!img || !cw || !ctrl->isInLevelView(img)) {
+        if (m_levelBanner) m_levelBanner->hide();
+        return;
+    }
+
+    if (m_bannerCanvasWidget != cw) {
+        if (m_bannerCanvasWidget) m_bannerCanvasWidget->removeEventFilter(this);
+        m_bannerCanvasWidget = cw;
+        m_bannerCanvasWidget->installEventFilter(this);
+    }
+
+    if (!m_levelBanner) {
+        m_levelBanner = new QWidget(cw);
+        auto *lay = new QHBoxLayout(m_levelBanner);
+        lay->setContentsMargins(12, 6, 8, 6);
+        lay->setSpacing(10);
+        m_levelBannerLabel = new QLabel(m_levelBanner);
+        m_levelBackBtn = new QPushButton(i18n("Back to Scene (Shift+Esc)"), m_levelBanner);
+        m_levelBackBtn->setCursor(Qt::PointingHandCursor);
+        m_levelBackBtn->setStyleSheet(QStringLiteral(
+            "QPushButton { background: rgba(255,255,255,35); color: #ffffff; border: 1px solid rgba(255,255,255,95);"
+            " border-radius: 4px; padding: 3px 10px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(255,255,255,65); }"));
+        connect(m_levelBackBtn, &QPushButton::clicked, this, &AnimToolsPlugin::slotExitLevelView);
+        lay->addWidget(m_levelBannerLabel);
+        lay->addWidget(m_levelBackBtn);
+    } else if (m_levelBanner->parentWidget() != cw) {
+        m_levelBanner->setParent(cw);
+    }
+
+    KisNodeSP lvl = ctrl->activeLevel(img);
+    const bool isSub = lvl && KisLevelCast::isSymbolLevel(lvl.data());
+    const int t = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
+    const QString lbl = lvl ? KisLevelCast::drawingLabel(img, lvl, t) : QString();
+
+    m_levelBanner->setStyleSheet(isSub
+        ? QStringLiteral("QWidget { background: rgba(78, 40, 112, 232); border: 2px solid rgb(202, 138, 248); border-radius: 7px; }")
+        : QStringLiteral("QWidget { background: rgba(26, 78, 118, 232); border: 2px solid rgb(108, 198, 255); border-radius: 7px; }"));
+    m_levelBannerLabel->setStyleSheet(QStringLiteral(
+        "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
+    m_levelBannerLabel->setText(isSub
+        ? i18n("SUB-XSHEET: %1  ·  %2", lvl ? lvl->name() : QString(), lbl)
+        : i18n("LEVEL VIEW: %1  ·  %2", lvl ? lvl->name() : QString(), lbl));
+
+    positionLevelViewBanner();
+    m_levelBanner->show();
 }
 
 #include "AnimToolsPlugin.moc"

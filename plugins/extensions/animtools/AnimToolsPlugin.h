@@ -15,6 +15,9 @@
 class AnimScrubber;
 class AnimShiftTrace;
 class AnimTimelineRuler;
+class QLabel;
+class QPushButton;
+class QWidget;
 
 class AnimToolsPlugin : public KisActionPlugin
 {
@@ -57,8 +60,11 @@ private Q_SLOTS:
 
     void slotExitLevelView();
     void slotToggleLevelView();
+    void refreshLevelViewBanner();
 
 private:
+    bool eventFilter(QObject *obj, QEvent *ev) override;
+    void positionLevelViewBanner();
     AnimTimelineRuler *ensureRuler();
     void jumpToKeyframeIndex(int oneBasedIndex);
     void applyFrameLockState(KisNodeSP node);
@@ -67,6 +73,10 @@ private:
     AnimScrubber *m_scrubber = nullptr;
     AnimShiftTrace *m_shiftTrace = nullptr;
     QPointer<AnimTimelineRuler> m_ruler;
+    QPointer<QWidget> m_levelBanner;
+    QPointer<QLabel> m_levelBannerLabel;
+    QPointer<QPushButton> m_levelBackBtn;
+    QPointer<QWidget> m_bannerCanvasWidget;
 
     QSet<QUuid> m_lockedLayers;
     bool m_hasSavedClipRange = false;
