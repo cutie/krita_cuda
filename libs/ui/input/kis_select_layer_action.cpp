@@ -7,14 +7,19 @@
 #include "kis_select_layer_action.h"
 
 #include <kis_debug.h>
+#include <QElapsedTimer>
 #include <QMouseEvent>
 #include <QApplication>
 #include <QMenu>
+#include <QTimer>
 
 #include <klocalizedstring.h>
 
+#include <KisLevelCast.h>
+#include <KisSpriteLayer.h>
 #include <kis_canvas2.h>
 #include <kis_image.h>
+#include <kis_image_animation_interface.h>
 #include <KisViewManager.h>
 #include <kis_node_manager.h>
 #include <kis_cursor.h>
@@ -30,6 +35,9 @@ class KisSelectLayerAction::Private
 public:
     KisSelectLayerAction *q {nullptr};
     int shortcut {makeShortcut(LayerSelectionMode_TopLayer, SelectionOverrideMode_Replace)};
+    QElapsedTimer lastPressTimer;
+    QPoint lastPressWidgetPos;
+    KisNodeWSP lastPressNode;
 
     Private(KisSelectLayerAction *q)
         : q(q)
@@ -165,9 +173,12 @@ void KisSelectLayerAction::begin(int shortcut, QEvent *event)
 void KisSelectLayerAction::inputEvent(QEvent *event)
 {
     // Event not recognized
-    if (!event || (event->type() != QEvent::MouseMove && event->type() != QEvent::TabletMove &&
-                   event->type() != QTouchEvent::TouchUpdate && event->type() != QEvent::MouseButtonPress &&
-                   event->type() != QEvent::TabletPress && event->type() != QTouchEvent::TouchBegin)) {
+    const bool isPress = event && (event->type() == QEvent::MouseButtonPress ||
+                                   event->type() == QEvent::MouseButtonDblClick ||
+                                   event->type() == QEvent::TabletPress ||
+                                   event->type() == QTouchEvent::TouchBegin);
+    if (!event || (!isPress && event->type() != QEvent::MouseMove &&
+                   event->type() != QEvent::TabletMove && event->type() != QTouchEvent::TouchUpdate)) {
         return;
     }
 
@@ -280,4 +291,40 @@ void KisSelectLayerAction::inputEvent(QEvent *event)
 
     // Now select the nodes
     d->selectNodes(nodesToSelect, selectionOverrideMode, true);
+
+    // R + double-click on a Sub-Xsheet column: step right into it!
+    if (isPress && layerSelectionMode == LayerSelectionMode_TopLayer && nodesToSelect.size() == 1) {
+        KisNodeSP hit = nodesToSelect.first();
+        const QPoint wpos = eventPos(event);
+        const bool isDbl =
+            (event->type() == QEvent::MouseButtonDblClick) ||
+            (d->lastPressTimer.isValid() &&
+             d->lastPressTimer.elapsed() <= qMax(450, QApplication::doubleClickInterval()) &&
+             (wpos - d->lastPressWidgetPos).manhattanLength() <= 24 &&
+             d->lastPressNode.isValid() && d->lastPressNode.data() == hit.data());
+
+        if (isDbl) {
+            d->lastPressTimer.invalidate();
+            d->lastPressNode = KisNodeWSP();
+            if (auto *sp = qobject_cast<KisSpriteLayer *>(hit.data())) {
+                if (sp->isSymbolGroup()) {
+                    if (KisNodeSP set = sp->drawingSet()) {
+                        KisViewManager *vm = inputManager()->canvas()->viewManager();
+                        const int curTime = (img && img->animationInterface())
+                            ? img->animationInterface()->currentTime() : 0;
+                        const int drw = sp->drawingAt(curTime);
+                        QTimer::singleShot(0, vm, [vm, set, drw]() {
+                            if (vm) {
+                                KisLevelViewController::instance()->enterLevelView(vm, set, drw >= 0 ? drw : 0);
+                            }
+                        });
+                    }
+                }
+            }
+        } else {
+            d->lastPressTimer.start();
+            d->lastPressWidgetPos = wpos;
+            d->lastPressNode = hit;
+        }
+    }
 }
