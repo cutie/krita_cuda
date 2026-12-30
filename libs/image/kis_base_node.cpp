@@ -321,7 +321,7 @@ bool KisBaseNode::isEditable(bool checkVisibility) const
     if (editable) {
         KisBaseNodeSP parentNode = parentCallback();
         if (parentNode && parentNode != this) {
-            editable = parentNode->isEditable(checkVisibility);
+            editable = parentNode->isEditable(checkVisibility && !isIsolatedRoot());
         }
     }
     return editable;

@@ -41,6 +41,7 @@
 #include <kis_node.h>
 #include <kis_paint_device.h>
 #include <kis_paint_layer.h>
+#include <KisSpriteLayer.h>
 #include <kis_painter.h>
 #include <kis_psd_layer_style.h>
 #include <kis_projection_leaf.h>
@@ -586,7 +587,7 @@ public:
             }
             if (layer == startNode) {
                 KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(layer);
-                if (!pl || tm || (pl->isAnimated() && pl->onionSkinEnabled())) {
+                if (!pl || qobject_cast<KisSpriteLayer *>(layer) || tm || (pl->isAnimated() && pl->onionSkinEnabled())) {
                     return false;
                 }
             }
@@ -2053,7 +2054,7 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
         return false;
     }
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones()) {
+    if (!paintLayer || qobject_cast<KisSpriteLayer *>(targetNode.data()) || !paintLayer->visible() || paintLayer->hasClones()) {
         return false;
     }
     if (*paintLayer->colorSpace() != *image->colorSpace()) {
@@ -2423,6 +2424,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
 
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
     if (!paintLayer) return reject("not_paint_layer");
+    if (qobject_cast<KisSpriteLayer *>(targetNode.data())) return reject("sprite_layer");
     if (!paintLayer->visible()) return reject("layer_hidden");
     if (paintLayer->hasClones()) return reject("layer_has_clones");
     const bool activeLayerStyle = (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled());
@@ -3338,7 +3340,7 @@ bool KisGpuStrokeSession::canAccelerateTransform(KisImageSP image, KisNodeSP tar
     }
     if (image->wrapAroundModePermitted()) return false;
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones()) return false;
+    if (!paintLayer || qobject_cast<KisSpriteLayer *>(targetNode.data()) || !paintLayer->visible() || paintLayer->hasClones()) return false;
     if (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled()) return false;
     const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
     if (image->isolationRootNode() && !isolatedSelf) return false;
@@ -3375,7 +3377,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginTransformPrevi
         return nullptr;
     }
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
-    if (!paintLayer || !paintLayer->visible() || paintLayer->hasClones()) return nullptr;
+    if (!paintLayer || qobject_cast<KisSpriteLayer *>(targetNode.data()) || !paintLayer->visible() || paintLayer->hasClones()) return nullptr;
     if (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled()) return nullptr;
     const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
     if (image->isolationRootNode() && !isolatedSelf) return nullptr;

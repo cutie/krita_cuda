@@ -11,6 +11,7 @@
 
 #include "kis_node.h"
 #include "kis_node_model.h"
+#include "KisLevelCast.h"
 #include "kis_node_manager.h"
 #include "kis_signal_compressor.h"
 #include "kis_signal_auto_connection.h"
@@ -32,6 +33,7 @@ struct KisNodeFilterProxyModel::Private
     boost::optional<QString> activeTextFilter;
     KisSignalCompressor activeNodeCompressor;
     bool isUpdatingFilter = false;
+    bool hideLevelsGroup = true;
     KisSignalAutoConnectionsStore modelConnections;
 
     bool checkIndexAllowedRecursively(QModelIndex srcIndex);
@@ -107,10 +109,25 @@ bool KisNodeFilterProxyModel::filterAcceptsRow(int source_row, const QModelIndex
     if (!index.isValid()) return false;
 
     KisNodeSP node = m_d->nodeModel->nodeFromIndex(index);
+    if (m_d->hideLevelsGroup && node && KisLevelCast::isLevelsRoot(node.data())) {
+        return false;
+    }
 
     return !node ||
         (m_d->acceptedColorLabels.isEmpty() && !m_d->activeTextFilter) ||
         m_d->checkIndexAllowedRecursively(index);
+}
+
+void KisNodeFilterProxyModel::setHideLevelsGroup(bool hide)
+{
+    if (m_d->hideLevelsGroup == hide) return;
+    m_d->hideLevelsGroup = hide;
+    invalidateFilter();
+}
+
+bool KisNodeFilterProxyModel::hideLevelsGroup() const
+{
+    return m_d->hideLevelsGroup;
 }
 
 KisNodeSP KisNodeFilterProxyModel::nodeFromIndex(const QModelIndex &index) const

@@ -31,6 +31,8 @@ public:
     bool filterAcceptsRow(int source_row, const QModelIndex &source_parent) const override;
     void setAcceptedLabels(const QSet<int> &value);
     void setTextFilter(const QString &text);
+    void setHideLevelsGroup(bool hide);
+    bool hideLevelsGroup() const;
 
     KisNodeSP nodeFromIndex(const QModelIndex &index) const;
     QModelIndex indexFromNode(KisNodeSP node) const;

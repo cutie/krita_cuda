@@ -32,6 +32,7 @@
 #include <kis_mask.h>
 #include <kis_meta_data_backend_registry.h>
 #include <kis_meta_data_store.h>
+#include <KisSpriteLayer.h>
 #include <kis_paint_layer.h>
 #include <kis_pixel_selection.h>
 #include <kis_selection.h>
@@ -120,7 +121,13 @@ bool KisKraSaveVisitor::visit(KisExternalLayer * layer)
 
 bool KisKraSaveVisitor::visit(KisPaintLayer *layer)
 {
-    if (!savePaintDevice(layer->paintDevice(), getLocation(layer))) {
+    KisPaintDeviceSP devToSave = layer->paintDevice();
+    if (KisSpriteLayer *sprite = dynamic_cast<KisSpriteLayer *>(layer)) {
+        if (KisPaintDeviceSP materialized = sprite->materializeForSave()) {
+            devToSave = materialized;
+        }
+    }
+    if (!savePaintDevice(devToSave, getLocation(layer))) {
         m_errorMessages << i18n("Failed to save the pixel data for layer %1.", layer->name());
         return false;
     }

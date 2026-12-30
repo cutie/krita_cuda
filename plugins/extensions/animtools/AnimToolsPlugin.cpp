@@ -3,12 +3,14 @@
  */
 #include "AnimToolsPlugin.h"
 #include "AnimScrubber.h"
+#include "AnimShiftTrace.h"
 #include "AnimTimelineRuler.h"
 
 #include <QTimer>
 #include <kpluginfactory.h>
 
 #include <KisViewManager.h>
+#include <KisXsheetTimingOps.h>
 #include <kis_action.h>
 #include <kis_action_manager.h>
 #include <kis_image.h>
@@ -26,6 +28,7 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     : KisActionPlugin(parent)
 {
     m_scrubber = new AnimScrubber(viewManager(), this);
+    m_shiftTrace = new AnimShiftTrace(viewManager(), this);
     ensureRuler();
 
     // Core hold-key actions (connect triggered AND handle in AnimScrubber::eventFilter)
@@ -57,6 +60,19 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     bind(QStringLiteral("anim_toggle_timeline_ruler"), &AnimToolsPlugin::slotToggleRuler);
     bind(QStringLiteral("anim_scrub_step_back"), &AnimToolsPlugin::slotStepBack);
     bind(QStringLiteral("anim_scrub_step_forward"), &AnimToolsPlugin::slotStepForward);
+
+    bind(QStringLiteral("anim_shift_trace_toggle"), &AnimToolsPlugin::slotShiftTraceToggle);
+    bind(QStringLiteral("anim_shift_trace_edit"), &AnimToolsPlugin::slotShiftTraceEdit);
+    bind(QStringLiteral("anim_shift_trace_reset"), &AnimToolsPlugin::slotShiftTraceReset);
+    bind(QStringLiteral("anim_shift_trace_flip_prev"), &AnimToolsPlugin::slotShiftTraceFlipPrev);
+    bind(QStringLiteral("anim_shift_trace_flip_next"), &AnimToolsPlugin::slotShiftTraceFlipNext);
+
+    connect(createAction(QStringLiteral("anim_xsheet_step_1")), &KisAction::triggered, this, [this]() { slotXsheetStep(1); });
+    connect(createAction(QStringLiteral("anim_xsheet_step_2")), &KisAction::triggered, this, [this]() { slotXsheetStep(2); });
+    connect(createAction(QStringLiteral("anim_xsheet_step_3")), &KisAction::triggered, this, [this]() { slotXsheetStep(3); });
+    bind(QStringLiteral("anim_xsheet_reverse"), &AnimToolsPlugin::slotXsheetReverse);
+    bind(QStringLiteral("anim_xsheet_swing"), &AnimToolsPlugin::slotXsheetSwing);
+    bind(QStringLiteral("anim_xsheet_cycle"), &AnimToolsPlugin::slotXsheetCycle);
 
     for (int i = 1; i <= 9; ++i) {
         KisAction *a = createAction(QStringLiteral("anim_go_to_keyframe_%1").arg(i));
@@ -112,6 +128,9 @@ void AnimToolsPlugin::slotViewChanged()
         m_ruler->attachToImage(nullptr);
     }
     applyFrameLockState(viewManager()->activeNode());
+    if (m_shiftTrace) {
+        m_shiftTrace->refreshHud();
+    }
 }
 
 void AnimToolsPlugin::slotActiveNodeChanged(KisNodeSP node)
@@ -304,6 +323,78 @@ void AnimToolsPlugin::jumpToKeyframeIndex(int oneBasedIndex)
     if (oneBasedIndex >= 1 && oneBasedIndex <= keys.size()) {
         m_scrubber->seekToFrame(keys[oneBasedIndex - 1]);
     }
+}
+
+void AnimToolsPlugin::slotShiftTraceToggle()
+{
+    if (m_shiftTrace) m_shiftTrace->toggleEnabled();
+}
+
+void AnimToolsPlugin::slotShiftTraceEdit()
+{
+    if (m_shiftTrace) m_shiftTrace->toggleEditMode();
+}
+
+void AnimToolsPlugin::slotShiftTraceReset()
+{
+    if (m_shiftTrace) m_shiftTrace->resetAll();
+}
+
+void AnimToolsPlugin::slotShiftTraceFlipPrev()
+{
+    if (m_shiftTrace) m_shiftTrace->toggleFlipPrev();
+}
+
+void AnimToolsPlugin::slotShiftTraceFlipNext()
+{
+    if (m_shiftTrace) m_shiftTrace->toggleFlipNext();
+}
+
+bool AnimToolsPlugin::activeClipRange(int &outStart, int &outEnd) const
+{
+    if (!viewManager() || !viewManager()->image()) return false;
+    AnimScrubber::playbackSpan(viewManager()->image().data(), outStart, outEnd);
+    return outEnd >= outStart;
+}
+
+void AnimToolsPlugin::slotXsheetStep(int step)
+{
+    int s = 0, e = 0;
+    if (!activeClipRange(s, e)) return;
+    KisNodeSP node = viewManager()->activeNode();
+    if (!node || m_lockedLayers.contains(node->uuid())) return;
+    KisXsheetTimingOps::runReframeOnStep(viewManager()->image(), node, s, e, step);
+    if (m_ruler) m_ruler->refreshNow();
+}
+
+void AnimToolsPlugin::slotXsheetReverse()
+{
+    int s = 0, e = 0;
+    if (!activeClipRange(s, e)) return;
+    KisNodeSP node = viewManager()->activeNode();
+    if (!node || m_lockedLayers.contains(node->uuid())) return;
+    KisXsheetTimingOps::runReverseFrames(viewManager()->image(), node, s, e);
+    if (m_ruler) m_ruler->refreshNow();
+}
+
+void AnimToolsPlugin::slotXsheetSwing()
+{
+    int s = 0, e = 0;
+    if (!activeClipRange(s, e)) return;
+    KisNodeSP node = viewManager()->activeNode();
+    if (!node || m_lockedLayers.contains(node->uuid())) return;
+    KisXsheetTimingOps::runSwingFrames(viewManager()->image(), node, s, e);
+    if (m_ruler) m_ruler->refreshNow();
+}
+
+void AnimToolsPlugin::slotXsheetCycle()
+{
+    int s = 0, e = 0;
+    if (!activeClipRange(s, e)) return;
+    KisNodeSP node = viewManager()->activeNode();
+    if (!node || m_lockedLayers.contains(node->uuid())) return;
+    KisXsheetTimingOps::runCycleFrames(viewManager()->image(), node, s, e, 1);
+    if (m_ruler) m_ruler->refreshNow();
 }
 
 #include "AnimToolsPlugin.moc"

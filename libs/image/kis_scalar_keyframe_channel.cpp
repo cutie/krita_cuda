@@ -44,11 +44,14 @@ KisKeyframeSP KisScalarKeyframe::duplicate(KisKeyframeChannel *newChannel)
         scalarKey->setInterpolationMode(m_interpolationMode);
         scalarKey->setTangentsMode(m_tangentsMode);
         scalarKey->setInterpolationTangents(leftTangent(), rightTangent());
+        scalarKey->setStep(m_step);
         return scalarKey;
     } else {
-        return toQShared(new KisScalarKeyframe(value(), interpolationMode(), tangentsMode(),
+        KisScalarKeyframeSP scalarKey = toQShared(new KisScalarKeyframe(value(), interpolationMode(), tangentsMode(),
                                                leftTangent(), rightTangent(),
                                                m_channelLimits.toStrongRef()));
+        scalarKey->setStep(m_step);
+        return scalarKey;
     }
 }
 
@@ -126,6 +129,32 @@ QPointF KisScalarKeyframe::leftTangent() const
 QPointF KisScalarKeyframe::rightTangent() const
 {
     return m_rightTangent;
+}
+
+void KisScalarKeyframe::setStep(int step, KUndo2Command *parentUndoCmd)
+{
+    const int clamped = qMax(1, step);
+    if (parentUndoCmd) {
+        struct StepCmd : public KUndo2Command {
+            KisScalarKeyframe *key;
+            int from;
+            int to;
+            StepCmd(KisScalarKeyframe *k, int next, KUndo2Command *parent)
+                : KUndo2Command(parent), key(k), from(k->m_step), to(next) {}
+            void redo() override { key->m_step = to; Q_EMIT key->sigChanged(key); }
+            void undo() override { key->m_step = from; Q_EMIT key->sigChanged(key); }
+        };
+        auto *cmd = new StepCmd(this, clamped, parentUndoCmd);
+        cmd->redo();
+    } else {
+        m_step = clamped;
+        Q_EMIT sigChanged(this);
+    }
+}
+
+int KisScalarKeyframe::step() const
+{
+    return m_step;
 }
 
 void KisScalarKeyframe::setLimits(QSharedPointer<ScalarKeyframeLimits> limits)
@@ -237,11 +266,13 @@ qreal KisScalarKeyframeChannel::valueAt(int time) const
                 }
             case KisScalarKeyframe::Linear: {
                     const int nextKeyTime = nextKeyframeTime(time);
+                    const int step = qMax(1, activeKey->step());
+                    const int evalTime = (step > 1) ? (activeKeyTime + ((time - activeKeyTime) / step) * step) : time;
                     const qreal activeKeyValue = activeKey->value();
                     const qreal nextKeyValue = keyframeAt<KisScalarKeyframe>(nextKeyTime)->value();
                     const int interpolationLength = (nextKeyTime - activeKeyTime);
                     if (interpolationLength > 0) {
-                        result = activeKeyValue + (nextKeyValue - activeKeyValue) * (time - activeKeyTime) / (interpolationLength);
+                        result = activeKeyValue + (nextKeyValue - activeKeyValue) * (evalTime - activeKeyTime) / (interpolationLength);
                     } else {
                         result = activeKeyValue;
                     }
@@ -249,6 +280,8 @@ qreal KisScalarKeyframeChannel::valueAt(int time) const
                 }
             case KisScalarKeyframe::Bezier: {
                     const int nextKeyTime = nextKeyframeTime(time);
+                    const int step = qMax(1, activeKey->step());
+                    const int evalTime = (step > 1) ? (activeKeyTime + ((time - activeKeyTime) / step) * step) : time;
                     const KisScalarKeyframeSP nextKey = keyframeAt<KisScalarKeyframe>(nextKeyTime);
                     QPointF point0 = QPointF(activeKeyTime, activeKey->value());
                     QPointF point1 = QPointF(nextKeyTime, nextKey->value());
@@ -257,7 +290,7 @@ qreal KisScalarKeyframeChannel::valueAt(int time) const
                     QPointF tangent1 = nextKey->leftTangent();
 
                     normalizeTangents(point0, tangent0, tangent1, point1);
-                    qreal t = KisScalarKeyframeChannel::findCubicCurveParameter(point0.x(), tangent0.x(), tangent1.x(), point1.x(), time);
+                    qreal t = KisScalarKeyframeChannel::findCubicCurveParameter(point0.x(), tangent0.x(), tangent1.x(), point1.x(), evalTime);
                     result = KisScalarKeyframeChannel::interpolate(point0, tangent0, tangent1, point1, t).y();
                     break;
                 }
@@ -369,6 +402,14 @@ KisTimeSpan KisScalarKeyframeChannel::identicalFrames(int time) const
     if ( activeScalarKey &&
          activeScalarKey->interpolationMode() != KisScalarKeyframe::Constant &&
          activeScalarKey != keyframeAt(lastKeyframeTime()) ) {
+        const int step = qMax(1, activeScalarKey->step());
+        if (step > 1) {
+            const int activeKeyTime = activeKeyframeTime(time);
+            const int nextKeyTime = nextKeyframeTime(time);
+            const int stepStart = activeKeyTime + ((time - activeKeyTime) / step) * step;
+            const int stepEnd = qMin(nextKeyTime - 1, stepStart + step - 1);
+            return KisTimeSpan::fromTimeToTime(stepStart, stepEnd);
+        }
         //TODO: Two keyframes should be considered identical if linear with same value..
         //TODO: Also, if bezier with same value AND tangents lie between points.
         //                                          (tangenty == keyframey)
@@ -476,6 +517,9 @@ void KisScalarKeyframeChannel::saveKeyframe(KisKeyframeSP keyframe, QDomElement 
 
     keyframeElement.setAttribute("interpolation", interpolationMode);
     keyframeElement.setAttribute("tangents", tangentsMode);
+    if (scalarKey->step() > 1) {
+        keyframeElement.setAttribute("step", scalarKey->step());
+    }
     KisDomUtils::saveValue(&keyframeElement, "leftTangent", scalarKey->leftTangent());
     KisDomUtils::saveValue(&keyframeElement, "rightTangent", scalarKey->rightTangent());
 }
@@ -513,6 +557,10 @@ QPair<int, KisKeyframeSP> KisScalarKeyframeChannel::loadKeyframe(const QDomEleme
     KisDomUtils::loadValue(keyframeNode, "leftTangent", &leftTangent);
     KisDomUtils::loadValue(keyframeNode, "rightTangent", &rightTangent);
     scalarKey->setInterpolationTangents(leftTangent, rightTangent);
+
+    if (keyframeNode.toElement().hasAttribute("step")) {
+        scalarKey->setStep(keyframeNode.toElement().attribute("step").toInt());
+    }
 
     return QPair<int, KisKeyframeSP>(time, keyframe);
 }

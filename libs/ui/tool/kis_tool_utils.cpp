@@ -423,8 +423,13 @@ namespace KisToolUtils {
             } else if(!node->visible()) {
                 message = i18n("Layer is invisible.");
             } else if (blockedNoIndirectPainting && qobject_cast<KisSpriteLayer *>(node.data())) {
-                message = i18n("This sprite is posed: paint in Wash Mode (painted back through the pose), "
-                               "or switch the Sprites docker to Edit Drawing.");
+                KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
+                if (sp->isSymbolGroup()) {
+                    message = i18n("Multi-layer symbol: edit the layers inside its symbol group in the Layers docker.");
+                } else {
+                    message = i18n("Sprite layer: paint in Wash Mode to edit the shared drawing directly (even while posed), "
+                                   "or paint on the drawing set layer.");
+                }
             } else if (blockedNoIndirectPainting) {
                 message = i18n("Layer can be painted in Wash Mode only.");
             } else {

@@ -9,10 +9,10 @@
 #include <kis_selection.h>
 
 #include <QDomElement>
-#include <QPainter>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QTimer>
+#include <QPainter>
 #include <QUuid>
 #include <algorithm>
 #include <QtMath>
@@ -23,42 +23,129 @@
 #include <kis_icon_utils.h>
 
 #include "KisCelSampler.h"
+#include "KisGpuMergeHook.h"
+#include "KisRunnableStrokeJobUtils.h"
 #include "kis_annotation.h"
 #include "kis_default_bounds_node_wrapper.h"
-#include "kis_scalar_keyframe_channel.h"
+#include "kis_group_layer.h"
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
+#include "kis_image_config.h"
 #include "kis_layer_utils.h"
+#include "kis_onion_skin_compositor.h"
 #include "kis_paint_device.h"
 #include "kis_paint_device_frames_interface.h"
+#include "kis_perspectivetransform_worker.h"
 #include "kis_raster_keyframe_channel.h"
+#include "kis_scalar_keyframe_channel.h"
 #include "kis_time_span.h"
+#include "kis_transaction.h"
+#include "kundo2command.h"
 
 namespace {
 const char *ATTR_SET = "sprite-set";
 const char *ATTR_DRAWINGS = "sprite-drawings";
 const char *NAMES_ANNOTATION = "krita-cuda/drawing-names";
+const char *HOOKS_ANNOTATION = "krita-cuda/drawing-hooks";
 const char *ATTR_MODE = "sprite-mode";
 const char *ATTR_SAMPLING = "sprite-sampling";
 const char *ATTR_PIVOT = "sprite-pivot";
+const char *ATTR_PARENT = "sprite-parent";
+const char *ATTR_PARENT_HOOK = "sprite-parent-hook";
+
+constexpr int kMaxSymbolDepth = 8;
+constexpr int kMaxPegDepth = 16;
 
 qreal poseDefault(const QString &id)
 {
     return (id == KisKeyframeChannel::ScaleX.id() || id == KisKeyframeChannel::ScaleY.id()) ? 100.0 : 0.0;
 }
 
-QJsonObject readNames(KisImageSP image)
+QJsonObject readAnnotationJson(KisImageSP image, const char *key)
 {
-    KisAnnotationSP a = image ? image->annotation(NAMES_ANNOTATION) : KisAnnotationSP();
+    KisAnnotationSP a = image ? image->annotation(key) : KisAnnotationSP();
     return a ? QJsonDocument::fromJson(a->annotation()).object() : QJsonObject();
 }
 
-KisRasterKeyframeChannel *rasterChannel(KisNodeSP node)
+void writeAnnotationJson(KisImageSP image, const char *key, const QString &desc, const QJsonObject &obj)
+{
+    if (!image) return;
+    image->addAnnotation(KisAnnotationSP(new KisAnnotation(key, desc, QJsonDocument(obj).toJson(QJsonDocument::Compact))));
+    image->setModifiedWithoutUndo();
+}
+
+KisRasterKeyframeChannel *rasterChannel(const KisNode *node)
 {
     return node ? dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))
                 : nullptr;
 }
+
+KisRasterKeyframeChannel *rasterChannel(const KisNodeSP &node)
+{
+    return rasterChannel(node.data());
 }
+
+quint64 mixHash(quint64 h, quint64 v)
+{
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+quint64 hashDouble(qreal v)
+{
+    qint64 scaled = qRound64(v * 1000.0);
+    return quint64(scaled);
+}
+
+quint8 layerOpacityAt(const KisNode *node, int time)
+{
+    if (!node) return OPACITY_OPAQUE_U8;
+    if (auto *opCh = dynamic_cast<KisScalarKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Opacity.id()))) {
+        if (opCh->keyframeCount() > 0) {
+            return quint8(qBound(0, qRound(opCh->valueAt(time) * 255.0 / 100.0), 255));
+        }
+    }
+    return node->opacity();
+}
+
+void collectGroupDrawingTimes(const KisNode *node, QSet<int> &out, int depth)
+{
+    if (!node || depth >= kMaxSymbolDepth) return;
+    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
+        if (auto *ch = rasterChannel(child)) {
+            const QSet<int> times = ch->allKeyframeTimes();
+            for (int t : times) out.insert(t);
+        }
+        if (qobject_cast<KisGroupLayer *>(child.data())) {
+            collectGroupDrawingTimes(child.data(), out, depth + 1);
+        }
+    }
+}
+
+void collectGroupBoundsAtTime(const KisNode *node, int childTime, QRect &out, int depth)
+{
+    if (!node || depth >= kMaxSymbolDepth) return;
+    for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
+        if (!child->visible()) continue;
+        if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(child.data())) {
+            out |= sp->amortizedProjectionRectForCleanupInChangePass();
+        } else if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(child.data())) {
+            if (KisPaintDeviceSP dev = pl->paintDevice()) {
+                if (auto *ch = rasterChannel(child)) {
+                    if (KisRasterKeyframeSP kf = ch->activeKeyframeAt<KisRasterKeyframe>(childTime)) {
+                        out |= dev->framesInterface()->frameBounds(kf->frameID());
+                    }
+                } else {
+                    out |= dev->exactBoundsAmortized();
+                }
+            }
+        } else if (qobject_cast<KisGroupLayer *>(child.data())) {
+            collectGroupBoundsAtTime(child.data(), childTime, out, depth + 1);
+        }
+    }
+}
+
+} // namespace
 
 KisSpriteLayer::KisSpriteLayer(KisImageWSP image, const QString &name, quint8 opacity, const KoColorSpace *cs)
     : KisPaintLayer(image, name, opacity, cs)
@@ -70,10 +157,12 @@ KisSpriteLayer::KisSpriteLayer(KisImageWSP image, const QString &name, quint8 op
 KisSpriteLayer::KisSpriteLayer(const KisSpriteLayer &rhs)
     : KisPaintLayer(rhs)
     , m_setUuid(rhs.m_setUuid)
+    , m_parentUuid(rhs.m_parentUuid)
+    , m_parentHook(rhs.m_parentHook)
 {
     // the copy's keyframes have new frame ids: carry the mapping over by time
     rhs.resolvePending();
-    if (KisRasterKeyframeChannel *ch = rasterChannel(const_cast<KisSpriteLayer *>(&rhs))) {
+    if (KisRasterKeyframeChannel *ch = rasterChannel(&rhs)) {
         for (int t : ch->allKeyframeTimes()) {
             const int d = rhs.drawingAt(t);
             if (d != -1) m_pending.insert(t, d);
@@ -110,48 +199,128 @@ QIcon KisSpriteLayer::icon() const
 
 void KisSpriteLayer::setImage(KisImageWSP image)
 {
-    KisPaintLayer::setImage(image);
     disconnect(m_imageConnection);
     disconnect(m_timeConnection);
-    // No strong reference here: while KisImage copies itself (render clones
-    // for playback) it has no owner yet, and a temporary KisImageSP dropping
-    // back to zero deletes the half-built image.
-    const KisImage *img = image;
-    if (img) {
+    // Guard against re-entrant original() -> drawingSet() -> image().toStrongRef()
+    // during BOTH KisImage teardown (!image) AND KisImage::clone() (copyFromImageImpl,
+    // where the half-built clone has m_ref == 0 and root() may still be null).
+    m_detaching = true;
+    {
+        QMutexLocker ml(&m_mapMutex);
+        m_set = KisNodeWSP();
+        m_parentPeg = KisNodeWSP();
+    }
+    if (!image) {
+        {
+            QMutexLocker l(&m_posedMutex);
+            m_posed = nullptr;
+            m_posedKey = {};
+        }
+        {
+            QMutexLocker l(&m_onionMutex);
+            m_onionProj = nullptr;
+            m_onionKey = {};
+        }
+    }
+    KisPaintLayer::setImage(image);
+    if (image) {
+        m_detaching = false;
+        const KisImage *img = image;
         m_imageConnection = connect(img, &KisImage::sigImageModified, this, [this]() { slotImageModified(); },
                                     Qt::QueuedConnection);
-        if (KisImageAnimationInterface *anim = img->animationInterface()) {
-            // frame switched: remember what both sides look like now, so the
-            // first stroke on the new frame is recognised as an edit
-            m_timeConnection = connect(anim, &KisImageAnimationInterface::sigUiTimeChanged, this,
-                                       [this](int) { rememberCurrent(); }, Qt::QueuedConnection);
-        }
     }
 }
 
 void KisSpriteLayer::setDrawingSet(KisNodeSP set)
 {
-    m_set = set;
-    m_setUuid = set ? set->uuid().toString() : QString();
-    m_seenSeq.clear();
-    rememberCurrent();
+    {
+        QMutexLocker ml(&m_mapMutex);
+        m_set = set;
+        m_setUuid = set ? set->uuid().toString() : QString();
+        m_frameToSetFrameId.clear();
+    }
+    {
+        QMutexLocker bl(&m_boundsMutex);
+        m_unposedBoundsCache.clear();
+    }
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        m_lastSetSeq = groupSequenceHash(grp);
+    } else if (set && set->paintDevice()) {
+        m_lastSetSeq = quint64(set->paintDevice()->sequenceNumber());
+    } else {
+        m_lastSetSeq = 0;
+    }
+    m_poseRevision.fetchAndAddOrdered(1);
 }
 
 KisNodeSP KisSpriteLayer::drawingSet() const
 {
+    if (m_detaching) return KisNodeSP();
+    QMutexLocker ml(&m_mapMutex);
     if (KisNodeSP s = m_set.toStrongRef()) {
-        if (s->graphListener() || !image()) return s;      // still in the document
+        if ((s->graphListener() && (!image() || s->image() == image())) || !image()) return s;
     }
     KisImageSP img = image().toStrongRef();
-    if (!img || m_setUuid.isEmpty()) return KisNodeSP();
+    if (!img || !img->root() || m_setUuid.isEmpty()) return KisNodeSP();
     KisNodeSP s = KisLayerUtils::findNodeByUuid(img->root(), QUuid(m_setUuid));
     m_set = s;
     return s;
 }
 
+bool KisSpriteLayer::isSymbolGroup() const
+{
+    return qobject_cast<KisGroupLayer *>(drawingSet().data()) != nullptr;
+}
+
+void KisSpriteLayer::setParentPeg(KisNodeSP parent, int parentHookIndex)
+{
+    // Prevent self-parenting or cycles in the pegbar chain
+    if (parent && parent.data() == this) return;
+    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(parent.data())) {
+        KisNodeSP walk = sp;
+        int guard = 0;
+        while (walk && guard++ < kMaxPegDepth) {
+            if (walk.data() == this) return;
+            KisSpriteLayer *wsp = qobject_cast<KisSpriteLayer *>(walk.data());
+            walk = wsp ? wsp->parentPeg() : KisNodeSP();
+        }
+    }
+    {
+        QMutexLocker ml(&m_mapMutex);
+        m_parentPeg = parent;
+        m_parentUuid = parent ? parent->uuid().toString() : QString();
+        m_parentHook = parent ? qBound(0, parentHookIndex, MaxHookIndex) : 0;
+    }
+    poseChanged(-1);
+}
+
+KisNodeSP KisSpriteLayer::parentPeg() const
+{
+    if (m_detaching) return KisNodeSP();
+    QMutexLocker ml(&m_mapMutex);
+    if (KisNodeSP p = m_parentPeg.toStrongRef()) {
+        if ((p->graphListener() && (!image() || p->image() == image())) || !image()) return p;
+    }
+    KisImageSP img = image().toStrongRef();
+    if (!img || !img->root() || m_parentUuid.isEmpty()) return KisNodeSP();
+    KisNodeSP p = KisLayerUtils::findNodeByUuid(img->root(), QUuid(m_parentUuid));
+    m_parentPeg = p;
+    return p;
+}
+
 QList<int> KisSpriteLayer::drawings() const
 {
-    KisRasterKeyframeChannel *ch = rasterChannel(drawingSet());
+    KisNodeSP set = drawingSet();
+    if (!set) return {};
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        QSet<int> timeSet;
+        collectGroupDrawingTimes(grp, timeSet, 0);
+        if (timeSet.isEmpty()) timeSet.insert(0);
+        QList<int> times = timeSet.values();
+        std::sort(times.begin(), times.end());
+        return times;
+    }
+    KisRasterKeyframeChannel *ch = rasterChannel(set);
     if (!ch) return {};
     QList<int> times = ch->allKeyframeTimes().values();
     std::sort(times.begin(), times.end());
@@ -160,56 +329,204 @@ QList<int> KisSpriteLayer::drawings() const
 
 void KisSpriteLayer::resolvePending() const
 {
+    QMutexLocker ml(&m_mapMutex);
     if (m_pending.isEmpty()) return;
-    KisRasterKeyframeChannel *ch = rasterChannel(const_cast<KisSpriteLayer *>(this));
-    if (!ch) return;
+    KisRasterKeyframeChannel *ch = rasterChannel(this);
+    KisNodeSP set = drawingSet();
+    if (!ch || !set) return;
+
+    const bool isGroup = qobject_cast<KisGroupLayer *>(set.data()) != nullptr;
+    KisRasterKeyframeChannel *setCh = isGroup ? nullptr : rasterChannel(set);
+
     for (auto it = m_pending.begin(); it != m_pending.end();) {
         KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(it.key());
         if (kf) {
-            m_frameDrawing.insert(kf->frameID(), it.value());
-            it = m_pending.erase(it);
+            if (it.value() == NoDrawing) {
+                m_frameToSetFrameId.insert(kf->frameID(), NoDrawing);
+                it = m_pending.erase(it);
+            } else if (isGroup) {
+                m_frameToSetFrameId.insert(kf->frameID(), it.value());
+                it = m_pending.erase(it);
+            } else if (setCh) {
+                KisRasterKeyframeSP setKf = setCh->keyframeAt<KisRasterKeyframe>(it.value());
+                if (setKf) {
+                    m_frameToSetFrameId.insert(kf->frameID(), setKf->frameID());
+                    it = m_pending.erase(it);
+                } else {
+                    ++it;
+                }
+            } else {
+                ++it;
+            }
         } else {
-            ++it;           // keyframes not loaded yet
+            ++it;
         }
     }
 }
 
-int KisSpriteLayer::drawingAt(int time) const
+int KisSpriteLayer::drawingTimeOfSetFrame(int setFrameId) const
 {
-    resolvePending();
-    KisRasterKeyframeChannel *ch = rasterChannel(const_cast<KisSpriteLayer *>(this));
-    if (!ch) return -1;
-    KisRasterKeyframeSP kf = ch->activeKeyframeAt<KisRasterKeyframe>(time);
-    return kf ? m_frameDrawing.value(kf->frameID(), -1) : -1;
+    if (setFrameId == NoDrawing) return NoDrawing;
+    if (setFrameId < 0) return -1;
+    if (isSymbolGroup()) return setFrameId; // Group symbols index directly by child frame time
+    KisRasterKeyframeChannel *setCh = rasterChannel(drawingSet());
+    if (!setCh) return -1;
+    const QSet<int> times = setCh->timesForFrameID(setFrameId);
+    if (times.isEmpty()) return -1;
+    int earliest = INT_MAX;
+    for (int t : times) earliest = qMin(earliest, t);
+    return earliest;
 }
 
-KisPaintDeviceSP KisSpriteLayer::drawingPixels(int drawing) const
+int KisSpriteLayer::setFrameIdAt(int time) const
 {
+    QMutexLocker ml(&m_mapMutex);
+    resolvePending();
+    KisRasterKeyframeChannel *ch = rasterChannel(this);
+    if (!ch) return -1;
+    KisRasterKeyframeSP kf = ch->activeKeyframeAt<KisRasterKeyframe>(time);
+    return kf ? m_frameToSetFrameId.value(kf->frameID(), -1) : -1;
+}
+
+int KisSpriteLayer::drawingAt(int time) const
+{
+    QMutexLocker ml(&m_mapMutex);
+    const int setFrameId = setFrameIdAt(time);
+    if (setFrameId == NoDrawing) return NoDrawing;
+    if (setFrameId >= 0) return drawingTimeOfSetFrame(setFrameId);
+    if (!m_pending.isEmpty()) {
+        auto it = m_pending.upperBound(time);
+        if (it != m_pending.begin()) {
+            --it;
+            return it.value();
+        }
+    }
+    return -1;
+}
+
+quint64 KisSpriteLayer::groupSequenceHash(KisGroupLayer *group, int depth) const
+{
+    if (!group || depth >= kMaxSymbolDepth) return 0;
+    quint64 h = 1469598103934665603ULL;
+    for (KisNodeSP child = group->firstChild(); child; child = child->nextSibling()) {
+        h = mixHash(h, child->visible() ? 1ULL : 0ULL);
+        if (!child->visible()) continue;
+        h = mixHash(h, quint64(child->opacity()));
+        h = mixHash(h, qHash(child->compositeOpId()));
+        if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(child.data())) {
+            h = mixHash(h, quint64(sp->m_poseRevision.loadAcquire()));
+            if (KisGroupLayer *subG = qobject_cast<KisGroupLayer *>(sp->drawingSet().data())) {
+                h = mixHash(h, sp->groupSequenceHash(subG, depth + 1));
+            } else if (sp->drawingSet() && sp->drawingSet()->paintDevice()) {
+                h = mixHash(h, quint64(sp->drawingSet()->paintDevice()->sequenceNumber()));
+            }
+        } else if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(child.data())) {
+            if (pl->paintDevice()) {
+                h = mixHash(h, quint64(pl->paintDevice()->sequenceNumber()));
+            }
+        } else if (KisGroupLayer *sub = qobject_cast<KisGroupLayer *>(child.data())) {
+            h = mixHash(h, groupSequenceHash(sub, depth + 1));
+        }
+    }
+    return h;
+}
+
+KisPaintDeviceSP KisSpriteLayer::compositeGroupAtTime(KisGroupLayer *group, int childTime, int depth) const
+{
+    KisPaintDeviceSP out = new KisPaintDevice(paintDevice()->colorSpace());
+    out->setDefaultBounds(paintDevice()->defaultBounds());
+    if (!group || depth >= kMaxSymbolDepth) return out;
+
+    KisPainter gc(out);
+    for (KisNodeSP child = group->firstChild(); child; child = child->nextSibling()) {
+        if (!child->visible()) continue;
+        const quint8 op = layerOpacityAt(child.data(), childTime);
+        if (op == OPACITY_TRANSPARENT_U8) continue;
+
+        KisPaintDeviceSP childDev;
+        if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(child.data())) {
+            childDev = sp->resolveDeviceAtTime(childTime, depth + 1);
+        } else if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(child.data())) {
+            KisPaintDeviceSP dev = pl->paintDevice();
+            if (!dev) continue;
+            if (auto *ch = rasterChannel(child)) {
+                if (KisRasterKeyframeSP kf = ch->activeKeyframeAt<KisRasterKeyframe>(childTime)) {
+                    if (dev->framesInterface()->currentFrameId() == kf->frameID() &&
+                        *dev->colorSpace() == *out->colorSpace()) {
+                        childDev = dev;
+                    } else {
+                        childDev = new KisPaintDevice(dev->colorSpace());
+                        dev->framesInterface()->writeFrameToDevice(kf->frameID(), childDev);
+                    }
+                }
+            } else {
+                childDev = dev;
+            }
+        } else if (KisGroupLayer *sub = qobject_cast<KisGroupLayer *>(child.data())) {
+            childDev = compositeGroupAtTime(sub, childTime, depth + 1);
+        }
+
+        if (!childDev) continue;
+        const QRect bounds = childDev->exactBounds();
+        if (bounds.isEmpty()) continue;
+
+        if (!(*childDev->colorSpace() == *out->colorSpace())) {
+            KisPaintDeviceSP conv = new KisPaintDevice(*childDev);
+            conv->convertTo(out->colorSpace());
+            childDev = conv;
+        }
+        gc.setCompositeOpId(child->compositeOpId());
+        gc.setOpacityU8(op);
+        gc.bitBlt(bounds.topLeft(), childDev, bounds);
+    }
+    gc.end();
+    return out;
+}
+
+KisPaintDeviceSP KisSpriteLayer::drawingPixelsBySetFrameId(int setFrameId) const
+{
+    if (setFrameId < 0) return KisPaintDeviceSP();
     KisNodeSP set = drawingSet();
-    KisRasterKeyframeChannel *ch = rasterChannel(set);
-    if (!ch || !set->paintDevice()) return KisPaintDeviceSP();
-    KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(drawing);
-    if (!kf) return KisPaintDeviceSP();
-    KisPaintDeviceSP tmp = new KisPaintDevice(set->paintDevice()->colorSpace());
-    set->paintDevice()->framesInterface()->writeFrameToDevice(kf->frameID(), tmp);
+    if (!set) return KisPaintDeviceSP();
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        return compositeGroupAtTime(grp, setFrameId, 0);
+    }
+    if (!set->paintDevice()) return KisPaintDeviceSP();
+    KisPaintDeviceSP setDev = set->paintDevice();
+    KisPaintDeviceSP tmp = new KisPaintDevice(setDev->colorSpace());
+    tmp->setDefaultBounds(paintDevice()->defaultBounds());
+    setDev->framesInterface()->writeFrameToDevice(setFrameId, tmp);
     if (!(*tmp->colorSpace() == *paintDevice()->colorSpace())) tmp->convertTo(paintDevice()->colorSpace());
     return tmp;
 }
 
+KisPaintDeviceSP KisSpriteLayer::drawingPixels(int drawing, int depth) const
+{
+    if (depth >= kMaxSymbolDepth) return KisPaintDeviceSP();
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(drawingSet().data())) {
+        return compositeGroupAtTime(grp, drawing, depth);
+    }
+    const int setFrameId = setFrameIdOf(drawing);
+    return drawingPixelsBySetFrameId(setFrameId);
+}
+
 void KisSpriteLayer::showDrawing(int time, int drawing, KUndo2Command *parent)
 {
+    QMutexLocker ml(&m_mapMutex);
     resolvePending();
     KisRasterKeyframeChannel *ch = dynamic_cast<KisRasterKeyframeChannel *>(
         getKeyframeChannel(KisKeyframeChannel::Raster.id(), true));
-    KisPaintDeviceSP pixels = drawing == NoDrawing ? KisPaintDeviceSP() : drawingPixels(drawing);
-    if (!ch || (!pixels && drawing != NoDrawing)) return;
+    const bool isGroup = isSymbolGroup();
+    const int targetId = (drawing == NoDrawing) ? NoDrawing
+                                                : (isGroup ? drawing : setFrameIdOf(drawing));
+    if (!ch || (targetId < 0 && drawing != NoDrawing)) return;
 
-    // a keyframe already showing this drawing: clone it (shares the copy)
+    // A keyframe already showing this drawing: clone it (zero-copy exposure stub)
     int cloneFrom = INT_MIN;
     for (int t : ch->allKeyframeTimes()) {
         if (t == time) continue;
         KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
-        if (kf && m_frameDrawing.value(kf->frameID(), -1) == drawing) { cloneFrom = t; break; }
+        if (kf && m_frameToSetFrameId.value(kf->frameID(), -1) == targetId) { cloneFrom = t; break; }
     }
     if (ch->keyframeAt(time)) ch->removeKeyframe(time, parent);
     if (cloneFrom != INT_MIN) {
@@ -218,21 +535,18 @@ void KisSpriteLayer::showDrawing(int time, int drawing, KUndo2Command *parent)
         ch->addKeyframe(time, parent);
         KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(time);
         if (!kf) return;
-        m_frameDrawing.insert(kf->frameID(), drawing);
-        if (pixels) paintDevice()->framesInterface()->uploadFrame(kf->frameID(), pixels);   // NoDrawing: stays blank
+        m_frameToSetFrameId.insert(kf->frameID(), targetId);
     }
+    m_poseRevision.fetchAndAddOrdered(1);
     setDirty();
     invalidateTimes({time});
-    rememberCurrent();      // baselines now, so the first edit after this is recognised
+    notifyDependentSprites(time);
 }
 
 QImage KisSpriteLayer::drawingThumbnail(int drawing, int size) const
 {
     KisPaintDeviceSP px = drawingPixels(drawing);
     if (!px || px->exactBounds().isEmpty()) return QImage();
-    // fill a size x size square: small drawings scale UP (crisp pixels) -
-    // menu icons never upscale, so a tiny mouth would stay a few pixels
-    // crop to the drawing itself (the thumbnail overloads use the tile extent)
     const QRect bounds = px->exactBounds();
     const qreal k = qMin<qreal>(1.0, qreal(size) / qMax(bounds.width(), bounds.height()));
     QImage thumb = px->createThumbnailUncached(qMax(1, qRound(bounds.width() * k)), qMax(1, qRound(bounds.height() * k)),
@@ -250,110 +564,146 @@ QImage KisSpriteLayer::drawingThumbnail(int drawing, int size) const
 
 QString KisSpriteLayer::drawingName(KisImageSP image, const QString &setUuid, int drawing)
 {
-    return readNames(image).value(setUuid).toObject().value(QString::number(drawing)).toString();
+    return readAnnotationJson(image, NAMES_ANNOTATION).value(setUuid).toObject().value(QString::number(drawing)).toString();
 }
 
 void KisSpriteLayer::setDrawingName(KisImageSP image, const QString &setUuid, int drawing, const QString &name)
 {
     if (!image || setUuid.isEmpty()) return;
-    QJsonObject all = readNames(image);
+    QJsonObject all = readAnnotationJson(image, NAMES_ANNOTATION);
     QJsonObject names = all.value(setUuid).toObject();
     if (name.isEmpty()) names.remove(QString::number(drawing));
     else names.insert(QString::number(drawing), name);
     all.insert(setUuid, names);
-    // ponytail: renames are not on the undo stack (they mark the file modified)
-    image->addAnnotation(KisAnnotationSP(new KisAnnotation(NAMES_ANNOTATION, "Sprite drawing names",
-                                                           QJsonDocument(all).toJson(QJsonDocument::Compact))));
-    image->setModifiedWithoutUndo();
+    writeAnnotationJson(image, NAMES_ANNOTATION, QStringLiteral("Sprite drawing names"), all);
+}
+
+// ---- Per-drawing attachment hooks (Phase 3B, OpenToonz HookSet H1..H8) --
+
+QPointF KisSpriteLayer::drawingHook(KisImageSP image, const QString &setUuid, int drawing, int hookIndex, bool *found)
+{
+    if (found) *found = false;
+    if (!image || setUuid.isEmpty() || hookIndex < 1 || hookIndex > MaxHookIndex) return QPointF();
+    const QJsonObject setObj = readAnnotationJson(image, HOOKS_ANNOTATION).value(setUuid).toObject();
+    const QJsonObject drawObj = setObj.value(QString::number(drawing)).toObject();
+    const QJsonArray pt = drawObj.value(QString::number(hookIndex)).toArray();
+    if (pt.size() != 2) return QPointF();
+    if (found) *found = true;
+    return QPointF(pt[0].toDouble(), pt[1].toDouble());
+}
+
+void KisSpriteLayer::setDrawingHook(KisImageSP image, const QString &setUuid, int drawing, int hookIndex, const QPointF &pos)
+{
+    if (!image || setUuid.isEmpty() || hookIndex < 1 || hookIndex > MaxHookIndex) return;
+    QJsonObject all = readAnnotationJson(image, HOOKS_ANNOTATION);
+    QJsonObject setObj = all.value(setUuid).toObject();
+    QJsonObject drawObj = setObj.value(QString::number(drawing)).toObject();
+    QJsonArray pt;
+    pt.append(pos.x());
+    pt.append(pos.y());
+    drawObj.insert(QString::number(hookIndex), pt);
+    setObj.insert(QString::number(drawing), drawObj);
+    all.insert(setUuid, setObj);
+    writeAnnotationJson(image, HOOKS_ANNOTATION, QStringLiteral("Sprite drawing hooks"), all);
+
+    // Notify any sprites hooked to this set or layer
+    KisLayerUtils::recursiveApplyNodes(image->root(), [setUuid](KisNodeSP node) {
+        if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
+            if (sp->parentHookIndex() >= 1) {
+                KisNodeSP p = sp->parentPeg();
+                if (p && (p->uuid().toString() == setUuid ||
+                          (qobject_cast<KisSpriteLayer *>(p.data()) &&
+                           qobject_cast<KisSpriteLayer *>(p.data())->drawingSetUuid() == setUuid))) {
+                    sp->poseChanged(-1);
+                }
+            }
+        }
+    });
+}
+
+void KisSpriteLayer::clearDrawingHook(KisImageSP image, const QString &setUuid, int drawing, int hookIndex)
+{
+    if (!image || setUuid.isEmpty() || hookIndex < 1 || hookIndex > MaxHookIndex) return;
+    QJsonObject all = readAnnotationJson(image, HOOKS_ANNOTATION);
+    QJsonObject setObj = all.value(setUuid).toObject();
+    QJsonObject drawObj = setObj.value(QString::number(drawing)).toObject();
+    drawObj.remove(QString::number(hookIndex));
+    if (drawObj.isEmpty()) setObj.remove(QString::number(drawing));
+    else setObj.insert(QString::number(drawing), drawObj);
+    if (setObj.isEmpty()) all.remove(setUuid);
+    else all.insert(setUuid, setObj);
+    writeAnnotationJson(image, HOOKS_ANNOTATION, QStringLiteral("Sprite drawing hooks"), all);
+}
+
+QMap<int, QPointF> KisSpriteLayer::drawingHooks(KisImageSP image, const QString &setUuid, int drawing)
+{
+    QMap<int, QPointF> out;
+    if (!image || setUuid.isEmpty()) return out;
+    const QJsonObject drawObj = readAnnotationJson(image, HOOKS_ANNOTATION)
+                                    .value(setUuid).toObject()
+                                    .value(QString::number(drawing)).toObject();
+    for (auto it = drawObj.begin(); it != drawObj.end(); ++it) {
+        const QJsonArray pt = it.value().toArray();
+        if (pt.size() == 2) {
+            out.insert(it.key().toInt(), QPointF(pt[0].toDouble(), pt[1].toDouble()));
+        }
+    }
+    return out;
 }
 
 int KisSpriteLayer::setFrameIdOf(int drawing) const
 {
+    if (isSymbolGroup()) return drawing;
     KisRasterKeyframeChannel *ch = rasterChannel(drawingSet());
     KisRasterKeyframeSP kf = ch ? ch->keyframeAt<KisRasterKeyframe>(drawing) : KisRasterKeyframeSP();
     return kf ? kf->frameID() : -1;
 }
 
-void KisSpriteLayer::rememberCurrent()
-{
-    if (KisNodeSP set = drawingSet()) {
-        if (KisPaintDeviceSP dev = set->paintDevice()) {
-            const int f = dev->framesInterface()->currentFrameId();
-            if (!m_seenSeq.contains(f)) m_seenSeq.insert(f, dev->sequenceNumber());
-        }
-    }
-    // only frames without a baseline: a queued call landing after a quick
-    // edit must not swallow that edit
-    const int f = paintDevice()->framesInterface()->currentFrameId();
-    if (!m_ownSeq.contains(f)) m_ownSeq.insert(f, paintDevice()->sequenceNumber());
-}
-
 void KisSpriteLayer::refreshDrawing(int drawing)
 {
-    resolvePending();
-    KisRasterKeyframeChannel *ch = rasterChannel(this);
-    KisPaintDeviceSP px = ch ? drawingPixels(drawing) : KisPaintDeviceSP();
-    if (!px) return;
+    const int targetId = isSymbolGroup() ? drawing : setFrameIdOf(drawing);
+    if (targetId >= 0) {
+        invalidateSetFrame(targetId);
+    }
+}
+
+void KisSpriteLayer::invalidateSetFrame(int setFrameId)
+{
     QList<int> changedTimes;
-    QSet<int> done;
-    for (int t : ch->allKeyframeTimes()) {
-        KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
-        if (!kf || done.contains(kf->frameID()) || m_frameDrawing.value(kf->frameID(), -1) != drawing) continue;
-        done.insert(kf->frameID());
-        paintDevice()->framesInterface()->uploadFrame(kf->frameID(), px);
-        m_ownSeq.remove(kf->frameID());       // off-screen frames get a fresh baseline when shown
-        changedTimes += ch->timesForFrameID(kf->frameID()).values();
+    {
+        QMutexLocker ml(&m_mapMutex);
+        resolvePending();
+        KisRasterKeyframeChannel *ch = rasterChannel(this);
+        if (!ch) return;
+        QSet<int> done;
+        for (int t : ch->allKeyframeTimes()) {
+            KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
+            if (!kf || done.contains(kf->frameID()) || m_frameToSetFrameId.value(kf->frameID(), -1) != setFrameId) continue;
+            done.insert(kf->frameID());
+            changedTimes += ch->timesForFrameID(kf->frameID()).values();
+        }
     }
     if (changedTimes.isEmpty()) return;
-    // our own write is not an edit
-    m_ownSeq.insert(paintDevice()->framesInterface()->currentFrameId(), paintDevice()->sequenceNumber());
+    m_poseRevision.fetchAndAddOrdered(1);
     setDirty();
     invalidateTimes(changedTimes);
+    notifyDependentSprites(-1);
 }
 
-bool KisSpriteLayer::pushBackEdit()
+void KisSpriteLayer::notifyDependentSprites(int time)
 {
-    // painted on directly? edits land on this layer's current frame
-    KisPaintDeviceSP own = paintDevice();
-    const int ownFrame = own->framesInterface()->currentFrameId();
-    const int ownSeq = own->sequenceNumber();
-    const int seen = m_ownSeq.value(ownFrame, INT_MIN);
-    m_ownSeq.insert(ownFrame, ownSeq);
-    if (seen == INT_MIN || seen == ownSeq) return false;    // no baseline yet / unchanged
-
-    const int drawing = m_frameDrawing.value(ownFrame, -1);
-    KisNodeSP set = drawingSet();
-    const int setFrame = drawing >= 0 ? setFrameIdOf(drawing) : -1;
-    if (setFrame < 0 || !set->paintDevice()) return false;      // blank / detached keyframe: stays its own
-
-    // write the edited frame into the set's drawing
-    KisPaintDeviceSP setDev = set->paintDevice();
-    KisPaintDeviceSP px = new KisPaintDevice(own->colorSpace());
-    own->framesInterface()->writeFrameToDevice(ownFrame, px);
-    if (!(*px->colorSpace() == *setDev->colorSpace())) px->convertTo(setDev->colorSpace());
-    setDev->framesInterface()->uploadFrame(setFrame, px);
-    if (setDev->framesInterface()->currentFrameId() == setFrame) {
-        m_seenSeq.insert(setFrame, setDev->sequenceNumber());    // our write, not an edit in the set
-    } else {
-        m_seenSeq.remove(setFrame);                              // fresh baseline when it is shown
-    }
-    set->setDirty();
-    if (KisImageSP img = image().toStrongRef()) {
-        for (int t : rasterChannel(set)->timesForFrameID(setFrame)) {
-            img->animationInterface()->invalidateFrames(KisTimeSpan::calculateNodeIdenticalFrames(set.data(), t),
-                                                        img->bounds());
+    KisImageSP img = image().toStrongRef();
+    if (!img) return;
+    const QString myUuid = uuid().toString();
+    KisLayerUtils::recursiveApplyNodes(img->root(), [this, myUuid, time](KisNodeSP node) {
+        KisSpriteLayer *child = qobject_cast<KisSpriteLayer *>(node.data());
+        if (child && child != this && child->parentPegUuid() == myUuid) {
+            child->poseChanged(time);
         }
-        // and to every other sprite layer of this set (this one's clones share the frame already)
-        const QString uuid = m_setUuid;
-        KisLayerUtils::recursiveApplyNodes(img->root(), [this, uuid, drawing](KisNodeSP node) {
-            KisSpriteLayer *other = qobject_cast<KisSpriteLayer *>(node.data());
-            if (other && other != this && other->drawingSetUuid() == uuid) other->refreshDrawing(drawing);
-        });
-    }
-    return true;
+    });
 }
 
-// ---- pose ---------------------------------------------------------------
+// ---- pose & pegbar hierarchy --------------------------------------------
 
 bool KisSpriteLayer::Pose::isIdentity() const
 {
@@ -399,12 +749,9 @@ KisKeyframeChannel *KisSpriteLayer::requestKeyframeChannel(const QString &id)
 
 void KisSpriteLayer::watchPoseChannel(KisKeyframeChannel *channel)
 {
-    // any key edit (docker, timeline, curves, undo, transform tool) re-renders
-    // the pose: the cache revision moves at once, in the editing thread, so a
-    // render right after the edit already sees it; dirtying follows in the GUI thread
-    auto bump = [this]() {
+    auto bump = [this](const KisKeyframeChannel *, int time) {
         m_poseRevision.fetchAndAddOrdered(1);
-        QMetaObject::invokeMethod(this, [this]() { poseChanged(); }, Qt::QueuedConnection);
+        QMetaObject::invokeMethod(this, [this, time]() { poseChanged(time); }, Qt::QueuedConnection);
     };
     connect(channel, &KisKeyframeChannel::sigAddedKeyframe, this, bump, Qt::DirectConnection);
     connect(channel, &KisKeyframeChannel::sigKeyframeHasBeenRemoved, this, bump, Qt::DirectConnection);
@@ -423,7 +770,8 @@ QPointF KisSpriteLayer::pivotFor(const QRect &bounds) const
 
 QPointF KisSpriteLayer::pivot() const
 {
-    return pivotFor(paintDevice()->exactBounds());
+    const QRect b = unposedDrawingBounds(paintDevice()->defaultBounds()->currentTime());
+    return pivotFor(b.isEmpty() ? paintDevice()->exactBounds() : b);
 }
 
 void KisSpriteLayer::setPivot(const QPointF &pivot, KUndo2Command *parent)
@@ -439,10 +787,9 @@ void KisSpriteLayer::setPivot(const QPointF &pivot, KUndo2Command *parent)
         void set(const QPointF &p, bool has) {
             layer->m_pivot = p;
             layer->m_hasPivot = has;
-            layer->poseChanged();
+            layer->poseChanged(-1);
         }
     };
-    // applied now, like keyframe edits; `parent` replays it on undo / redo
     auto *cmd = new SetPivot(this, pivot, parent);
     cmd->redo();
     if (!parent) delete cmd;
@@ -470,22 +817,18 @@ QTransform KisSpriteLayer::poseTransform(const Pose &pose, const QPointF &c)
 
 KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, const QPointF &c)
 {
-    // row-vector matrix of scale-then-rotate: m11 = sx cos, m12 = sx sin,
-    // m21 = -sy sin, m22 = sy cos
     Pose p;
     const qreal sx = std::hypot(t.m11(), t.m12());
     if (sx < 1e-9) return p;
     p.rotation = qRadiansToDegrees(std::atan2(t.m12(), t.m11()));
     const qreal det = t.m11() * t.m22() - t.m12() * t.m21();
     p.scaleX = sx * 100.0;
-    p.scaleY = det / sx * 100.0;                     // negative: flipped
-    // a horizontal flip reads as rotation 180 + vertical flip: prefer the flip
+    p.scaleY = det / sx * 100.0;
     if (qAbs(qAbs(p.rotation) - 180.0) < 1e-6 && p.scaleY < 0) {
         p.rotation = 0;
         p.scaleX = -p.scaleX;
         p.scaleY = -p.scaleY;
     }
-    // tidy tiny float noise so exact poses stay exact
     auto snap = [](qreal v, qreal step) { const qreal r = qRound(v / step) * step; return qAbs(v - r) < 1e-6 ? r : v; };
     p.rotation = snap(p.rotation, 1.0);
     p.scaleX = snap(p.scaleX, 1.0);
@@ -496,13 +839,27 @@ KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, cons
     return p;
 }
 
-void KisSpriteLayer::poseChanged()
+void KisSpriteLayer::poseChanged(int time)
 {
     m_poseRevision.fetchAndAddOrdered(1);
     KisImageSP img = image().toStrongRef();
     if (!img) return;
     setDirty(img->bounds());
+    if (time >= 0) {
+        KisTimeSpan span;
+        for (const QString &id : poseChannelIds()) {
+            if (KisKeyframeChannel *ch = getKeyframeChannel(id)) {
+                span |= ch->affectedFrames(time);
+            }
+        }
+        if (span.isValid()) {
+            img->animationInterface()->invalidateFrames(span, img->bounds());
+            notifyDependentSprites(time);
+            return;
+        }
+    }
     img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
+    notifyDependentSprites(time);
 }
 
 KisSpriteLayer::Pose KisSpriteLayer::poseAt(int time) const
@@ -520,6 +877,15 @@ KisSpriteLayer::Pose KisSpriteLayer::poseAt(int time) const
     return p;
 }
 
+bool KisSpriteLayer::hasAnyLocalPoseKey() const
+{
+    for (const QString &id : poseChannelIds()) {
+        KisKeyframeChannel *ch = getKeyframeChannel(id);
+        if (ch && ch->keyframeCount() > 0) return true;
+    }
+    return false;
+}
+
 bool KisSpriteLayer::hasPoseKeyAt(int time) const
 {
     for (const QString &id : poseChannelIds()) {
@@ -532,8 +898,7 @@ bool KisSpriteLayer::hasPoseKeyAt(int time) const
 void KisSpriteLayer::setPoseValue(const QString &channelId, int time, qreal value, KUndo2Command *parent)
 {
     if (!m_hasPivot) {
-        // from now on flips and turns go around this point, however the drawing grows
-        const QRect bounds = paintDevice()->exactBounds();
+        const QRect bounds = unposedDrawingBounds(time);
         if (!bounds.isEmpty()) {
             m_pivot = boundsPivot(bounds);
             m_hasPivot = true;
@@ -569,28 +934,119 @@ void KisSpriteLayer::setMode(Mode mode)
 {
     if (m_mode == mode) return;
     m_mode = mode;
-    poseChanged();
-    baseNodeChangedCallback();       // the layers docker shows the mode
+    poseChanged(-1);
+    baseNodeChangedCallback();
 }
 
 void KisSpriteLayer::setSampling(Sampling sampling)
 {
     if (m_sampling == sampling) return;
     m_sampling = sampling;
-    poseChanged();
+    poseChanged(-1);
+}
+
+QTransform KisSpriteLayer::worldTransformAt(int time, const QRect &localBounds, int depth) const
+{
+    if (m_mode == EditDrawing || depth >= kMaxPegDepth) return QTransform();
+
+    const QPointF piv = pivotFor(localBounds);
+    QTransform local;
+    if (hasAnyLocalPoseKey()) {
+        const Pose p = gridPose(poseAt(time));
+        if (!p.isIdentity()) {
+            local = poseTransform(p, piv);
+        }
+    }
+
+    KisNodeSP parent = parentPeg();
+    if (!parent) return local;
+
+    KisImageSP img = image().toStrongRef();
+    QTransform hookSnap;
+    QTransform parentWorld;
+
+    if (KisSpriteLayer *parentSprite = qobject_cast<KisSpriteLayer *>(parent.data())) {
+        const QRect pBounds = parentSprite->unposedDrawingBounds(time);
+        parentWorld = parentSprite->worldTransformAt(time, pBounds, depth + 1);
+        if (m_parentHook >= 1 && img) {
+            const int pDrawing = parentSprite->drawingAt(time);
+            bool found = false;
+            const QPointF hookPt = drawingHook(img, parentSprite->drawingSetUuid(), pDrawing, m_parentHook, &found);
+            if (found) {
+                const QPointF delta = hookPt - piv;
+                hookSnap.translate(delta.x(), delta.y());
+            }
+        }
+    } else if (m_parentHook >= 1 && img) {
+        // Parent is a regular hand-drawn KisPaintLayer with per-drawing hooks!
+        int keyTime = 0;
+        if (auto *pch = rasterChannel(parent)) {
+            keyTime = pch->activeKeyframeTime(time);
+        }
+        bool found = false;
+        const QPointF hookPt = drawingHook(img, parent->uuid().toString(), keyTime, m_parentHook, &found);
+        if (found) {
+            const QPointF delta = hookPt - piv;
+            hookSnap.translate(delta.x(), delta.y());
+        }
+    }
+
+    // Qt QTransform is row-vector: p * local * hookSnap * parentWorld
+    // 1) local pose around child's pivot
+    // 2) align child's pivot onto parent's hook (if any)
+    // 3) apply parent pegbar's world transform
+    return local * hookSnap * parentWorld;
+}
+
+quint64 KisSpriteLayer::parentTransformHash(int time, int depth) const
+{
+    if (m_parentUuid.isEmpty() || depth >= kMaxPegDepth) return 0;
+    KisNodeSP parent = parentPeg();
+    if (!parent) return 0;
+
+    quint64 h = qHash(m_parentUuid);
+    h = mixHash(h, quint64(m_parentHook));
+
+    KisImageSP img = image().toStrongRef();
+    if (KisSpriteLayer *psp = qobject_cast<KisSpriteLayer *>(parent.data())) {
+        const Pose pp = psp->poseAt(time);
+        h = mixHash(h, hashDouble(pp.x));
+        h = mixHash(h, hashDouble(pp.y));
+        h = mixHash(h, hashDouble(pp.rotation));
+        h = mixHash(h, hashDouble(pp.scaleX));
+        h = mixHash(h, hashDouble(pp.scaleY));
+        h = mixHash(h, quint64(psp->m_poseRevision.loadAcquire()));
+        if (m_parentHook >= 1 && img) {
+            bool found = false;
+            const QPointF hp = drawingHook(img, psp->drawingSetUuid(), psp->drawingAt(time), m_parentHook, &found);
+            h = mixHash(h, found ? 1ULL : 0ULL);
+            h = mixHash(h, hashDouble(hp.x()));
+            h = mixHash(h, hashDouble(hp.y()));
+        }
+        h = mixHash(h, psp->parentTransformHash(time, depth + 1));
+    } else if (m_parentHook >= 1 && img) {
+        int keyTime = 0;
+        if (auto *pch = rasterChannel(parent)) keyTime = pch->activeKeyframeTime(time);
+        bool found = false;
+        const QPointF hp = drawingHook(img, parent->uuid().toString(), keyTime, m_parentHook, &found);
+        h = mixHash(h, found ? 1ULL : 0ULL);
+        h = mixHash(h, hashDouble(hp.x()));
+        h = mixHash(h, hashDouble(hp.y()));
+    }
+    return h;
 }
 
 bool KisSpriteLayer::posedAt(int time, Pose *pose) const
 {
     if (m_mode == EditDrawing) return false;
-    bool keyed = false;
-    for (const QString &id : poseChannelIds()) {
-        KisKeyframeChannel *ch = getKeyframeChannel(id);
-        keyed = keyed || (ch && ch->keyframeCount() > 0);
+    const bool localKeyed = hasAnyLocalPoseKey();
+    if (pose) *pose = localKeyed ? poseAt(time) : Pose();
+    if (localKeyed && pose && !pose->isIdentity()) return true;
+    if (!m_parentUuid.isEmpty()) {
+        const QTransform w = worldTransformAt(time, unposedDrawingBounds(time));
+        return !w.isIdentity();
     }
-    if (!keyed) return false;
-    *pose = poseAt(time);
-    return !pose->isIdentity();
+    return false;
 }
 
 bool KisSpriteLayer::isPosed() const
@@ -602,19 +1058,135 @@ bool KisSpriteLayer::isPosed() const
 
 bool KisSpriteLayer::supportsNonIndirectPainting() const
 {
-    return !isPosed();
+    if (isPosed()) return false;
+    if (isSymbolGroup()) return false;
+    KisPaintDeviceSP dev = paintDevice();
+    if (!dev) return true;
+    const int setFrameId = setFrameIdAt(dev->defaultBounds()->currentTime());
+    return setFrameId < 0;
 }
 
 void KisSpriteLayer::mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parentCommand,
                                           const KUndo2MagicString &transactionText, int timedID,
                                           QVector<KisRunnableStrokeJobData *> *jobs)
 {
-    // the transform the stroke was painted under: the pivot is the drawing's
-    // bounds now, before the merge jobs grow them
+    // Multi-layer symbol groups must be edited inside the group's child layers
+    if (isSymbolGroup()) return;
+
     KisPaintDeviceSP dev = paintDevice();
-    Pose pose;
-    m_mergePosed = dev && posedAt(dev->defaultBounds()->currentTime(), &pose);
-    if (m_mergePosed) m_mergeFwd = poseTransform(gridPose(pose), pivotFor(dev->exactBounds()));
+    const int time = dev ? dev->defaultBounds()->currentTime() : 0;
+    const QRect localBounds = unposedDrawingBounds(time);
+    m_mergeFwd = worldTransformAt(time, localBounds);
+    m_mergePosed = !m_mergeFwd.isIdentity();
+    m_mergeSetFrameId = setFrameIdAt(time);
+
+    KisNodeSP set = (m_mergeSetFrameId >= 0) ? drawingSet() : KisNodeSP();
+    KisPaintDeviceSP setDev = set ? set->paintDevice() : KisPaintDeviceSP();
+
+    // Zero-copy direct-to-drawing-set merge with atomic native Undo/Redo!
+    if (set && setDev && setDev->framesInterface()) {
+        const int setFrameId = m_mergeSetFrameId;
+        const bool isActiveSetFrame = (setDev->framesInterface()->currentFrameId() == setFrameId);
+
+        if (isActiveSetFrame && *setDev->colorSpace() == *dev->colorSpace()) {
+            KisPaintLayer::mergeToLayerThreaded(set, parentCommand, transactionText, timedID, jobs);
+        } else {
+            KisPaintDeviceSP frameBuf = new KisPaintDevice(dev->colorSpace());
+            frameBuf->setDefaultBounds(dev->defaultBounds());
+            setDev->framesInterface()->writeFrameToDevice(setFrameId, frameBuf);
+            if (!(*frameBuf->colorSpace() == *dev->colorSpace())) {
+                frameBuf->convertTo(dev->colorSpace());
+            }
+
+            KisPaintDeviceSP beforeSnap;
+            if (parentCommand) {
+                beforeSnap = new KisPaintDevice(*frameBuf);
+            }
+
+            KisPaintLayerSP tmpProxy = new KisPaintLayer(image(), name(), opacity(), frameBuf);
+            KisPaintLayer::mergeToLayerThreaded(tmpProxy, nullptr, transactionText, timedID, jobs);
+
+            const QString uuid = m_setUuid;
+            KisImageWSP imgW = image();
+            KritaUtils::addJobSequential(*jobs,
+                [setDev, setFrameId, frameBuf, beforeSnap, parentCommand, set, uuid, imgW]() mutable {
+                    KisPaintDeviceSP afterSnap = new KisPaintDevice(*frameBuf);
+                    if (!(*afterSnap->colorSpace() == *setDev->colorSpace())) {
+                        afterSnap->convertTo(setDev->colorSpace());
+                    }
+
+                    struct UploadSetFrameCmd : public KUndo2Command {
+                        KisPaintDeviceSP dev;
+                        int frameId;
+                        KisPaintDeviceSP before;
+                        KisPaintDeviceSP after;
+                        KisNodeWSP setNode;
+                        QString setUuid;
+                        KisImageWSP img;
+                        bool firstRedo = true;
+
+                        UploadSetFrameCmd(KisPaintDeviceSP d, int fid, KisPaintDeviceSP b, KisPaintDeviceSP a,
+                                          KisNodeWSP s, const QString &u, KisImageWSP im, KUndo2Command *parent)
+                            : KUndo2Command(parent), dev(d), frameId(fid), before(b), after(a)
+                            , setNode(s), setUuid(u), img(im) {}
+
+                        void apply(KisPaintDeviceSP px) {
+                            if (!dev || !dev->framesInterface() || !px) return;
+                            dev->framesInterface()->uploadFrame(frameId, px);
+                            if (KisNodeSP s = setNode.toStrongRef()) s->setDirty();
+                            if (KisImageSP im = img.toStrongRef()) {
+                                KisLayerUtils::recursiveApplyNodes(im->root(), [this](KisNodeSP node) {
+                                    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
+                                        if (sp->drawingSetUuid() == setUuid) sp->invalidateSetFrame(frameId);
+                                    }
+                                });
+                            }
+                        }
+
+                        void redo() override {
+                            if (firstRedo) { firstRedo = false; return; }
+                            apply(after);
+                        }
+                        void undo() override {
+                            if (before) {
+                                KisPaintDeviceSP b = new KisPaintDevice(*before);
+                                if (!(*b->colorSpace() == *dev->colorSpace())) b->convertTo(dev->colorSpace());
+                                apply(b);
+                            }
+                        }
+                    };
+
+                    setDev->framesInterface()->uploadFrame(setFrameId, afterSnap);
+                    if (parentCommand) {
+                        new UploadSetFrameCmd(setDev, setFrameId, beforeSnap, afterSnap, set, uuid, imgW, parentCommand);
+                    }
+                });
+        }
+
+        // Notify drawing set and all sibling sprites (zero pixel copies)
+        const QString uuid = m_setUuid;
+        KisImageWSP imgW = image();
+        KritaUtils::addJobSequential(*jobs, [this, set, setFrameId, uuid, imgW]() mutable {
+            if (set) set->setDirty();
+            if (KisImageSP img = imgW.toStrongRef()) {
+                if (KisRasterKeyframeChannel *setCh = rasterChannel(set)) {
+                    for (int t : setCh->timesForFrameID(setFrameId)) {
+                        img->animationInterface()->invalidateFrames(
+                            KisTimeSpan::calculateNodeIdenticalFrames(set.data(), t), img->bounds());
+                    }
+                }
+                KisLayerUtils::recursiveApplyNodes(img->root(), [uuid, setFrameId](KisNodeSP node) {
+                    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
+                        if (sp->drawingSetUuid() == uuid) sp->invalidateSetFrame(setFrameId);
+                    }
+                });
+            } else {
+                invalidateSetFrame(setFrameId);
+            }
+        });
+        return;
+    }
+
     KisPaintLayer::mergeToLayerThreaded(layer, parentCommand, transactionText, timedID, jobs);
 }
 
@@ -628,7 +1200,6 @@ void KisSpriteLayer::writeMergeData(KisPainter *painter, KisPaintDeviceSP src, c
     const QTransform inv = m_mergeFwd.inverted(&invertible);
     if (!invertible) return;
 
-    // the selection is in canvas space, like the stroke: apply it before mapping
     KisPaintDeviceSP stroke = src;
     if (KisSelectionSP selection = painter->selection()) {
         stroke = new KisPaintDevice(src->colorSpace());
@@ -646,8 +1217,6 @@ void KisSpriteLayer::writeMergeData(KisPainter *painter, KisPaintDeviceSP src, c
     QVector<quint8> mapped(size_t(out.width()) * out.height() * ps);
     const quint8 *blank = src->defaultPixel().data();
     for (int i = 0; i < out.width() * out.height(); ++i) std::memcpy(mapped.data() + size_t(i) * ps, blank, size_t(ps));
-    // each drawing pixel takes the stroke pixel the pose puts its centre on:
-    // every canvas pixel lands in exactly one rc, so the merge jobs never overlap
     for (int y = 0; y < out.height(); ++y) {
         for (int x = 0; x < out.width(); ++x) {
             const QPointF c = m_mergeFwd.map(QPointF(out.x() + x + 0.5, out.y() + y + 0.5));
@@ -662,44 +1231,288 @@ void KisSpriteLayer::writeMergeData(KisPainter *painter, KisPaintDeviceSP src, c
     painter->bitBlt(out.topLeft(), back, out);
 }
 
+QRect KisSpriteLayer::unposedDrawingBounds(int time, int depth) const
+{
+    if (depth >= kMaxSymbolDepth) return QRect();
+    const int setFrameId = setFrameIdAt(time);
+    if (setFrameId == NoDrawing) return QRect();
+    if (setFrameId < 0) {
+        KisPaintDeviceSP own = KisPaintLayer::original();
+        return own ? own->exactBounds() : QRect();
+    }
+    KisNodeSP set = drawingSet();
+    if (!set) return QRect();
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        const quint64 seq = groupSequenceHash(grp);
+        {
+            QMutexLocker bl(&m_boundsMutex);
+            auto it = m_unposedBoundsCache.constFind(setFrameId);
+            if (it != m_unposedBoundsCache.constEnd() && it.value().first == seq) {
+                return it.value().second;
+            }
+        }
+        QRect bounds;
+        collectGroupBoundsAtTime(grp, setFrameId, bounds, depth);
+        {
+            QMutexLocker bl(&m_boundsMutex);
+            m_unposedBoundsCache.insert(setFrameId, qMakePair(seq, bounds));
+        }
+        return bounds;
+    }
+    if (KisPaintDeviceSP setDev = set->paintDevice()) {
+        if (setDev->framesInterface() && setDev->framesInterface()->currentFrameId() == setFrameId) {
+            return setDev->exactBounds();
+        }
+        const quint64 seq = quint64(setDev->sequenceNumber());
+        {
+            QMutexLocker bl(&m_boundsMutex);
+            auto it = m_unposedBoundsCache.constFind(setFrameId);
+            if (it != m_unposedBoundsCache.constEnd() && it.value().first == seq) {
+                return it.value().second;
+            }
+        }
+        QRect bounds;
+        if (KisPaintDeviceSP px = drawingPixelsBySetFrameId(setFrameId)) {
+            bounds = px->exactBounds();
+        }
+        {
+            QMutexLocker bl(&m_boundsMutex);
+            m_unposedBoundsCache.insert(setFrameId, qMakePair(seq, bounds));
+        }
+        return bounds;
+    }
+    return QRect();
+}
+
 QRect KisSpriteLayer::amortizedProjectionRectForCleanupInChangePass() const
 {
     KisPaintDeviceSP dev = KisPaintLayer::original();
-    Pose pose;
-    if (!dev || hasEffectMasks() || !posedAt(dev->defaultBounds()->currentTime(), &pose)) {
+    if (!dev || hasEffectMasks()) {
         return KisPaintLayer::amortizedProjectionRectForCleanupInChangePass();
     }
-    const QRect bounds = dev->exactBoundsAmortized();
-    return bounds.isEmpty() ? bounds
-                            : poseTransform(gridPose(pose), pivotFor(bounds)).mapRect(QRectF(bounds)).toAlignedRect();
+    const int time = dev->defaultBounds()->currentTime();
+    const QRect bounds = unposedDrawingBounds(time);
+    if (bounds.isEmpty()) return bounds;
+    const QTransform world = worldTransformAt(time, bounds);
+    return world.isIdentity() ? bounds : world.mapRect(QRectF(bounds)).toAlignedRect();
+}
+
+KisPaintDeviceSP KisSpriteLayer::resolveUnposedDevice(int time, int depth) const
+{
+    KisPaintDeviceSP own = KisPaintLayer::original();
+    if (!own || depth >= kMaxSymbolDepth) return own;
+
+    const int setFrameId = setFrameIdAt(time);
+    if (setFrameId == NoDrawing) {
+        KisPaintDeviceSP blank = new KisPaintDevice(own->colorSpace());
+        blank->setDefaultBounds(own->defaultBounds());
+        return blank;
+    }
+    if (setFrameId < 0) {
+        return own;
+    }
+
+    KisNodeSP set = drawingSet();
+    if (!set) return own;
+
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        return compositeGroupAtTime(grp, setFrameId, depth);
+    }
+
+    KisPaintDeviceSP setDev = set->paintDevice();
+    if (!setDev || !setDev->framesInterface()) return own;
+
+    // True zero-copy fast path: drawing set's active frame IS setFrameId and same colorSpace!
+    if (setDev->framesInterface()->currentFrameId() == setFrameId &&
+        *setDev->colorSpace() == *own->colorSpace()) {
+        return setDev;
+    }
+
+    return drawingPixelsBySetFrameId(setFrameId);
+}
+
+KisPaintDeviceSP KisSpriteLayer::resolveDeviceAtTime(int time, int depth) const
+{
+    if (depth >= kMaxSymbolDepth) return KisPaintDeviceSP();
+    KisPaintDeviceSP src = resolveUnposedDevice(time, depth);
+    if (!src) return src;
+    const QRect bounds = src->exactBounds();
+    if (bounds.isEmpty()) return src;
+    const QTransform world = worldTransformAt(time, bounds);
+    if (world.isIdentity()) return src;
+    return renderTransform(src, world, isExactGridTransform(world));
 }
 
 KisPaintDeviceSP KisSpriteLayer::original() const
 {
-    KisPaintDeviceSP dev = KisPaintLayer::original();
-    if (m_mode == EditDrawing || !dev) return dev;
-    bool keyed = false;
-    for (const QString &id : poseChannelIds()) {
-        KisKeyframeChannel *ch = getKeyframeChannel(id);
-        keyed = keyed || (ch && ch->keyframeCount() > 0);
-    }
-    if (!keyed) return dev;
+    KisPaintDeviceSP own = KisPaintLayer::original();
+    if (!own || m_detaching) return own;
 
-    const int time = dev->defaultBounds()->currentTime();
+    const int time = own->defaultBounds()->currentTime();
+    const int ownFrameId = own->framesInterface() ? own->framesInterface()->currentFrameId() : -1;
+    const int setFrameId = setFrameIdAt(time);
+    const bool hasParent = !m_parentUuid.isEmpty();
+    const bool localKeyed = (m_mode != EditDrawing) && hasAnyLocalPoseKey();
+    const bool mayTransform = (m_mode != EditDrawing) && (localKeyed || hasParent);
+
+    KisNodeSP set = (setFrameId >= 0) ? drawingSet() : KisNodeSP();
+    KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data());
+    KisPaintDeviceSP setDev = (!grp && set) ? set->paintDevice() : KisPaintDeviceSP();
+
+    // True zero-copy fast path when unposed, unparented, and single-layer set is on setFrameId
+    if (!mayTransform && !grp && setFrameId >= 0 && setDev && setDev->framesInterface() &&
+        setDev->framesInterface()->currentFrameId() == setFrameId &&
+        *setDev->colorSpace() == *own->colorSpace()) {
+        return setDev;
+    }
+
+    // Unlinked and unposed: direct own device
+    if (!mayTransform && setFrameId < 0 && setFrameId != NoDrawing) {
+        return own;
+    }
+
     PosedKey key;
     key.time = time;
-    key.frameId = dev->framesInterface() ? dev->framesInterface()->currentFrameId() : -1;
-    key.seq = dev->sequenceNumber();
+    key.ownFrameId = ownFrameId;
+    key.setFrameId = setFrameId;
+    key.seq = grp ? groupSequenceHash(grp) : quint64(setDev ? setDev->sequenceNumber() : own->sequenceNumber());
+    key.parentHash = mayTransform ? parentTransformHash(time) : 0;
     key.revision = m_poseRevision.loadAcquire();
     key.sampling = int(m_sampling);
+    key.mode = int(m_mode);
 
     QMutexLocker l(&m_posedMutex);
     if (!(key == m_posedKey)) {
-        const Pose pose = poseAt(time);
-        m_posed = pose.isIdentity() ? KisPaintDeviceSP() : renderPosed(dev, pose);
+        KisPaintDeviceSP src = resolveUnposedDevice(time);
+        if (mayTransform && src) {
+            const QRect bounds = src->exactBounds();
+            const QTransform world = bounds.isEmpty() ? QTransform() : worldTransformAt(time, bounds);
+            m_posed = world.isIdentity() ? src : renderTransform(src, world, isExactGridTransform(world));
+        } else {
+            m_posed = src;
+        }
         m_posedKey = key;
     }
-    return m_posed ? m_posed : dev;
+    return m_posed ? m_posed : own;
+}
+
+KisPaintDeviceSP KisSpriteLayer::cachedOnionSkinProjection() const
+{
+    if (!onionSkinEnabled() || !decorationsVisible() || !paintDevice() ||
+        paintDevice()->defaultBounds()->externalFrameActive()) {
+        return nullptr;
+    }
+    KisRasterKeyframeChannel *ch = rasterChannel(this);
+    if (!ch || ch->keyframeCount() <= 1) return nullptr;
+
+    KisOnionSkinCompositor *comp = KisOnionSkinCompositor::instance();
+    const int time = paintDevice()->defaultBounds()->currentTime();
+    KisNodeSP set = drawingSet();
+    KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data());
+    const quint64 setSeq = grp ? groupSequenceHash(grp)
+                               : quint64((set && set->paintDevice()) ? set->paintDevice()->sequenceNumber() : 0);
+
+    OnionKey key;
+    key.time = ch->activeKeyframeTime(time);
+    key.configSeq = comp->configSeqNo();
+    key.poseRev = m_poseRevision.loadAcquire();
+    key.setSeq = setSeq;
+
+    QMutexLocker l(&m_onionMutex);
+    if (m_onionProj && key == m_onionKey) {
+        return m_onionProj;
+    }
+
+    KisImageConfig cfg(true);
+    const int numSkins = cfg.numberOfOnionSkins();
+    const int tintFactor = cfg.onionSkinTintFactor();
+    const QColor bckColor = cfg.onionSkinTintColorBackward();
+    const QColor fwdColor = cfg.onionSkinTintColorForward();
+    const qreal mainScale = int(cfg.onionSkinState(0)) * cfg.onionSkinOpacity(0) / 255.0;
+
+    KisPaintDeviceSP out = new KisPaintDevice(paintDevice()->colorSpace());
+    out->setDefaultBounds(paintDevice()->defaultBounds());
+
+    KisPaintDeviceSP bckTint = new KisPaintDevice(paintDevice()->colorSpace());
+    bckTint->setDefaultPixel(KoColor(bckColor, paintDevice()->colorSpace()));
+    KisPaintDeviceSP fwdTint = new KisPaintDevice(paintDevice()->colorSpace());
+    fwdTint->setDefaultPixel(KoColor(fwdColor, paintDevice()->colorSpace()));
+
+    KisPainter gcDest(out);
+    gcDest.setCompositeOpId(COMPOSITE_BEHIND);
+
+    const bool stEnabled = comp->shiftTraceEnabled();
+    const auto flipMode = comp->shiftTraceFlipMode();
+
+    auto compositeGhost = [&](int ghostTime, const KisPaintDeviceSP &tintDev, int opacity, const QTransform &stXf, bool applyTint) {
+        if (opacity == OPACITY_TRANSPARENT_U8) return;
+        KisPaintDeviceSP frame = resolveDeviceAtTime(ghostTime);
+        if (!frame) return;
+        QRect bounds = frame->exactBounds();
+        if (bounds.isEmpty()) return;
+
+        KisPaintDeviceSP work;
+        if (!stXf.isIdentity()) {
+            bounds = stXf.mapRect(QRectF(bounds)).toAlignedRect().adjusted(-2, -2, 2, 2);
+            work = new KisPaintDevice(paintDevice()->colorSpace());
+            if (!KisGpuMergeHook::tryTransformDeviceProjective(frame.data(), work.data(), stXf, bounds, false)) {
+                KisPerspectiveTransformWorker worker(frame, stXf, false, nullptr);
+                worker.runPartialDst(frame, work, bounds);
+            }
+        } else {
+            work = new KisPaintDevice(*frame);
+        }
+
+        if (applyTint && tintDev) {
+            KisPainter gcTint(work);
+            gcTint.setChannelFlags(paintDevice()->colorSpace()->channelFlags(true, false));
+            gcTint.setOpacityU8(tintFactor);
+            gcTint.bitBlt(bounds.topLeft(), tintDev, bounds);
+            gcTint.end();
+        }
+        gcDest.setOpacityU8(opacity);
+        gcDest.bitBlt(bounds.topLeft(), work, bounds);
+    };
+
+    int tBack = key.time;
+    int tFwd = key.time;
+    if (stEnabled && flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
+        if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::PrevGhost) {
+            tBack = ch->previousKeyframeTime(tBack);
+            if (ch->keyframeAt(tBack)) {
+                compositeGhost(tBack, nullptr, OPACITY_OPAQUE_U8, comp->shiftTraceGhostTransform(0), false);
+            }
+        } else if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::NextGhost) {
+            tFwd = ch->nextKeyframeTime(tFwd);
+            if (ch->keyframeAt(tFwd)) {
+                compositeGhost(tFwd, nullptr, OPACITY_OPAQUE_U8, comp->shiftTraceGhostTransform(1), false);
+            }
+        }
+    } else {
+        for (int offset = 1; offset <= numSkins; ++offset) {
+            if (ch->keyframeAt(tBack)) {
+                tBack = ch->previousKeyframeTime(tBack);
+                if (ch->keyframeAt(tBack)) {
+                    const int op = qRound(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset));
+                    const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform();
+                    compositeGhost(tBack, bckTint, op, xf, true);
+                }
+            }
+            if (ch->keyframeAt(tFwd)) {
+                tFwd = ch->nextKeyframeTime(tFwd);
+                if (ch->keyframeAt(tFwd)) {
+                    const int op = qRound(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset));
+                    const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform();
+                    compositeGhost(tFwd, fwdTint, op, xf, true);
+                }
+            }
+        }
+    }
+
+    gcDest.end();
+    m_onionProj = out;
+    m_onionKey = key;
+    return m_onionProj;
 }
 
 KisSpriteLayer::Pose KisSpriteLayer::gridPose(const Pose &pose, bool *quarter) const
@@ -715,7 +1528,21 @@ KisSpriteLayer::Pose KisSpriteLayer::gridPose(const Pose &pose, bool *quarter) c
     return p;
 }
 
-KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &pose) const
+bool KisSpriteLayer::isExactGridTransform(const QTransform &t) const
+{
+    if (t.type() <= QTransform::TxTranslate) {
+        return qAbs(t.dx() - std::round(t.dx())) < 1e-6 && qAbs(t.dy() - std::round(t.dy())) < 1e-6;
+    }
+    auto isZeroOrUnit = [](qreal v) {
+        return qAbs(v) < 1e-6 || qAbs(qAbs(v) - 1.0) < 1e-6;
+    };
+    const bool ortho = isZeroOrUnit(t.m11()) && isZeroOrUnit(t.m12()) &&
+                       isZeroOrUnit(t.m21()) && isZeroOrUnit(t.m22()) &&
+                       qAbs(qAbs(t.m11() * t.m22() - t.m12() * t.m21()) - 1.0) < 1e-6;
+    return ortho && qAbs(t.dx() - std::round(t.dx())) < 1e-6 && qAbs(t.dy() - std::round(t.dy())) < 1e-6;
+}
+
+KisPaintDeviceSP KisSpriteLayer::renderTransform(KisPaintDeviceSP src, const QTransform &fwd, bool exactGrid) const
 {
     const KoColorSpace *cs = src->colorSpace();
     KisPaintDeviceSP dst = new KisPaintDevice(cs);
@@ -723,28 +1550,24 @@ KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &p
     const QRect bounds = src->exactBounds();
     if (bounds.isEmpty()) return dst;
 
-    // forward map in pixel-corner coordinates: p' = R S (p - c) + c + t,
-    // pivot c on the grid so moves, flips and quarter turns stay exact
-    bool quarter = false;
-    const Pose p = gridPose(pose, &quarter);
-    const bool wholeMove = p.x == std::round(p.x) && p.y == std::round(p.y);
-
-    // a plain move: the drawing's own tiles, shifted
-    if (quarter && wholeMove && std::fmod(qAbs(p.rotation), 360.0) < 1e-9 && p.scaleX > 0 && p.scaleY > 0) {
+    // Fast path: pure integer translation — CoW tile copy + offset!
+    if (fwd.type() <= QTransform::TxTranslate &&
+        qAbs(fwd.dx() - std::round(fwd.dx())) < 1e-6 &&
+        qAbs(fwd.dy() - std::round(fwd.dy())) < 1e-6) {
         KisPaintDeviceSP moved = new KisPaintDevice(*src);
-        moved->moveTo(src->x() + int(p.x), src->y() + int(p.y));
+        moved->moveTo(src->x() + int(std::round(fwd.dx())), src->y() + int(std::round(fwd.dy())));
         return moved;
     }
 
-    const QTransform fwd = poseTransform(p, pivotFor(bounds));
     bool invertible = false;
     const QTransform inv = fwd.inverted(&invertible);
     if (!invertible) return dst;
     const QRect out = fwd.mapRect(QRectF(bounds)).toAlignedRect();
-    const int ps = int(src->colorSpace()->pixelSize());
+    if (out.isEmpty()) return dst;
+    const int ps = int(cs->pixelSize());
 
-    // flips / quarter turns on the grid: every output pixel is one input pixel
-    if (quarter && wholeMove) {
+    // Fast exact pixel copy for flips & quarter turns on the integer grid
+    if (exactGrid) {
         QVector<quint8> srcBytes(bounds.width() * bounds.height() * ps);
         src->readBytes(srcBytes.data(), bounds);
         QVector<quint8> outBytes(out.width() * out.height() * ps, 0);
@@ -761,6 +1584,13 @@ KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &p
         return dst;
     }
 
+    // CUDA fast path for Smooth (Bilinear) arbitrary rotations/scales/peg chains
+    if (m_sampling == Smooth) {
+        if (KisGpuMergeHook::tryTransformDeviceProjective(src.data(), dst.data(), fwd, out, false)) {
+            return dst;
+        }
+    }
+
     KisCelSampler::Params params;
     params.kind = m_sampling == Crisp ? KisCelSampler::Cel : KisCelSampler::Bilinear;
     params.antialias = false;
@@ -770,10 +1600,8 @@ KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &p
     src->readBytes(srcBytes.data(), srcRect);
     sampler.setSource(srcBytes.constData(), srcRect);
 
-    // d(source)/d(dest) for the sampler (constant for an affine map)
     const qreal j[4] = {inv.m11(), inv.m21(), inv.m12(), inv.m22()};
     QVector<quint8> outBytes(out.width() * out.height() * ps, 0);
-    // rows split across the cores (the sampler only reads its source)
     const int threads = qBound(1, int(std::thread::hardware_concurrency()), qMax(1, out.height() / 16));
     auto rows = [&](int from, int to) {
         for (int y = from; y < to; ++y) {
@@ -792,6 +1620,15 @@ KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &p
     return dst;
 }
 
+KisPaintDeviceSP KisSpriteLayer::renderPosed(KisPaintDeviceSP src, const Pose &pose) const
+{
+    bool quarter = false;
+    const Pose p = gridPose(pose, &quarter);
+    const bool wholeMove = p.x == std::round(p.x) && p.y == std::round(p.y);
+    const QTransform fwd = poseTransform(p, pivotFor(src->exactBounds()));
+    return renderTransform(src, fwd, quarter && wholeMove);
+}
+
 qint32 KisSpriteLayer::x() const
 {
     const int px = paintDevice()->x();
@@ -808,8 +1645,6 @@ qint32 KisSpriteLayer::y() const
 
 void KisSpriteLayer::setX(qint32 x)
 {
-    // Animate mode: the Move tool keys the position, the drawing stays put;
-    // not in an image yet (the .kra loader placing the layer): the drawing's own offset
     if (m_mode == EditDrawing || !graphListener()) { paintDevice()->setX(x); return; }
     setPoseValue(KisKeyframeChannel::PositionX.id(), paintDevice()->defaultBounds()->currentTime(),
                  x - paintDevice()->x(), nullptr);
@@ -817,7 +1652,6 @@ void KisSpriteLayer::setX(qint32 x)
 
 void KisSpriteLayer::setY(qint32 y)
 {
-    // not in an image yet (the .kra loader placing the layer): the drawing's own offset
     if (m_mode == EditDrawing || !graphListener()) { paintDevice()->setY(y); return; }
     setPoseValue(KisKeyframeChannel::PositionY.id(), paintDevice()->defaultBounds()->currentTime(),
                  y - paintDevice()->y(), nullptr);
@@ -827,26 +1661,42 @@ void KisSpriteLayer::setY(qint32 y)
 
 void KisSpriteLayer::switchDrawingSet(KisNodeSP newSet)
 {
-    resolvePending();
-    KisImageSP img = image().toStrongRef();
-    const QList<int> oldDrawings = drawings();
-    const QString oldUuid = m_setUuid;
-    setDrawingSet(newSet);
-    const QList<int> newDrawings = drawings();
-    QHash<QString, int> byName;
-    for (int d : newDrawings) {
-        const QString n = drawingName(img, m_setUuid, d);
-        if (!n.isEmpty()) byName.insert(n, d);
-    }
-    for (auto it = m_frameDrawing.begin(); it != m_frameDrawing.end(); ++it) {
-        const int d = it.value();
-        if (d < 0) continue;
-        const QString n = drawingName(img, oldUuid, d);
-        if (!n.isEmpty() && byName.contains(n)) {
-            it.value() = byName.value(n);
-        } else {
-            const int at = oldDrawings.indexOf(d);
-            it.value() = (at >= 0 && at < newDrawings.size()) ? newDrawings[at] : NoDrawing;
+    {
+        QMutexLocker ml(&m_mapMutex);
+        resolvePending();
+        KisImageSP img = image().toStrongRef();
+        const QList<int> oldDrawings = drawings();
+        const QString oldUuid = m_setUuid;
+        QHash<int, int> ownToOldDrawing;
+        for (auto it = m_frameToSetFrameId.begin(); it != m_frameToSetFrameId.end(); ++it) {
+            ownToOldDrawing.insert(it.key(), drawingTimeOfSetFrame(it.value()));
+        }
+
+        setDrawingSet(newSet);
+        const bool newIsGroup = isSymbolGroup();
+        const QList<int> newDrawings = drawings();
+        QHash<QString, int> byName;
+        for (int d : newDrawings) {
+            const QString n = drawingName(img, m_setUuid, d);
+            if (!n.isEmpty()) byName.insert(n, d);
+        }
+        for (auto it = ownToOldDrawing.begin(); it != ownToOldDrawing.end(); ++it) {
+            const int d = it.value();
+            if (d < 0) {
+                m_frameToSetFrameId.insert(it.key(), d);
+                continue;
+            }
+            int mappedDrawing = NoDrawing;
+            const QString n = drawingName(img, oldUuid, d);
+            if (!n.isEmpty() && byName.contains(n)) {
+                mappedDrawing = byName.value(n);
+            } else {
+                const int at = oldDrawings.indexOf(d);
+                mappedDrawing = (at >= 0 && at < newDrawings.size()) ? newDrawings[at] : NoDrawing;
+            }
+            const int newId = (mappedDrawing == NoDrawing) ? NoDrawing
+                                                           : (newIsGroup ? mappedDrawing : setFrameIdOf(mappedDrawing));
+            m_frameToSetFrameId.insert(it.key(), newId >= 0 ? newId : NoDrawing);
         }
     }
     resyncAll();
@@ -854,65 +1704,38 @@ void KisSpriteLayer::switchDrawingSet(KisNodeSP newSet)
 
 void KisSpriteLayer::resyncAll()
 {
-    m_seenSeq.clear();
     resolvePending();
-    KisRasterKeyframeChannel *ch = rasterChannel(this);
-    if (!ch) return;
-    QSet<int> done;
-    for (int t : ch->allKeyframeTimes()) {
-        KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
-        if (!kf || done.contains(kf->frameID())) continue;
-        done.insert(kf->frameID());
-        const int d = m_frameDrawing.value(kf->frameID(), -1);
-        if (d < 0) continue;
-        if (KisPaintDeviceSP px = drawingPixels(d)) paintDevice()->framesInterface()->uploadFrame(kf->frameID(), px);
-    }
+    m_poseRevision.fetchAndAddOrdered(1);
     setDirty();
     if (KisImageSP img = image().toStrongRef()) {
         img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
     }
+    notifyDependentSprites(-1);
 }
 
 void KisSpriteLayer::syncChanged()
 {
     KisNodeSP set = drawingSet();
-    KisRasterKeyframeChannel *setCh = rasterChannel(set);
-    KisRasterKeyframeChannel *ch = rasterChannel(this);
-    if (!setCh || !ch || !set->paintDevice()) return;
+    if (!set) return;
     resolvePending();
 
-    if (pushBackEdit()) return;      // edited here: the set now follows this layer
-
-    // edits land on the set's current frame; its sequence number says
-    // whether that drawing changed since it was last copied
-    KisPaintDeviceSP setDev = set->paintDevice();
-    const int setFrame = setDev->framesInterface()->currentFrameId();
-    const int seq = setDev->sequenceNumber();
-    // first look at this frame: just remember it. Copying here would
-    // overwrite an edit made on the sprite before anything was recorded.
-    if (!m_seenSeq.contains(setFrame)) { m_seenSeq.insert(setFrame, seq); return; }
-    if (m_seenSeq.value(setFrame) == seq) return;
-    m_seenSeq.insert(setFrame, seq);
-
-    const QSet<int> drawingsOfFrame = setCh->timesForFrameID(setFrame);   // clones share it
-    QList<int> changedTimes;
-    QSet<int> done;
-    for (int t : ch->allKeyframeTimes()) {
-        KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
-        if (!kf || done.contains(kf->frameID())) continue;
-        done.insert(kf->frameID());
-        const int d = m_frameDrawing.value(kf->frameID(), -1);
-        if (!drawingsOfFrame.contains(d)) continue;
-        if (KisPaintDeviceSP px = drawingPixels(d)) {
-            paintDevice()->framesInterface()->uploadFrame(kf->frameID(), px);
-            m_ownSeq.remove(kf->frameID());
-            changedTimes += ch->timesForFrameID(kf->frameID()).values();
-        }
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(set.data())) {
+        const quint64 h = groupSequenceHash(grp);
+        if (m_lastSetSeq == h) return;
+        m_lastSetSeq = h;
+        resyncAll();
+        return;
     }
-    if (changedTimes.isEmpty()) return;
-    m_ownSeq.insert(paintDevice()->framesInterface()->currentFrameId(), paintDevice()->sequenceNumber());
-    setDirty();
-    invalidateTimes(changedTimes);
+
+    KisPaintDeviceSP setDev = set->paintDevice();
+    if (!setDev || !setDev->framesInterface()) return;
+
+    const quint64 seq = quint64(setDev->sequenceNumber());
+    if (m_lastSetSeq == seq) return;
+    m_lastSetSeq = seq;
+
+    const int activeSetFrame = setDev->framesInterface()->currentFrameId();
+    invalidateSetFrame(activeSetFrame);
 }
 
 void KisSpriteLayer::invalidateTimes(const QList<int> &times)
@@ -926,24 +1749,40 @@ void KisSpriteLayer::invalidateTimes(const QList<int> &times)
 
 void KisSpriteLayer::slotImageModified()
 {
-    if (m_syncQueued) return;
-    m_syncQueued = true;
-    QTimer::singleShot(0, this, [this]() {
-        m_syncQueued = false;
-        KisImageSP img = image().toStrongRef();
-        if (!img) return;
-        if (!img->tryBarrierLock()) {               // a stroke is running: after it
-            m_syncQueued = true;
-            QTimer::singleShot(50, this, [this]() { m_syncQueued = false; slotImageModified(); });
-            return;
+    syncChanged();
+}
+
+KisPaintDeviceSP KisSpriteLayer::materializeForSave() const
+{
+    QMutexLocker ml(&m_mapMutex);
+    resolvePending();
+    KisRasterKeyframeChannel *ch = rasterChannel(this);
+    KisPaintDeviceSP own = paintDevice();
+    if (!ch || !own || m_setUuid.isEmpty()) return KisPaintDeviceSP();
+
+    // Clone own device WITH ALL FRAMES (preserving exact raster keyframe channel & clone frameIDs)
+    // and populate each unique referenced frameID from the drawing set (single-layer
+    // or multi-layer KisGroupLayer symbol!) so vanilla Krita opens the .kra with
+    // full rendered cloned frames intact.
+    KisPaintDeviceSP out = new KisPaintDevice(*own, KritaUtils::CopyAllFrames);
+    if (!out->framesInterface()) return KisPaintDeviceSP();
+    QSet<int> done;
+    for (int t : ch->allKeyframeTimes()) {
+        KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
+        if (!kf || done.contains(kf->frameID())) continue;
+        done.insert(kf->frameID());
+        const int targetId = m_frameToSetFrameId.value(kf->frameID(), -1);
+        if (targetId < 0) continue;
+        if (KisPaintDeviceSP px = drawingPixelsBySetFrameId(targetId)) {
+            out->framesInterface()->uploadFrame(kf->frameID(), px);
         }
-        syncChanged();
-        img->unlock();
-    });
+    }
+    return out;
 }
 
 void KisSpriteLayer::saveSpriteAttributes(QDomElement &element) const
 {
+    QMutexLocker ml(&m_mapMutex);
     resolvePending();
     element.setAttribute(ATTR_SET, m_setUuid);
     QStringList pairs;
@@ -960,7 +1799,12 @@ void KisSpriteLayer::saveSpriteAttributes(QDomElement &element) const
     element.setAttribute(ATTR_MODE, m_mode == EditDrawing ? "edit" : "animate");
     element.setAttribute(ATTR_SAMPLING, m_sampling == Smooth ? "smooth" : "crisp");
     if (m_hasPivot) element.setAttribute(ATTR_PIVOT, QString("%1,%2").arg(int(m_pivot.x())).arg(int(m_pivot.y())));
-    // x()/y() include the pose in Animate mode; the file keeps the drawing's own offset
+    if (!m_parentUuid.isEmpty()) {
+        element.setAttribute(ATTR_PARENT, m_parentUuid);
+        if (m_parentHook >= 1) {
+            element.setAttribute(ATTR_PARENT_HOOK, m_parentHook);
+        }
+    }
     element.setAttribute("x", paintDevice()->x());
     element.setAttribute("y", paintDevice()->y());
 }
@@ -972,12 +1816,18 @@ bool KisSpriteLayer::isSpriteElement(const QDomElement &element)
 
 void KisSpriteLayer::loadSpriteAttributes(const QDomElement &element)
 {
+    QMutexLocker ml(&m_mapMutex);
     m_setUuid = element.attribute(ATTR_SET);
     m_mode = element.attribute(ATTR_MODE) == "edit" ? EditDrawing : Animate;
     m_sampling = element.attribute(ATTR_SAMPLING) == "smooth" ? Smooth : Crisp;
     const QStringList pivot = element.attribute(ATTR_PIVOT).split(',');
     m_hasPivot = pivot.size() == 2;
     if (m_hasPivot) m_pivot = QPointF(pivot[0].toInt(), pivot[1].toInt());
+    m_parentUuid = element.attribute(ATTR_PARENT);
+    m_parentPeg = KisNodeWSP();
+    m_parentHook = element.hasAttribute(ATTR_PARENT_HOOK)
+                       ? qBound(0, element.attribute(ATTR_PARENT_HOOK).toInt(), MaxHookIndex)
+                       : 0;
     m_set = KisNodeWSP();
     m_pending.clear();
     for (const QString &pair : element.attribute(ATTR_DRAWINGS).split(',', Qt::SkipEmptyParts)) {

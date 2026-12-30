@@ -1,5 +1,6 @@
 set(kritaanimtools_SOURCES
     AnimScrubber.cpp
+    AnimShiftTrace.cpp
     AnimTimelineRuler.cpp
     AnimToolsPlugin.cpp
 )

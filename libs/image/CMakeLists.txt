@@ -272,6 +272,7 @@ set(kritaimage_LIB_SRCS
    KisOptimizedByteArray.cpp
    kis_paint_layer.cc
    KisSpriteLayer.cpp
+   KisXsheetTimingOps.cpp
    kis_perspective_math.cpp
    kis_pixel_selection.cpp
    kis_processing_information.cpp

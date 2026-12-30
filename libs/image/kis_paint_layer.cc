@@ -165,12 +165,18 @@ void KisPaintLayer::copyOriginalToProjection(const KisPaintDeviceSP original,
             m_d->onionSkinVisibleOverride &&
             !m_d->paintDevice->defaultBounds()->externalFrameActive()) {
 
-        KisPaintDeviceSP skins = m_d->onionSkinCache.projection(m_d->paintDevice);
+        KisPaintDeviceSP skins = cachedOnionSkinProjection();
 
-        KisPainter gcDest(projection);
-        gcDest.setCompositeOpId(COMPOSITE_BEHIND);
-        gcDest.bitBlt(rect.topLeft(), skins, rect);
-        gcDest.end();
+        const auto flipMode = KisOnionSkinCompositor::instance()->shiftTraceFlipMode();
+        if (skins && KisOnionSkinCompositor::instance()->shiftTraceEnabled() &&
+            flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
+            KisPainter::copyAreaOptimized(rect.topLeft(), skins, projection, rect);
+        } else if (skins) {
+            KisPainter gcDest(projection);
+            gcDest.setCompositeOpId(COMPOSITE_BEHIND);
+            gcDest.bitBlt(rect.topLeft(), skins, rect);
+            gcDest.end();
+        }
     }
 
     if (!m_d->contentChannel ||

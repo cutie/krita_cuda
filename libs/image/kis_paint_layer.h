@@ -124,7 +124,7 @@ public:
      * @return true if onion skins should be rendered on this layer
      */
     bool onionSkinEnabled() const;
-    KisPaintDeviceSP cachedOnionSkinProjection() const;
+    virtual KisPaintDeviceSP cachedOnionSkinProjection() const;
 
     /**
      * @param state whether onion skins should be rendered

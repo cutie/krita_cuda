@@ -13,6 +13,7 @@
 #include <kis_types.h>
 
 class AnimScrubber;
+class AnimShiftTrace;
 class AnimTimelineRuler;
 
 class AnimToolsPlugin : public KisActionPlugin
@@ -43,12 +44,25 @@ private Q_SLOTS:
     void slotStepBack();
     void slotStepForward();
 
+    void slotShiftTraceToggle();
+    void slotShiftTraceEdit();
+    void slotShiftTraceReset();
+    void slotShiftTraceFlipPrev();
+    void slotShiftTraceFlipNext();
+
+    void slotXsheetStep(int step);
+    void slotXsheetReverse();
+    void slotXsheetSwing();
+    void slotXsheetCycle();
+
 private:
     AnimTimelineRuler *ensureRuler();
     void jumpToKeyframeIndex(int oneBasedIndex);
     void applyFrameLockState(KisNodeSP node);
+    bool activeClipRange(int &outStart, int &outEnd) const;
 
     AnimScrubber *m_scrubber = nullptr;
+    AnimShiftTrace *m_shiftTrace = nullptr;
     QPointer<AnimTimelineRuler> m_ruler;
 
     QSet<QUuid> m_lockedLayers;

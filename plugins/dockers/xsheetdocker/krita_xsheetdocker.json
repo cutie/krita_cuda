@@ -1,0 +1,9 @@
+{
+    "Id": "Xsheet Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritaxsheetdocker",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}

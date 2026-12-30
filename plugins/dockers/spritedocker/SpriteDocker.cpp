@@ -74,7 +74,7 @@ QListWidgetItem *stripItem(QListWidget *strip, const QIcon &icon, const QString 
 }
 
 SpriteDock::SpriteDock()
-    : QDockWidget(i18n("Sprites"))
+    : QDockWidget(i18n("OpenToonz: Sprites"))
 {
     QWidget *page = new QWidget(this);
     QVBoxLayout *v = new QVBoxLayout(page);
@@ -205,12 +205,30 @@ SpriteDock::SpriteDock()
     m_interp = new QComboBox(m_poseBox);
     m_interp->addItems({i18n("Hold"), i18n("Linear"), i18n("Smooth")});
     m_interp->setToolTip(i18n("How the pose keys on this frame lead to the next key. Curves: Animation Curves docker."));
-    pose->addRow(i18n("To next key:"), m_interp);
+    m_step = new QComboBox(m_poseBox);
+    m_step->addItems({i18n("1s"), i18n("2s"), i18n("3s"), i18n("4s")});
+    m_step->setToolTip(i18n("OpenToonz curve step: hold tweened pose values on 1s, 2s, 3s, or 4s."));
+    QHBoxLayout *interpRow = new QHBoxLayout();
+    interpRow->addWidget(m_interp, 1);
+    interpRow->addWidget(m_step);
+    pose->addRow(i18n("To next key:"), interpRow);
     m_sampling = new QComboBox(m_poseBox);
     m_sampling->addItems({i18n("Crisp (no new colours)"), i18n("Smooth")});
     m_sampling->setToolTip(i18n("How rotated / scaled poses are resampled. Moves, flips and quarter turns are "
                                 "exact either way."));
     pose->addRow(i18n("Sampling:"), m_sampling);
+    m_parentPeg = new QComboBox(m_poseBox);
+    m_parentPeg->setToolTip(i18n("OpenToonz Pegbar parent: inherit world transform from another sprite or attach to a layer's hook."));
+    m_parentHook = new QComboBox(m_poseBox);
+    m_parentHook->addItem(i18n("Pegbar"), 0);
+    for (int h = 1; h <= KisSpriteLayer::MaxHookIndex; ++h) {
+        m_parentHook->addItem(QStringLiteral("H%1").arg(h), h);
+    }
+    m_parentHook->setToolTip(i18n("Attachment hook on parent layer (Pegbar = inherit transform only; H1..H8 = pin pivot to parent drawing hook)."));
+    QHBoxLayout *pegRow = new QHBoxLayout();
+    pegRow->addWidget(m_parentPeg, 1);
+    pegRow->addWidget(m_parentHook);
+    pose->addRow(i18n("Parent:"), pegRow);
     QHBoxLayout *keyRow = new QHBoxLayout();
     m_key = new QPushButton(i18n("Key Pose"), m_poseBox);
     m_key->setToolTip(i18n("Key the whole pose on this frame"));
@@ -317,9 +335,15 @@ SpriteDock::SpriteDock()
     connect(m_pivotY, &QDoubleSpinBox::valueChanged, this,
             [this](double v) { setPivot(QPointF(m_pivotX->value(), v)); });
     connect(m_pivotCentre, &QToolButton::clicked, this, [this]() {
-        if (KisSpriteLayerSP s = sprite()) setPivot(KisSpriteLayer::boundsPivot(s->paintDevice()->exactBounds()));
+        if (KisSpriteLayerSP s = sprite()) {
+            const QRect b = s->original() ? s->original()->exactBounds() : s->paintDevice()->exactBounds();
+            if (!b.isEmpty()) setPivot(KisSpriteLayer::boundsPivot(b));
+        }
     });
     connect(m_interp, qOverload<int>(&QComboBox::activated), this, &SpriteDock::setInterpolation);
+    connect(m_step, qOverload<int>(&QComboBox::activated), this, &SpriteDock::setCurveStep);
+    connect(m_parentPeg, qOverload<int>(&QComboBox::activated), this, [this](int) { onParentChanged(); });
+    connect(m_parentHook, qOverload<int>(&QComboBox::activated), this, [this](int) { onParentChanged(); });
     connect(m_key, &QPushButton::clicked, this, [this]() {
         KisSpriteLayerSP s = sprite();
         if (!s) return;
@@ -453,7 +477,10 @@ void SpriteDock::refreshMode()
     m_strip->setToolTip(animate ? i18n("Click: show this drawing from the current frame on. Double-click: rename.")
                                 : i18n("Click: edit this drawing (it is shown from the current frame on). "
                                        "Double-click: rename."));
-    m_editInfo->setText(i18n("Switch back to <b>Animate</b> to pose the sprite again."));
+    m_editInfo->setText(s->isSymbolGroup()
+        ? i18n("<b>Multi-layer symbol:</b> paint on layers inside <b>%1</b> in the Layers docker — all instances update live.",
+               s->drawingSet() ? s->drawingSet()->name() : QString())
+        : i18n("Switch back to <b>Animate</b> to pose the sprite again."));
 }
 
 void SpriteDock::refreshStrip()
@@ -463,12 +490,23 @@ void SpriteDock::refreshStrip()
     KisImageSP img = image();
     if (!s || !img) return;
 
-    // sets: every animated paint layer that is not a sprite
+    // Drawing sets: animated paint layers (TXshSimpleLevel) AND non-root group layers (TXshChildLevel multi-layer symbols)
+    const QSignalBlocker bSet(m_set);
     m_set->clear();
     KisLayerUtils::recursiveApplyNodes(img->root(), [&](KisNodeSP node) {
-        if (qobject_cast<KisSpriteLayer *>(node.data()) || !qobject_cast<KisPaintLayer *>(node.data())) return;
-        if (!node->getKeyframeChannel(KisKeyframeChannel::Raster.id())) return;
-        m_set->addItem(node->name(), node->uuid().toString());
+        if (node == img->root() || node.data() == s.data() || qobject_cast<KisSpriteLayer *>(node.data())) return;
+        if (qobject_cast<KisPaintLayer *>(node.data())) {
+            if (!node->getKeyframeChannel(KisKeyframeChannel::Raster.id())) return;
+            m_set->addItem(node->name(), node->uuid().toString());
+        } else if (qobject_cast<KisGroupLayer *>(node.data())) {
+            // Skip ancestor groups of this sprite to avoid trivial self-containment
+            for (KisNodeSP p = s->parent(); p; p = p->parent()) {
+                if (p == node) return;
+            }
+            m_set->addItem(i18n("[Symbol] %1", node->name()), node->uuid().toString());
+        } else {
+            return;
+        }
         if (node->uuid().toString() == s->drawingSetUuid()) m_set->setCurrentIndex(m_set->count() - 1);
     });
 
@@ -511,18 +549,44 @@ void SpriteDock::refreshPose()
     m_scale->setValue(qAbs(p.scaleX));
     m_flipH->setChecked(p.scaleX < 0);
     m_flipV->setChecked(p.scaleY < 0);
-    // interpolation of this frame's key (first pose channel that has one)
+    // interpolation & curve step of this frame's key (first pose channel that has one)
     int mode = 0;
+    int step = 1;
     for (const QString &id : KisSpriteLayer::poseChannelIds()) {
         auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(s->getKeyframeChannel(id));
         if (KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(t) : KisScalarKeyframeSP()) {
             mode = int(kf->interpolationMode());
+            step = qBound(1, kf->step(), 4);
             break;
         }
     }
     m_interp->setCurrentIndex(mode);
     m_interp->setEnabled(keyed);
+    m_step->setCurrentIndex(step - 1);
+    m_step->setEnabled(keyed && mode != int(KisScalarKeyframe::Constant));
     m_reset->setEnabled(keyed);
+
+    // Refresh Pegbar parent & hook selectors
+    if (KisImageSP img = image()) {
+        const QSignalBlocker bp(m_parentPeg), bh(m_parentHook);
+        m_parentPeg->clear();
+        m_parentPeg->addItem(i18n("None"), QString());
+        int selIdx = 0;
+        KisLayerUtils::recursiveApplyNodes(img->root(), [&](KisNodeSP node) {
+            if (node == img->root() || node.data() == s.data()) return;
+            const bool isSp = qobject_cast<KisSpriteLayer *>(node.data()) != nullptr;
+            const bool isPl = !isSp && qobject_cast<KisPaintLayer *>(node.data()) != nullptr;
+            if (!isSp && !isPl) return;
+            const QString label = isSp ? i18n("[Sprite] %1", node->name()) : node->name();
+            m_parentPeg->addItem(label, node->uuid().toString());
+            if (node->uuid().toString() == s->parentPegUuid()) {
+                selIdx = m_parentPeg->count() - 1;
+            }
+        });
+        m_parentPeg->setCurrentIndex(selIdx);
+        m_parentHook->setCurrentIndex(qBound(0, s->parentHookIndex(), KisSpriteLayer::MaxHookIndex));
+        m_parentHook->setEnabled(selIdx > 0);
+    }
     // and keep the strip's selection on the drawing shown now
     const int shown = s->drawingAt(t);
     for (int i = 0; i < m_strip->count(); ++i) {
@@ -635,6 +699,34 @@ void SpriteDock::setInterpolation(int mode)
             }
         }
     });
+}
+
+void SpriteDock::setCurveStep(int index)
+{
+    KisSpriteLayerSP s = sprite();
+    if (!s) return;
+    const int t = currentTime();
+    const int step = qBound(1, index + 1, 4);
+    undoable(kundo2_i18n("Sprite Pose Step"), [s, t, step](KUndo2Command *parent) mutable {
+        for (const QString &id : KisSpriteLayer::poseChannelIds()) {
+            auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(s->getKeyframeChannel(id));
+            if (KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(t) : KisScalarKeyframeSP()) {
+                kf->setStep(step, parent);
+            }
+        }
+    });
+}
+
+void SpriteDock::onParentChanged()
+{
+    KisSpriteLayerSP s = sprite();
+    KisImageSP img = image();
+    if (!s || !img || m_updating) return;
+    const QString uuid = m_parentPeg->currentData().toString();
+    KisNodeSP parentNode = uuid.isEmpty() ? KisNodeSP() : KisLayerUtils::findNodeByUuid(img->root(), QUuid(uuid));
+    const int hookIdx = parentNode ? m_parentHook->currentData().toInt() : 0;
+    s->setParentPeg(parentNode, hookIdx);
+    refreshPose();
 }
 
 // ---- instances -----------------------------------------------------------

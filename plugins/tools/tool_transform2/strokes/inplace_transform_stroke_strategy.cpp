@@ -214,7 +214,19 @@ InplaceTransformStrokeStrategy::InplaceTransformStrokeStrategy(ToolTransformArgs
     m_d->mode = mode;
     m_d->filterId = filterId;
     m_d->forceReset = forceReset;
-    m_d->rootNodes = rootNodes;
+    // In Edit Drawing mode, zero-copy sprites edit their underlying drawing set directly
+    KisNodeList resolvedRoots;
+    resolvedRoots.reserve(rootNodes.size());
+    for (const KisNodeSP &n : rootNodes) {
+        if (const KisSpriteLayer *sp = dynamic_cast<const KisSpriteLayer *>(n.data())) {
+            if (sp->mode() == KisSpriteLayer::EditDrawing && sp->drawingSet()) {
+                resolvedRoots.append(sp->drawingSet());
+                continue;
+            }
+        }
+        resolvedRoots.append(n);
+    }
+    m_d->rootNodes = resolvedRoots;
     m_d->selection = selection;
     m_d->externalSource = externalSource;
     m_d->updatesFacade = updatesFacade;

@@ -5,6 +5,8 @@
  */
 
 #include "KisAnimTimelineFramesModel.h"
+#include "KisLevelCast.h"
+#include "KisSpriteLayer.h"
 #include <QFont>
 #include <QSize>
 #include <QColor>
@@ -587,6 +589,8 @@ QStringList KisAnimTimelineFramesModel::mimeTypes() const
 {
     QStringList types;
     types << QLatin1String("application/x-krita-frame");
+    types << QLatin1String(KisLevelCast::MIME_LEVEL);
+    types << QLatin1String(KisLevelCast::MIME_DRAWINGS);
     return types;
 }
 

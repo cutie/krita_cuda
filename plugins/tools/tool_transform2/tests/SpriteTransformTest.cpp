@@ -155,7 +155,9 @@ private Q_SLOTS:
         s.sprite->setMode(KisSpriteLayer::EditDrawing);
         runTransform(s.image, s.sprite, QPointF(10, 0), 0);
         QVERIFY(!s.sprite->hasPoseKeyAt(0));
-        QCOMPARE(s.sprite->paintDevice()->exactBounds(), QRect(50, 40, 20, 10));
+        // Zero-copy sprite redirects Edit Drawing transforms straight onto the drawing set
+        QCOMPARE(s.set->paintDevice()->exactBounds(), QRect(50, 40, 20, 10));
+        QCOMPARE(s.sprite->original()->exactBounds(), QRect(50, 40, 20, 10));
     }
 };
 

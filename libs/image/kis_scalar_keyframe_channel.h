@@ -74,6 +74,10 @@ public:
     QPointF leftTangent() const;
     QPointF rightTangent() const;
 
+    /// OpenToonz-style per-segment curve step (1 = every frame, 2 = on 2s, 3 = on 3s, etc.).
+    void setStep(int step, KUndo2Command* parentUndoCmd = nullptr);
+    int step() const;
+
     void setLimits(QSharedPointer<ScalarKeyframeLimits> limits);
 
     /** @brief For now, scalar keyframes have a callback connection to
@@ -94,6 +98,7 @@ private:
     TangentsMode m_tangentsMode;
     QPointF m_leftTangent; /**< Controls part of between this and PREVIOUS keyframe. */
     QPointF m_rightTangent; /**< Controls part of between this and NEXT keyframe. */
+    int m_step = 1; /**< Per-segment hold step (1 = smooth every frame, 2 = 2s, 3 = 3s). */
 
     /** Weak pointer back to the owning channel's limits,
      * optionally used when setting the value of a keyframe

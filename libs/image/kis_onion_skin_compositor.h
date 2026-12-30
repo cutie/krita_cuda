@@ -11,12 +11,19 @@
 #include "kritaimage_export.h"
 
 #include <QObject>
+#include <QTransform>
 
 class KRITAIMAGE_EXPORT KisOnionSkinCompositor : public QObject
 {
     Q_OBJECT
 
 public:
+    enum class ShiftTraceFlipMode {
+        None = 0,
+        PrevGhost,
+        NextGhost
+    };
+
     KisOnionSkinCompositor();
     ~KisOnionSkinCompositor() override;
     static KisOnionSkinCompositor *instance();
@@ -33,6 +40,19 @@ public:
 
     void setColorLabelFilter(QSet<int> colors);
     QSet<int> colorLabelFilter();
+
+    /// OpenToonz-style Shift & Trace: temporary viewport-only transforms on
+    /// ghostIndex 0 (previous keyframe, offset -1) and 1 (next keyframe, offset +1).
+    bool shiftTraceEnabled() const;
+    void setShiftTraceEnabled(bool enabled);
+
+    QTransform shiftTraceGhostTransform(int ghostIndex) const;
+    void setShiftTraceGhostTransform(int ghostIndex, const QTransform &transform);
+    void resetShiftTrace();
+    bool hasShiftTraceOffsets() const;
+
+    ShiftTraceFlipMode shiftTraceFlipMode() const;
+    void setShiftTraceFlipMode(ShiftTraceFlipMode mode);
 
 public Q_SLOTS:
     void configChanged();

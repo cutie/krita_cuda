@@ -18,7 +18,11 @@
 #include <QDropEvent>
 #include <QMenu>
 #include "KisSpriteDrawingMenu.h"
+#include "KisLevelCast.h"
+#include "KisXsheetTimingOps.h"
 #include "kis_image.h"
+#include "kis_image_animation_interface.h"
+#include "kis_layer_utils.h"
 #include <QScrollBar>
 #include <QScroller>
 #include <QDrag>
@@ -1233,6 +1237,11 @@ void KisAnimTimelineFramesView::dragEnterEvent(QDragEnterEvent *event)
     m_d->dragInProgress = true;
     m_d->model->setScrubState(true);
 
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        event->acceptProposedAction();
+        return;
+    }
+
     QTableView::dragEnterEvent(event);
 }
 
@@ -1240,6 +1249,11 @@ void KisAnimTimelineFramesView::dragMoveEvent(QDragMoveEvent *event)
 {
     m_d->dragInProgress = true;
     m_d->model->setScrubState(true);
+
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        event->acceptProposedAction();
+        return;
+    }
 
     QAbstractItemView::dragMoveEvent(event);
 
@@ -1273,6 +1287,34 @@ void KisAnimTimelineFramesView::dropEvent(QDropEvent *event)
 {
     m_d->dragInProgress = false;
     m_d->model->setScrubState(false);
+
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        const auto payload = KisLevelCast::decodeMime(event->mimeData());
+        KisImageSP img;
+        QModelIndex idx = indexAt(event->pos());
+        KisNodeSP targetNode = idx.isValid() ? m_d->model->nodeAt(idx) : KisNodeSP();
+        if (targetNode) img = targetNode->image().toStrongRef();
+        if (!img && m_d->model->rowCount() > 0) {
+            if (KisNodeSP first = m_d->model->nodeAt(m_d->model->index(0, 0))) {
+                img = first->image().toStrongRef();
+            }
+        }
+        if (payload.valid && img && img->root()->uuid().toString() == payload.rootUuid) {
+            KisNodeSP levelNode = KisLayerUtils::findNodeByUuid(img->root(), QUuid(payload.levelUuid));
+            if (levelNode) {
+                int col = idx.isValid() ? idx.column() : columnAt(event->pos().x());
+                if (col < 0) col = img->animationInterface()->currentUITime();
+                KisSpriteLayer *targetSprite = qobject_cast<KisSpriteLayer *>(targetNode.data());
+                KisLevelCast::exposeLevel(img, levelNode, col, targetSprite, payload.drawings, targetNode);
+                event->acceptProposedAction();
+                m_d->dragWasSuccessful = true;
+                return;
+            }
+        }
+        event->ignore();
+        m_d->dragWasSuccessful = false;
+        return;
+    }
 
     if (event->keyboardModifiers() & Qt::ControlModifier) {
         event->setDropAction(Qt::CopyAction);
@@ -1677,6 +1719,64 @@ void KisAnimTimelineFramesView::createFrameEditingMenuActions(QMenu *menu, bool 
         hold->addSeparator();
         KisActionManager::safePopulateMenu(hold, "insert_multiple_hold_frames", m_d->actionMan);
         KisActionManager::safePopulateMenu(hold, "remove_multiple_hold_frames", m_d->actionMan);
+    }
+
+    if (selectionExists && !rows.isEmpty()) {
+        QMenu *xsheet = menu->addMenu(i18nc("@item:inmenu", "Xsheet Timing"));
+        auto collectNodes = [this, rows]() -> QPair<KisImageSP, QVector<KisNodeSP>> {
+            QVector<KisNodeSP> nodes;
+            KisImageSP img;
+            for (int r : rows) {
+                KisNodeSP n = m_d->model->nodeAt(m_d->model->index(r, 0));
+                if (n && n->paintDevice() && n->paintDevice()->keyframeChannel()) {
+                    nodes.append(n);
+                    if (!img) img = n->image().toStrongRef();
+                }
+            }
+            return {img, nodes};
+        };
+
+        auto addStep = [&](const QString &label, int step) {
+            xsheet->addAction(label, [collectNodes, minColumn, maxColumn, step]() {
+                auto [img, nodes] = collectNodes();
+                if (!img) return;
+                for (const KisNodeSP &n : nodes) {
+                    KisXsheetTimingOps::runReframeOnStep(img, n, minColumn, maxColumn, step);
+                }
+            });
+        };
+        addStep(i18n("Reframe on 1s"), 1);
+        addStep(i18n("Reframe on 2s"), 2);
+        addStep(i18n("Reframe on 3s"), 3);
+        xsheet->addSeparator();
+        xsheet->addAction(i18n("Reverse Frames"), [collectNodes, minColumn, maxColumn]() {
+            auto [img, nodes] = collectNodes();
+            if (!img) return;
+            for (const KisNodeSP &n : nodes) {
+                KisXsheetTimingOps::runReverseFrames(img, n, minColumn, maxColumn);
+            }
+        });
+        xsheet->addAction(i18n("Swing (Ping-Pong)"), [collectNodes, minColumn, maxColumn]() {
+            auto [img, nodes] = collectNodes();
+            if (!img) return;
+            for (const KisNodeSP &n : nodes) {
+                KisXsheetTimingOps::runSwingFrames(img, n, minColumn, maxColumn);
+            }
+        });
+        xsheet->addAction(i18n("Cycle (+1 Repeat)"), [collectNodes, minColumn, maxColumn]() {
+            auto [img, nodes] = collectNodes();
+            if (!img) return;
+            for (const KisNodeSP &n : nodes) {
+                KisXsheetTimingOps::runCycleFrames(img, n, minColumn, maxColumn, 1);
+            }
+        });
+        xsheet->addAction(i18n("Cycle (+3 Repeats)"), [collectNodes, minColumn, maxColumn]() {
+            auto [img, nodes] = collectNodes();
+            if (!img) return;
+            for (const KisNodeSP &n : nodes) {
+                KisXsheetTimingOps::runCycleFrames(img, n, minColumn, maxColumn, 3);
+            }
+        });
     }
 
     menu->addSeparator();

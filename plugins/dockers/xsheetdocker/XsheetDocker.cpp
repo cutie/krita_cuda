@@ -1,0 +1,925 @@
+/*
+ *  SPDX-FileCopyrightText: 2026 Krita contributors
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "XsheetDocker.h"
+
+#include <QContextMenuEvent>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QToolButton>
+#include <QUuid>
+#include <QVBoxLayout>
+
+#include <KoDockFactoryBase.h>
+#include <KoDockRegistry.h>
+#include <klocalizedstring.h>
+#include <kpluginfactory.h>
+#include <kundo2command.h>
+
+#include <KisLevelCast.h>
+#include <KisSpriteDrawingMenu.h>
+#include <KisSpriteLayer.h>
+#include <KisViewManager.h>
+#include <KisXsheetTimingOps.h>
+#include <kis_command_utils.h>
+#include <kis_group_layer.h>
+#include <kis_image.h>
+#include <kis_image_animation_interface.h>
+#include <kis_keyframe_channel.h>
+#include <kis_layer_utils.h>
+#include <kis_node_manager.h>
+#include <kis_paint_layer.h>
+#include <kis_processing_applicator.h>
+#include <kis_raster_keyframe_channel.h>
+#include <kis_time_span.h>
+
+namespace {
+
+void collectSceneColumns(const KisNode *parent, QVector<KisNodeSP> &out)
+{
+    if (!parent) return;
+    for (KisNodeSP c = parent->firstChild(); c; c = c->nextSibling()) {
+        if (KisLevelCast::isLevelsRoot(c.data())) continue;
+        if (qobject_cast<KisSpriteLayer *>(c.data()) || qobject_cast<KisPaintLayer *>(c.data())) {
+            out.append(c);
+        } else if (qobject_cast<KisGroupLayer *>(c.data())) {
+            collectSceneColumns(c.data(), out);
+        }
+    }
+}
+
+QColor columnFillColor(const KisNode *node)
+{
+    if (auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
+        return sp->isSymbolGroup() ? QColor(140, 96, 152, 110) : QColor(86, 148, 96, 110);
+    }
+    return QColor(82, 132, 144, 95);
+}
+
+QColor columnHeaderColor(const KisNode *node)
+{
+    if (auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
+        return sp->isSymbolGroup() ? QColor(112, 74, 128) : QColor(64, 118, 72);
+    }
+    return QColor(64, 102, 116);
+}
+
+} // namespace
+
+// =========================================================================
+// XsheetGridWidget
+// =========================================================================
+
+XsheetGridWidget::XsheetGridWidget(QWidget *parent)
+    : QWidget(parent)
+{
+    setAcceptDrops(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setMouseTracking(true);
+
+    m_inlineEdit = new QLineEdit(this);
+    m_inlineEdit->hide();
+    connect(m_inlineEdit, &QLineEdit::returnPressed, this, &XsheetGridWidget::commitInlineEdit);
+    connect(m_inlineEdit, &QLineEdit::editingFinished, this, [this]() {
+        if (m_inlineEdit->isVisible()) cancelInlineEdit();
+    });
+}
+
+void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
+{
+    m_canvas = canvas;
+    m_selCol = -1;
+    m_selRowStart = -1;
+    m_selRowEnd = -1;
+    rebuildColumns();
+}
+
+KisImageSP XsheetGridWidget::image() const
+{
+    return m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+}
+
+KisViewManager *XsheetGridWidget::viewManager() const
+{
+    return m_canvas ? m_canvas->imageView()->viewManager() : nullptr;
+}
+
+void XsheetGridWidget::rebuildColumns()
+{
+    m_columns.clear();
+    if (KisImageSP img = image()) {
+        collectSceneColumns(img->rootLayer().data(), m_columns);
+    }
+    if (m_selCol >= m_columns.size()) {
+        m_selCol = m_columns.size() - 1;
+    }
+    updateGeometrySize();
+    update();
+}
+
+int XsheetGridWidget::totalRows() const
+{
+    int maxRow = 48;
+    if (KisImageSP img = image()) {
+        const KisTimeSpan span = img->animationInterface()->documentPlaybackRange();
+        if (span.isValid() && !span.isInfinite()) {
+            maxRow = qMax(maxRow, span.end() + 24);
+        }
+        maxRow = qMax(maxRow, img->animationInterface()->currentUITime() + 24);
+        for (const KisNodeSP &n : m_columns) {
+            if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(n->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+                maxRow = qMax(maxRow, ch->lastKeyframeTime() + 24);
+            }
+        }
+    }
+    return maxRow;
+}
+
+void XsheetGridWidget::updateGeometrySize()
+{
+    // Include one extra right-hand "+" drop column for spawning new sprite columns
+    const int w = GUTTER_W + (m_columns.size() + 1) * COL_W + 12;
+    const int h = HEADER_H + totalRows() * ROW_H + 12;
+    setMinimumSize(w, h);
+    resize(w, h);
+}
+
+int XsheetGridWidget::rowAtY(int y) const
+{
+    if (y < HEADER_H) return -1;
+    return (y - HEADER_H) / ROW_H;
+}
+
+int XsheetGridWidget::colAtX(int x) const
+{
+    if (x < GUTTER_W) return -1;
+    return (x - GUTTER_W) / COL_W;
+}
+
+QRect XsheetGridWidget::cellRect(int row, int col) const
+{
+    return QRect(GUTTER_W + col * COL_W, HEADER_H + row * ROW_H, COL_W, ROW_H);
+}
+
+QRect XsheetGridWidget::extenderHandleRect() const
+{
+    if (m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return QRect();
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    const QRect r = cellRect(r1, m_selCol);
+    return QRect(r.right() - 16, r.bottom() - 5, 16, 10);
+}
+
+void XsheetGridWidget::paintEvent(QPaintEvent *event)
+{
+    QPainter p(this);
+    const QRect clip = event->rect();
+    p.fillRect(clip, QColor(36, 38, 42));
+
+    KisImageSP img = image();
+    const int curTime = img ? img->animationInterface()->currentUITime() : 0;
+    const int rows = totalRows();
+    const int rStart = qMax(0, (clip.top() - HEADER_H) / ROW_H - 1);
+    const int rEnd = qMin(rows - 1, (clip.bottom() - HEADER_H) / ROW_H + 1);
+    const KisTimeSpan clipSpan = img ? img->animationInterface()->activePlaybackRange() : KisTimeSpan();
+
+    // 1. Draw Columns (Cells)
+    for (int col = 0; col < m_columns.size(); ++col) {
+        const int x0 = GUTTER_W + col * COL_W;
+        if (x0 + COL_W < clip.left() || x0 > clip.right()) continue;
+
+        KisNodeSP node = m_columns[col];
+        KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
+        auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+        const QColor fillCol = columnFillColor(node.data());
+
+        for (int r = rStart; r <= rEnd; ++r) {
+            const QRect cr = cellRect(r, col);
+
+            bool hasExposure = false;
+            bool isKeyStart = false;
+            bool isNoDrawing = false;
+            QString label;
+
+            if (sp) {
+                const int d = sp->drawingAt(r);
+                isKeyStart = rch && !rch->keyframeAt(r).isNull();
+                if (d == KisSpriteLayer::NoDrawing) {
+                    isNoDrawing = true;
+                } else if (d >= 0) {
+                    hasExposure = true;
+                    if (isKeyStart || r == 0) {
+                        KisNodeSP set = sp->drawingSet();
+                        const QList<int> allD = set ? KisLevelCast::levelDrawings(set) : QList<int>();
+                        const int ord = allD.indexOf(d);
+                        label = set ? KisLevelCast::drawingLabel(img, set, d, ord) : QString::number(d + 1);
+                    }
+                }
+            } else if (rch) {
+                isKeyStart = !rch->keyframeAt(r).isNull();
+                KisRasterKeyframeSP active = rch->activeKeyframeAt<KisRasterKeyframe>(r);
+                hasExposure = !active.isNull();
+                if (isKeyStart && active) {
+                    label = QStringLiteral("#%1").arg(active->frameID() + 1);
+                }
+            } else {
+                hasExposure = true;
+                if (r == 0) label = QStringLiteral("static");
+            }
+
+            // Cell background
+            if (hasExposure) {
+                p.fillRect(cr, fillCol);
+            } else if (isNoDrawing) {
+                p.fillRect(cr, QColor(42, 44, 48));
+            } else {
+                p.fillRect(cr, (r % 2 == 0) ? QColor(34, 36, 40) : QColor(38, 40, 44));
+            }
+
+            // Current playhead row tint
+            if (r == curTime) {
+                p.fillRect(cr, QColor(220, 165, 55, 55));
+            }
+
+            // Selection highlight
+            if (col == m_selCol && m_selRowStart >= 0) {
+                const int s0 = qMin(m_selRowStart, m_selRowEnd);
+                const int s1 = qMax(m_selRowStart, m_selRowEnd);
+                if (r >= s0 && r <= s1) {
+                    p.fillRect(cr, QColor(100, 175, 255, 85));
+                }
+            }
+
+            // Drop preview highlight
+            if (col == m_dropCol && r == m_dropRow) {
+                p.fillRect(cr, QColor(90, 220, 120, 110));
+            }
+
+            // Grid lines (bold every 6 & 12 frames like traditional Xsheets)
+            const QColor gridCol = (r % 12 == 0) ? QColor(115, 120, 130)
+                                 : (r % 6 == 0)  ? QColor(78, 82, 92)
+                                                 : QColor(52, 55, 62);
+            p.setPen(gridCol);
+            p.drawLine(cr.left(), cr.top(), cr.right(), cr.top());
+            p.setPen(QColor(58, 62, 70));
+            p.drawLine(cr.right(), cr.top(), cr.right(), cr.bottom());
+
+            // Drawing label on keyframe start, OR vertical hold line (|) through held frames!
+            if (hasExposure) {
+                if (isKeyStart || r == 0) {
+                    p.setPen(QColor(235, 240, 245));
+                    p.drawText(cr.adjusted(5, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, label);
+                } else {
+                    // Signature OpenToonz vertical hold line
+                    p.setPen(QPen(QColor(220, 230, 235, 140), 1.2));
+                    const int cx = cr.left() + 14;
+                    p.drawLine(cx, cr.top(), cx, cr.bottom());
+                }
+            } else if (isNoDrawing && isKeyStart) {
+                p.setPen(QColor(150, 155, 165));
+                p.drawText(cr.adjusted(5, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("—"));
+            }
+
+            // Pose keyframe diamond on right edge for Sprite layers
+            if (sp && sp->hasPoseKeyAt(r)) {
+                const QPoint c(cr.right() - 7, cr.center().y());
+                QPolygon diam;
+                diam << QPoint(c.x(), c.y() - 4) << QPoint(c.x() + 4, c.y())
+                     << QPoint(c.x(), c.y() + 4) << QPoint(c.x() - 4, c.y());
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(255, 180, 50));
+                p.drawPolygon(diam);
+            }
+        }
+    }
+
+    // Right-hand "+" drop column for creating a new Sprite column
+    {
+        const int plusX = GUTTER_W + m_columns.size() * COL_W;
+        const QRect plusCol(plusX, HEADER_H, COL_W, rows * ROW_H);
+        p.fillRect(plusCol, (m_dropCol == m_columns.size()) ? QColor(80, 175, 100, 80) : QColor(30, 32, 36));
+        p.setPen(QPen(QColor(70, 74, 82), 1, Qt::DashLine));
+        p.drawLine(plusX + COL_W, HEADER_H, plusX + COL_W, HEADER_H + rows * ROW_H);
+    }
+
+    // Smart-Tab Extender Handle (bottom-right of selected cell block)
+    const QRect ext = extenderHandleRect();
+    if (!ext.isEmpty()) {
+        p.setPen(QColor(255, 255, 255, 220));
+        p.setBrush(QColor(70, 150, 235));
+        p.drawRoundedRect(ext, 2, 2);
+        if (m_draggingExtender && m_extenderTargetRow >= 0) {
+            const int s1 = qMax(m_selRowStart, m_selRowEnd);
+            if (m_extenderTargetRow > s1) {
+                QRect preview = cellRect(s1 + 1, m_selCol) | cellRect(m_extenderTargetRow, m_selCol);
+                p.setPen(QPen(QColor(110, 200, 255), 1.5, Qt::DashLine));
+                p.setBrush(QColor(110, 200, 255, 45));
+                p.drawRect(preview);
+            }
+        }
+    }
+
+    // 2. Left Frame Gutter
+    for (int r = rStart; r <= rEnd; ++r) {
+        const QRect gr(0, HEADER_H + r * ROW_H, GUTTER_W, ROW_H);
+        const bool inRange = clipSpan.isValid() && clipSpan.contains(r);
+        QColor bg = (r == curTime) ? QColor(205, 140, 35)
+                  : inRange        ? QColor(52, 56, 64)
+                                   : QColor(34, 36, 40);
+        p.fillRect(gr, bg);
+        p.setPen(QColor(68, 72, 80));
+        p.drawLine(gr.left(), gr.top(), gr.right(), gr.top());
+        p.drawLine(gr.right(), gr.top(), gr.right(), gr.bottom());
+
+        p.setPen((r == curTime) ? Qt::black : (r % 6 == 0 ? QColor(225, 230, 240) : QColor(150, 155, 165)));
+        p.drawText(gr.adjusted(0, 0, -6, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(r));
+    }
+
+    // 3. Top Column Headers
+    p.fillRect(QRect(0, 0, GUTTER_W, HEADER_H), QColor(42, 44, 50));
+    p.setPen(QColor(165, 170, 180));
+    p.drawText(QRect(0, 0, GUTTER_W, HEADER_H), Qt::AlignCenter, i18n("Frm"));
+
+    KisNodeSP activeNode = viewManager() ? viewManager()->activeNode() : KisNodeSP();
+    for (int col = 0; col < m_columns.size(); ++col) {
+        const QRect hr(GUTTER_W + col * COL_W, 0, COL_W, HEADER_H);
+        KisNodeSP node = m_columns[col];
+        const bool isActive = (node == activeNode);
+
+        p.fillRect(hr, columnHeaderColor(node.data()));
+        if (isActive) {
+            p.setPen(QPen(QColor(255, 215, 90), 2.0));
+            p.drawRect(hr.adjusted(1, 1, -1, -1));
+        } else {
+            p.setPen(QColor(30, 32, 36));
+            p.drawRect(hr);
+        }
+
+        // Column title
+        p.setPen(Qt::white);
+        const QString title = fontMetrics().elidedText(node->name(), Qt::ElideRight, COL_W - 8);
+        p.drawText(hr.adjusted(4, 3, -4, -24), Qt::AlignLeft | Qt::AlignVCenter, title);
+
+        // Mini toggle pills: [V] visible, [L] locked, [O] onion
+        auto drawPill = [&](int idx, const QString &txt, bool on, const QColor &onCol) {
+            const QRect pr(hr.left() + 4 + idx * 25, hr.bottom() - 20, 22, 16);
+            p.fillRect(pr, on ? onCol : QColor(36, 38, 42, 170));
+            p.setPen(on ? Qt::black : QColor(175, 180, 190));
+            p.drawText(pr, Qt::AlignCenter, txt);
+        };
+        const auto *pl = qobject_cast<const KisPaintLayer *>(node.data());
+        drawPill(0, QStringLiteral("V"), node->visible(), QColor(150, 225, 160));
+        drawPill(1, QStringLiteral("L"), node->userLocked(), QColor(235, 115, 115));
+        drawPill(2, QStringLiteral("O"), pl && pl->onionSkinEnabled(), QColor(245, 195, 95));
+    }
+
+    // "+" column header
+    {
+        const QRect hr(GUTTER_W + m_columns.size() * COL_W, 0, COL_W, HEADER_H);
+        p.fillRect(hr, QColor(44, 48, 54));
+        p.setPen(QColor(150, 160, 175));
+        p.drawText(hr, Qt::AlignCenter, i18n("+ Drop\nLevel"));
+    }
+}
+
+void XsheetGridWidget::selectCell(int row, int col, bool extendRange)
+{
+    if (row < 0) return;
+    KisImageSP img = image();
+    if (!img) return;
+
+    // Clicking Xsheet always exits Level View back to Scene View (OpenToonz TFrameHandle behavior!)
+    if (KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
+        KisLevelViewController::instance()->exitLevelView(viewManager(), false);
+    }
+
+    if (col >= 0 && col < m_columns.size()) {
+        if (extendRange && m_selCol == col && m_selRowStart >= 0) {
+            m_selRowEnd = row;
+        } else {
+            m_selCol = col;
+            m_selRowStart = row;
+            m_selRowEnd = row;
+        }
+        if (viewManager() && viewManager()->nodeManager()) {
+            viewManager()->nodeManager()->slotNonUiActivatedNode(m_columns[col]);
+        }
+    }
+    img->animationInterface()->switchCurrentTimeAsync(row);
+    update();
+}
+
+void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
+{
+    if (m_inlineEdit->isVisible()) {
+        commitInlineEdit();
+    }
+
+    const QPoint pos = event->position().toPoint();
+    if (event->button() != Qt::LeftButton) return;
+
+    // 1. Check Smart-Tab Extender Handle first
+    const QRect ext = extenderHandleRect();
+    if (!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) {
+        m_draggingExtender = true;
+        m_extenderTargetRow = qMax(m_selRowStart, m_selRowEnd);
+        update();
+        return;
+    }
+
+    // 2. Column Header clicks (activate layer OR toggle V / L / O pills)
+    if (pos.y() < HEADER_H && pos.x() >= GUTTER_W) {
+        const int col = colAtX(pos.x());
+        if (col >= 0 && col < m_columns.size()) {
+            KisNodeSP node = m_columns[col];
+            const int localX = pos.x() - (GUTTER_W + col * COL_W);
+            const int localY = pos.y();
+            if (localY >= HEADER_H - 22) {
+                if (localX >= 4 && localX <= 26) {
+                    node->setVisible(!node->visible());
+                    node->setDirty();
+                } else if (localX >= 29 && localX <= 51) {
+                    node->setUserLocked(!node->userLocked());
+                } else if (localX >= 54 && localX <= 76) {
+                    if (auto *pl = qobject_cast<KisPaintLayer *>(node.data())) {
+                        pl->setOnionSkinEnabled(!pl->onionSkinEnabled());
+                    }
+                }
+            } else if (viewManager() && viewManager()->nodeManager()) {
+                viewManager()->nodeManager()->slotNonUiActivatedNode(node);
+            }
+            update();
+        }
+        return;
+    }
+
+    // 3. Left Frame Gutter scrub
+    if (pos.x() < GUTTER_W && pos.y() >= HEADER_H) {
+        const int r = rowAtY(pos.y());
+        if (r >= 0) {
+            m_scrubbingGutter = true;
+            selectCell(r, -1, false);
+        }
+        return;
+    }
+
+    // 4. Cell selection
+    const int r = rowAtY(pos.y());
+    const int c = colAtX(pos.x());
+    if (r >= 0 && c >= 0 && c < m_columns.size()) {
+        m_selectingCells = true;
+        selectCell(r, c, event->modifiers() & Qt::ShiftModifier);
+    }
+}
+
+void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
+{
+    const QPoint pos = event->position().toPoint();
+    if (m_draggingExtender) {
+        const int r = qMax(qMax(m_selRowStart, m_selRowEnd), rowAtY(pos.y()));
+        if (r != m_extenderTargetRow) {
+            m_extenderTargetRow = r;
+            update();
+        }
+        return;
+    }
+    if (m_scrubbingGutter) {
+        const int r = qMax(0, rowAtY(pos.y()));
+        if (KisImageSP img = image()) {
+            img->animationInterface()->switchCurrentTimeAsync(r);
+            update();
+        }
+        return;
+    }
+    if (m_selectingCells) {
+        const int r = qMax(0, rowAtY(pos.y()));
+        if (r != m_selRowEnd) {
+            m_selRowEnd = r;
+            update();
+        }
+        return;
+    }
+
+    const QRect ext = extenderHandleRect();
+    setCursor((!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) ? Qt::SizeVerCursor : Qt::ArrowCursor);
+}
+
+void XsheetGridWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() != Qt::LeftButton) return;
+    if (m_draggingExtender) {
+        m_draggingExtender = false;
+        const int target = m_extenderTargetRow;
+        m_extenderTargetRow = -1;
+        applyExtenderDrag(target, event->modifiers() & Qt::ControlModifier);
+        update();
+        return;
+    }
+    m_scrubbingGutter = false;
+    m_selectingCells = false;
+}
+
+void XsheetGridWidget::applyExtenderDrag(int targetRow, bool cycleMode)
+{
+    if (m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return;
+    KisImageSP img = image();
+    if (!img) return;
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    if (targetRow <= r1) return;
+
+    KisNodeSP node = m_columns[m_selCol];
+    auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+    if (!rch) return;
+
+    if (cycleMode) {
+        // Ctrl+Drag Smart-Tab = OpenToonz auto-cycle repeat via stock clones!
+        const int span = r1 - r0 + 1;
+        const int repeats = qMax(1, (targetRow - r1 + span - 1) / span);
+        KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, repeats);
+    } else {
+        // Plain Drag Smart-Tab = extend hold of r1 down to targetRow (removing intervening keys)
+        KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+            kundo2_i18n("Xsheet: Extend Hold"),
+            [rch, r1, targetRow]() -> KUndo2Command * {
+                KUndo2Command *parent = new KUndo2Command();
+                for (int t = r1 + 1; t <= targetRow; ++t) {
+                    if (rch->keyframeAt(t)) {
+                        rch->removeKeyframe(t, parent);
+                    }
+                }
+                return parent;
+            });
+        KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                        KisStrokeJobData::BARRIER,
+                                                        KisStrokeJobData::EXCLUSIVE);
+    }
+    m_selRowEnd = targetRow;
+    updateGeometrySize();
+    update();
+}
+
+void XsheetGridWidget::mouseDoubleClickEvent(QMouseEvent *event)
+{
+    const QPoint pos = event->position().toPoint();
+    const int r = rowAtY(pos.y());
+    const int c = colAtX(pos.x());
+    if (r >= 0 && c >= 0 && c < m_columns.size()) {
+        beginInlineEdit(r, c);
+    }
+}
+
+void XsheetGridWidget::keyPressEvent(QKeyEvent *event)
+{
+    if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
+        m_selCol >= 0 && m_selCol < m_columns.size() && m_selRowStart >= 0) {
+        beginInlineEdit(m_selRowStart, m_selCol);
+        return;
+    }
+    if (event->key() == Qt::Key_Up && m_selRowStart > 0) {
+        selectCell(m_selRowStart - 1, m_selCol, event->modifiers() & Qt::ShiftModifier);
+        return;
+    }
+    if (event->key() == Qt::Key_Down && m_selRowStart >= 0) {
+        selectCell(m_selRowStart + 1, m_selCol, event->modifiers() & Qt::ShiftModifier);
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
+
+void XsheetGridWidget::beginInlineEdit(int row, int col)
+{
+    if (col < 0 || col >= m_columns.size() || row < 0) return;
+    KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(m_columns[col].data());
+    if (!sp) return;
+
+    m_editRow = row;
+    m_editCol = col;
+    const QRect cr = cellRect(row, col);
+    m_inlineEdit->setGeometry(cr.adjusted(1, 0, -1, 0));
+
+    const int d = sp->drawingAt(row);
+    QString initial;
+    if (d >= 0) {
+        KisNodeSP set = sp->drawingSet();
+        const QList<int> allD = set ? KisLevelCast::levelDrawings(set) : QList<int>();
+        const int ord = allD.indexOf(d);
+        initial = (ord >= 0) ? QString::number(ord + 1) : QString::number(d + 1);
+    }
+    m_inlineEdit->setText(initial);
+    m_inlineEdit->selectAll();
+    m_inlineEdit->show();
+    m_inlineEdit->setFocus();
+}
+
+void XsheetGridWidget::commitInlineEdit()
+{
+    if (!m_inlineEdit->isVisible()) return;
+    const QString txt = m_inlineEdit->text().trimmed();
+    m_inlineEdit->hide();
+
+    KisImageSP img = image();
+    if (!img || m_editCol < 0 || m_editCol >= m_columns.size() || m_editRow < 0) return;
+    KisSpriteLayerSP sp = qobject_cast<KisSpriteLayer *>(m_columns[m_editCol].data());
+    if (!sp) return;
+
+    int targetDrawing = KisSpriteLayer::NoDrawing;
+    if (!txt.isEmpty() && txt != QStringLiteral("-")) {
+        const QList<int> drws = sp->drawings();
+        // 1. Match by custom TFrameId label ("2a", "smile", etc.)
+        bool matched = false;
+        for (int i = 0; i < drws.size(); ++i) {
+            const QString lbl = KisLevelCast::drawingLabel(img, sp->drawingSet(), drws[i], i);
+            if (lbl.compare(txt, Qt::CaseInsensitive) == 0) {
+                targetDrawing = drws[i];
+                matched = true;
+                break;
+            }
+        }
+        // 2. Match by 1-based ordinal index ("1", "2", "3"...)
+        if (!matched) {
+            bool ok = false;
+            const int ord = txt.toInt(&ok);
+            if (ok && ord >= 1 && ord <= drws.size()) {
+                targetDrawing = drws[ord - 1];
+                matched = true;
+            }
+        }
+        if (!matched) return;
+    }
+
+    const int row = m_editRow;
+    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+        kundo2_i18n("Xsheet: Set Cell Drawing"),
+        [sp, row, targetDrawing]() mutable -> KUndo2Command * {
+            KUndo2Command *parent = new KUndo2Command();
+            sp->showDrawing(row, targetDrawing, parent);
+            return parent;
+        });
+    KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                    KisStrokeJobData::BARRIER,
+                                                    KisStrokeJobData::EXCLUSIVE);
+    // Advance down one row like OpenToonz RenameCellField!
+    selectCell(row + 1, m_editCol, false);
+}
+
+void XsheetGridWidget::cancelInlineEdit()
+{
+    m_inlineEdit->hide();
+    m_editRow = -1;
+    m_editCol = -1;
+}
+
+void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
+{
+    KisImageSP img = image();
+    if (!img) return;
+    const int r = rowAtY(event->pos().y());
+    const int c = colAtX(event->pos().x());
+    if (r < 0 || c < 0 || c >= m_columns.size()) return;
+
+    if (c != m_selCol || m_selRowStart < 0 || r < qMin(m_selRowStart, m_selRowEnd) || r > qMax(m_selRowStart, m_selRowEnd)) {
+        selectCell(r, c, false);
+    }
+
+    KisNodeSP node = m_columns[c];
+    KisSpriteLayerSP sp = qobject_cast<KisSpriteLayer *>(node.data());
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+
+    QMenu menu(this);
+    if (sp) {
+        QMenu *drawingsMenu = menu.addMenu(i18n("Show Drawing"));
+        KisSpriteDrawingMenu::populate(drawingsMenu, sp, img, r);
+        menu.addAction(i18n("Type Drawing Number..."), [this, r, c]() { beginInlineEdit(r, c); });
+        menu.addAction(i18n("Clear Cell (No Drawing)"), [img, sp, r]() {
+            KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+                kundo2_i18n("Xsheet: Clear Cell"),
+                [sp, r]() mutable -> KUndo2Command * {
+                    KUndo2Command *parent = new KUndo2Command();
+                    sp->showDrawing(r, KisSpriteLayer::NoDrawing, parent);
+                    return parent;
+                });
+            KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                            KisStrokeJobData::BARRIER,
+                                                            KisStrokeJobData::EXCLUSIVE);
+        });
+        menu.addSeparator();
+    }
+
+    if (auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+        if (r1 > r0) {
+            QMenu *timing = menu.addMenu(i18n("Xsheet Timing (%1..%2)", r0, r1));
+            timing->addAction(i18n("Reframe on 1s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 1); });
+            timing->addAction(i18n("Reframe on 2s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 2); });
+            timing->addAction(i18n("Reframe on 3s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 3); });
+            timing->addSeparator();
+            timing->addAction(i18n("Reverse Frames"), [img, node, r0, r1]() { KisXsheetTimingOps::runReverseFrames(img, node, r0, r1); });
+            timing->addAction(i18n("Swing (Ping-Pong)"), [img, node, r0, r1]() { KisXsheetTimingOps::runSwingFrames(img, node, r0, r1); });
+            timing->addAction(i18n("Cycle (+1 Repeat)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 1); });
+            timing->addAction(i18n("Cycle (+3 Repeats)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 3); });
+        }
+        if (rch->keyframeAt(r) && r > 0) {
+            menu.addAction(i18n("Remove Exposure Key"), [img, rch, r]() {
+                KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+                    kundo2_i18n("Xsheet: Remove Key"),
+                    [rch, r]() -> KUndo2Command * {
+                        KUndo2Command *parent = new KUndo2Command();
+                        rch->removeKeyframe(r, parent);
+                        return parent;
+                    });
+                KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                                KisStrokeJobData::BARRIER,
+                                                                KisStrokeJobData::EXCLUSIVE);
+            });
+        }
+    }
+
+    if (!menu.isEmpty()) {
+        menu.exec(event->globalPos());
+    }
+}
+
+void XsheetGridWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        event->acceptProposedAction();
+        return;
+    }
+    QWidget::dragEnterEvent(event);
+}
+
+void XsheetGridWidget::dragMoveEvent(QDragMoveEvent *event)
+{
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        const QPoint pos = event->position().toPoint();
+        m_dropRow = qMax(0, rowAtY(pos.y()));
+        m_dropCol = qBound(0, colAtX(pos.x()), m_columns.size());
+        event->acceptProposedAction();
+        update();
+        return;
+    }
+    QWidget::dragMoveEvent(event);
+}
+
+void XsheetGridWidget::dragLeaveEvent(QDragLeaveEvent *event)
+{
+    m_dropRow = -1;
+    m_dropCol = -1;
+    update();
+    QWidget::dragLeaveEvent(event);
+}
+
+void XsheetGridWidget::dropEvent(QDropEvent *event)
+{
+    m_dropRow = -1;
+    m_dropCol = -1;
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        KisImageSP img = image();
+        const auto payload = KisLevelCast::decodeMime(event->mimeData());
+        if (img && payload.valid && img->root()->uuid().toString() == payload.rootUuid) {
+            KisNodeSP levelNode = KisLayerUtils::findNodeByUuid(img->root(), QUuid(payload.levelUuid));
+            if (levelNode) {
+                if (KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
+                    KisLevelViewController::instance()->exitLevelView(viewManager(), false);
+                }
+                const QPoint pos = event->position().toPoint();
+                const int row = qMax(0, rowAtY(pos.y()));
+                const int col = colAtX(pos.x());
+                KisSpriteLayer *targetSprite = (col >= 0 && col < m_columns.size())
+                    ? qobject_cast<KisSpriteLayer *>(m_columns[col].data())
+                    : nullptr;
+                KisNodeSP insertAbove = (col >= 0 && col < m_columns.size()) ? m_columns[col] : KisNodeSP();
+                KisLevelCast::exposeLevel(img, levelNode, row, targetSprite, payload.drawings, insertAbove);
+                rebuildColumns();
+                event->acceptProposedAction();
+                return;
+            }
+        }
+        event->ignore();
+        update();
+        return;
+    }
+    QWidget::dropEvent(event);
+}
+
+// =========================================================================
+// XsheetDock
+// =========================================================================
+
+XsheetDock::XsheetDock()
+    : QDockWidget(i18n("OpenToonz: Xsheet"))
+{
+    QWidget *root = new QWidget(this);
+    QVBoxLayout *lay = new QVBoxLayout(root);
+    lay->setContentsMargins(2, 2, 2, 2);
+    lay->setSpacing(2);
+
+    m_scroll = new QScrollArea(root);
+    m_scroll->setWidgetResizable(false);
+    m_grid = new XsheetGridWidget(m_scroll);
+    m_scroll->setWidget(m_grid);
+    lay->addWidget(m_scroll, 1);
+    setWidget(root);
+
+    m_refreshTimer.setSingleShot(true);
+    m_refreshTimer.setInterval(80);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &XsheetDock::refreshNow);
+}
+
+void XsheetDock::setCanvas(KoCanvasBase *canvas)
+{
+    if (m_canvas) {
+        if (KisImageSP img = m_canvas->image()) {
+            disconnect(img.data(), nullptr, this, nullptr);
+            if (img->animationInterface()) {
+                disconnect(img->animationInterface(), nullptr, this, nullptr);
+            }
+        }
+    }
+    m_canvas = dynamic_cast<KisCanvas2 *>(canvas);
+    m_grid->setCanvas(m_canvas);
+    if (m_canvas) {
+        if (KisImageSP img = m_canvas->image()) {
+            connect(img.data(), &KisImage::sigImageModified, this, &XsheetDock::scheduleRefresh);
+            connect(img.data(), &KisImage::sigNodeAddedAsync, this, &XsheetDock::scheduleRefresh);
+            connect(img.data(), &KisImage::sigRemoveNodeAsync, this, &XsheetDock::scheduleRefresh);
+            if (img->animationInterface()) {
+                connect(img->animationInterface(), &KisImageAnimationInterface::sigUiTimeChanged,
+                        this, [this](int) { m_grid->update(); });
+            }
+        }
+    }
+    if (isVisible()) {
+        refreshNow();
+    } else {
+        m_dirtyWhileHidden = true;
+    }
+}
+
+void XsheetDock::showEvent(QShowEvent *event)
+{
+    QDockWidget::showEvent(event);
+    if (m_dirtyWhileHidden) {
+        m_dirtyWhileHidden = false;
+        refreshNow();
+    }
+}
+
+void XsheetDock::unsetCanvas()
+{
+    setCanvas(nullptr);
+}
+
+void XsheetDock::scheduleRefresh()
+{
+    if (!isVisible()) {
+        m_dirtyWhileHidden = true;
+        return;
+    }
+    if (!m_refreshTimer.isActive()) m_refreshTimer.start();
+}
+
+void XsheetDock::refreshNow()
+{
+    m_grid->rebuildColumns();
+}
+
+// =========================================================================
+// Plugin & Factory Registration
+// =========================================================================
+
+class XsheetDockFactory : public KoDockFactoryBase
+{
+public:
+    QString id() const override { return QStringLiteral("XsheetDocker"); }
+    DockPosition defaultDockPosition() const override { return DockRight; }
+    QDockWidget *createDockWidget() override
+    {
+        auto *dock = new XsheetDock();
+        dock->setObjectName(id());
+        return dock;
+    }
+};
+
+class XsheetDockerPlugin : public QObject
+{
+    Q_OBJECT
+public:
+    XsheetDockerPlugin(QObject *parent, const QVariantList &)
+        : QObject(parent)
+    {
+        KoDockRegistry::instance()->add(new XsheetDockFactory());
+    }
+};
+
+K_PLUGIN_FACTORY_WITH_JSON(XsheetDockerPluginFactory, "krita_xsheetdocker.json",
+                           registerPlugin<XsheetDockerPlugin>();)
+
+#include "XsheetDocker.moc"

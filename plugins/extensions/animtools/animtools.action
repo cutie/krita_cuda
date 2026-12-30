@@ -31,5 +31,18 @@
     <Action name="anim_go_to_keyframe_7"><text>Go to Keyframe 7</text><shortcut>W, 7</shortcut><isCheckable>false</isCheckable></Action>
     <Action name="anim_go_to_keyframe_8"><text>Go to Keyframe 8</text><shortcut>W, 8</shortcut><isCheckable>false</isCheckable></Action>
     <Action name="anim_go_to_keyframe_9"><text>Go to Keyframe 9</text><shortcut>W, 9</shortcut><isCheckable>false</isCheckable></Action>
+
+    <Action name="anim_shift_trace_toggle"><text>Shift &amp; Trace: Toggle On/Off</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_shift_trace_edit"><text>Shift &amp; Trace: Edit Ghosts</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_shift_trace_reset"><text>Shift &amp; Trace: Reset Ghosts</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_shift_trace_flip_prev"><text>Shift &amp; Trace: Flip Previous Ghost</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_shift_trace_flip_next"><text>Shift &amp; Trace: Flip Next Ghost</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+
+    <Action name="anim_xsheet_step_1"><text>Xsheet: Reframe on 1s (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_xsheet_step_2"><text>Xsheet: Reframe on 2s (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_xsheet_step_3"><text>Xsheet: Reframe on 3s (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_xsheet_reverse"><text>Xsheet: Reverse Frames (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_xsheet_swing"><text>Xsheet: Swing / Ping-Pong (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_xsheet_cycle"><text>Xsheet: Cycle +1 Repeat (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
   </Actions>
 </ActionCollection>

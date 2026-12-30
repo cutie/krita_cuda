@@ -1,0 +1,9 @@
+{
+    "Id": "Level Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritaleveldocker",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}

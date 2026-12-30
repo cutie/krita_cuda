@@ -20,13 +20,16 @@
 
 #include "KisSpriteLayer.h"
 #include "KisSpriteDrawingMenu.h"
+#include "KisXsheetTimingOps.h"
 #include <QMenu>
 #include <QDomDocument>
 #include <QStyle>
+#include "kis_group_layer.h"
 #include "kis_image.h"
 #include "kis_image_animation_interface.h"
 #include "kis_keyframe_channel.h"
 #include "kis_layer_utils.h"
+#include "kis_onion_skin_compositor.h"
 #include "kis_paint_layer.h"
 #include "kis_raster_keyframe_channel.h"
 #include "kis_scalar_keyframe_channel.h"
@@ -50,7 +53,7 @@ class KisSpriteLayerTest : public QObject
     {
         seek(image, t);
         KoColor c;
-        node->paintDevice()->pixel(p.x(), p.y(), &c);
+        node->original()->pixel(p.x(), p.y(), &c);
         return c.toQColor();
     }
 
@@ -176,10 +179,8 @@ private Q_SLOTS:
         QCOMPARE(at(0, 26, 22), QColor(Qt::red));
         QCOMPARE(at(0, 10, 10).alpha(), 0);
         KoColor raw;
-        sprite->paintDevice()->pixel(10, 10, &raw);
-        QCOMPARE(raw.toQColor(), QColor(Qt::green));             // unposed copy unchanged
         set->paintDevice()->pixel(10, 10, &raw);
-        QCOMPARE(raw.toQColor(), QColor(Qt::green));             // the original too
+        QCOMPARE(raw.toQColor(), QColor(Qt::green));             // the original drawing is untouched
 
         // flip horizontally (crisp): the corner mark moves to the right edge, exact
         p = KisSpriteLayer::Pose();
@@ -277,7 +278,7 @@ private Q_SLOTS:
         for (int t : {5, 10}) sprite->clearPoseKeys(t, nullptr);
         seek(image, 20);
         KoColor c;
-        sprite->paintDevice()->pixel(15, 15, &c);
+        sprite->original()->pixel(15, 15, &c);
         QCOMPARE(c.toQColor(), QColor(Qt::darkBlue));
 
         // .kra: pose channels, mode and sampling survive
@@ -308,7 +309,7 @@ private Q_SLOTS:
         sprite->setDrawingSet(set);
         sprite->showDrawing(0, 0, nullptr);
         image->waitForDone();
-        sprite->paintDevice()->fill(QRect(10, 10, 20, 6), KoColor(Qt::red, cs()));
+        set->paintDevice()->fill(QRect(10, 10, 20, 6), KoColor(Qt::red, cs()));
 
         KisSpriteLayer::Pose p;
         p.x = 5; p.y = -2; p.rotation = 90;
@@ -334,7 +335,7 @@ private Q_SLOTS:
         sprite->setDrawingSet(set);
         sprite->showDrawing(0, 0, nullptr);
         image->waitForDone();
-        QVERIFY(sprite->supportsNonIndirectPainting());  // unposed: any brush
+        QVERIFY(!sprite->supportsNonIndirectPainting());  // zero-copy linked sprite merges directly into set
 
         KisSpriteLayer::Pose flip;
         flip.scaleX = -100;
@@ -352,9 +353,9 @@ private Q_SLOTS:
         image->waitForDone();
 
         KoColor c;
-        sprite->paintDevice()->pixel(11, 12, &c);
-        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // into the drawing, mirrored back
-        sprite->paintDevice()->pixel(18, 12, &c);
+        set->paintDevice()->pixel(11, 12, &c);
+        QCOMPARE(c.toQColor(), QColor(Qt::blue));          // written directly into the drawing set, mirrored back!
+        set->paintDevice()->pixel(18, 12, &c);
         QCOMPARE(c.toQColor(), QColor(Qt::red));           // not where the unposed drawing is
         sprite->original()->pixel(18, 12, &c);
         QCOMPARE(c.toQColor(), QColor(Qt::blue));          // and shown where it was painted
@@ -368,7 +369,7 @@ private Q_SLOTS:
         sprite->setTemporaryOpacity(OPACITY_OPAQUE_F);
         sprite->mergeToLayer(sprite, nullptr, kundo2_noi18n("stroke"), -1);
         image->waitForDone();
-        QCOMPARE(sprite->paintDevice()->exactBounds(), QRect(10, 10, 15, 10));
+        QCOMPARE(set->paintDevice()->exactBounds(), QRect(10, 10, 15, 10));
         QCOMPARE(sprite->pivot(), QPointF(15, 15));
         sprite->original()->pixel(18, 12, &c);
         QCOMPARE(c.toQColor(), QColor(Qt::blue));          // the first dab has not moved
@@ -398,7 +399,7 @@ private Q_SLOTS:
         QCOMPARE(c.toQColor(), QColor(Qt::blue));
 
         sprite->setMode(KisSpriteLayer::EditDrawing);
-        QVERIFY(sprite->supportsNonIndirectPainting());   // Edit Drawing: paints the drawing directly
+        QVERIFY(!sprite->isPosed());
     }
 
     void testInstancesShareDrawingsNotPoses()
@@ -435,12 +436,15 @@ private Q_SLOTS:
         QCOMPARE(px(b, 19, 10), QColor(Qt::green));      // b: mirrored
         QVERIFY(a->poseAt(0).isIdentity());
 
-        // edit the drawing through b (Edit Drawing): the set and a follow, b stays flipped
+        // edit the drawing through b (Edit Drawing): merges directly into set, so a and b follow!
         b->setMode(KisSpriteLayer::EditDrawing);
         seek(image, 0);
-        b->rememberCurrent();
-        b->paintDevice()->fill(QRect(12, 12, 2, 2), KoColor(Qt::yellow, cs()));
-        b->syncChanged();
+        KisPaintDeviceSP editDab = b->paintDevice()->createCompositionSourceDevice();
+        editDab->fill(QRect(12, 12, 2, 2), KoColor(Qt::yellow, cs()));
+        b->setTemporaryTarget(editDab);
+        b->setTemporaryCompositeOp(COMPOSITE_OVER);
+        b->setTemporaryOpacity(OPACITY_OPAQUE_F);
+        b->mergeToLayer(b, nullptr, kundo2_noi18n("edit"), -1);
         image->waitForDone();
         b->setMode(KisSpriteLayer::Animate);
         QCOMPARE(px(a, 12, 12), QColor(Qt::yellow));
@@ -494,26 +498,36 @@ private Q_SLOTS:
         QCOMPARE(colorAt(image, sprite, 8, p), QColor(Qt::green));
         QCOMPARE(colorAt(image, sprite, 4, p), QColor(Qt::blue));       // drawing 5 untouched
 
-        // painting on the sprite itself writes back into the set's drawing,
-        // and every keyframe showing that drawing follows
+        // painting on the sprite itself writes directly into the set's drawing with atomic undo,
+        // and every keyframe showing that drawing follows immediately!
         {
             seek(image, 8);                                  // sprite shows drawing 0 here (clone of frame 0)
-            sprite->rememberCurrent();
-            sprite->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::magenta, cs()));
-            sprite->syncChanged();
+            KUndo2Command strokeUndo;
+            KisPaintDeviceSP dab = sprite->paintDevice()->createCompositionSourceDevice();
+            dab->fill(QRect(10, 10, 4, 4), KoColor(Qt::magenta, cs()));
+            sprite->setTemporaryTarget(dab);
+            sprite->setTemporaryCompositeOp(COMPOSITE_OVER);
+            sprite->setTemporaryOpacity(OPACITY_OPAQUE_F);
+            sprite->mergeToLayer(sprite, &strokeUndo, kundo2_noi18n("paint sprite"), -1);
             image->waitForDone();
             const QPoint q(11, 11);
             QCOMPARE(colorAt(image, set, 0, q), QColor(Qt::magenta));      // the set's drawing 0
             QCOMPARE(colorAt(image, sprite, 1, q), QColor(Qt::magenta));   // the other keyframe showing it
             QCOMPARE(colorAt(image, set, 5, q), QColor(Qt::blue));         // drawing 5 untouched
             QCOMPARE(colorAt(image, sprite, 4, q), QColor(Qt::blue));
-            // and a set edit afterwards still flows the other way
+            // atomic undo reverts the set AND every sprite exposure!
+            strokeUndo.undo();
+            image->waitForDone();
+            QCOMPARE(colorAt(image, set, 0, q), QColor(Qt::green));
+            QCOMPARE(colorAt(image, sprite, 8, q), QColor(Qt::green));
+            // and a set edit afterwards still flows live with zero copies
             seek(image, 0);
-            sprite->rememberCurrent();
-            set->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::green, cs()));
+            set->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::cyan, cs()));
             sprite->syncChanged();
             image->waitForDone();
-            QCOMPARE(colorAt(image, sprite, 8, q), QColor(Qt::green));
+            QCOMPARE(colorAt(image, sprite, 8, q), QColor(Qt::cyan));
+            set->paintDevice()->fill(QRect(10, 10, 4, 4), KoColor(Qt::green, cs()));
+            sprite->syncChanged();
         }
 
         // duplicating the layer keeps the link
@@ -599,6 +613,143 @@ private Q_SLOTS:
         QTest::qWait(300);
         image2->waitForDone();
         QCOMPARE(colorAt(image2, sprite2, 4, p), QColor(Qt::yellow));
+    }
+
+    void testPhase1And2And3Features()
+    {
+        QScopedPointer<KisDocument> doc(KisPart::instance()->createDocument());
+        KisImageSP image = new KisImage(new KisSurrogateUndoStore(), 64, 64, cs(), "phase123");
+        doc->setCurrentImage(image);
+        KisPaintLayerSP set = makeSet(image); // frame 0 red, frame 5 blue at (10,10,10,10)
+
+        // --- Phase 1: Xsheet Timing Ops (1s/2s, reverse, swing, cycle + undo) ---
+        auto *setCh = dynamic_cast<KisRasterKeyframeChannel *>(set->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+        QVERIFY(setCh);
+        {
+            KUndo2Command undoStep;
+            QVERIFY(KisXsheetTimingOps::reframeOnStep(setCh, 0, 5, 2, &undoStep));
+            QVERIFY(setCh->keyframeAt(0));
+            QVERIFY(setCh->keyframeAt(2));
+            QVERIFY(!setCh->keyframeAt(5));
+            undoStep.undo();
+            QVERIFY(setCh->keyframeAt(0));
+            QVERIFY(setCh->keyframeAt(5));
+        }
+        {
+            KUndo2Command undoSwing;
+            QVERIFY(KisXsheetTimingOps::swingFrames(setCh, 0, 5, &undoSwing));
+            QVERIFY(setCh->areClones(0, 6)); // returned to frame 0 as a stock clone!
+            undoSwing.undo();
+            QVERIFY(!setCh->keyframeAt(6));
+        }
+
+        // --- Phase 1: Shift & Trace compositor API ---
+        {
+            auto *comp = KisOnionSkinCompositor::instance();
+            QTransform tr;
+            tr.translate(12, -4);
+            comp->setShiftTraceGhostTransform(0, tr);
+            QVERIFY(comp->shiftTraceEnabled());
+            QVERIFY(comp->hasShiftTraceOffsets());
+            QCOMPARE(comp->shiftTraceGhostTransform(0), tr);
+            comp->resetShiftTrace();
+            QVERIFY(!comp->hasShiftTraceOffsets());
+            comp->setShiftTraceEnabled(false);
+        }
+
+        // --- Phase 2: Stable drawing IDs survive moving keyframes in the drawing set ---
+        KisSpriteLayerSP sprite = new KisSpriteLayer(image, "stable_sprite", OPACITY_OPAQUE_U8, cs());
+        image->addNode(sprite);
+        sprite->setDrawingSet(set);
+        sprite->showDrawing(0, 5, nullptr); // blue drawing (currently at set frame 5)
+        QCOMPARE(colorAt(image, sprite, 0, QPoint(15, 15)), QColor(Qt::blue));
+        // Move blue drawing from frame 5 -> frame 12 in the drawing set!
+        setCh->moveKeyframe(5, 12, nullptr);
+        QCOMPARE(sprite->drawingAt(0), 12); // automatically tracked via stable physical frameID!
+        QCOMPARE(colorAt(image, sprite, 0, QPoint(15, 15)), QColor(Qt::blue));
+        setCh->moveKeyframe(12, 5, nullptr);
+
+        // --- Phase 2: Stepped scalar curves (m_step = 2 on Linear tween) ---
+        sprite->setPoseValue(KisKeyframeChannel::PositionX.id(), 0, 0, nullptr);
+        sprite->setPoseValue(KisKeyframeChannel::PositionX.id(), 10, 10, nullptr);
+        auto *xCh = dynamic_cast<KisScalarKeyframeChannel *>(sprite->getKeyframeChannel(KisKeyframeChannel::PositionX.id()));
+        xCh->keyframeAt<KisScalarKeyframe>(0)->setInterpolationMode(KisScalarKeyframe::Linear);
+        xCh->keyframeAt<KisScalarKeyframe>(0)->setStep(2);
+        QCOMPARE(sprite->poseAt(0).x, 0.0);
+        QCOMPARE(sprite->poseAt(1).x, 0.0); // held on 2s!
+        QCOMPARE(sprite->poseAt(2).x, 2.0);
+        QCOMPARE(sprite->poseAt(3).x, 2.0); // held on 2s!
+        QCOMPARE(sprite->poseAt(4).x, 4.0);
+        sprite->clearPoseKeys(0, nullptr);
+        sprite->clearPoseKeys(10, nullptr);
+
+        // --- Phase 3A: Multi-layer KisGroupLayer symbol (OpenToonz TXshChildLevel) ---
+        KisGroupLayerSP symGroup = new KisGroupLayer(image, "char_symbol", OPACITY_OPAQUE_U8);
+        image->addNode(symGroup);
+        KisPaintLayerSP fillLayer = new KisPaintLayer(image, "fill", OPACITY_OPAQUE_U8);
+        KisPaintLayerSP lineLayer = new KisPaintLayer(image, "line", OPACITY_OPAQUE_U8);
+        image->addNode(fillLayer, symGroup);
+        image->addNode(lineLayer, symGroup);
+        fillLayer->enableAnimation();
+        lineLayer->enableAnimation();
+        auto *fCh = fillLayer->getKeyframeChannel(KisKeyframeChannel::Raster.id(), true);
+        auto *lCh = lineLayer->getKeyframeChannel(KisKeyframeChannel::Raster.id(), true);
+        if (!fCh->keyframeAt(0)) fCh->addKeyframe(0);
+        fCh->addKeyframe(4);
+        if (!lCh->keyframeAt(0)) lCh->addKeyframe(0);
+        seek(image, 0);
+        fillLayer->paintDevice()->fill(QRect(10, 10, 10, 10), KoColor(Qt::yellow, cs()));
+        lineLayer->paintDevice()->fill(QRect(10, 10, 2, 10), KoColor(Qt::black, cs()));
+        seek(image, 4);
+        fillLayer->paintDevice()->fill(QRect(10, 10, 10, 10), KoColor(Qt::cyan, cs()));
+
+        KisSpriteLayerSP symInst = new KisSpriteLayer(image, "sym_inst", OPACITY_OPAQUE_U8, cs());
+        image->addNode(symInst);
+        symInst->setDrawingSet(symGroup);
+        QVERIFY(symInst->isSymbolGroup());
+        QCOMPARE(symInst->drawings(), QList<int>({0, 4}));
+        symInst->showDrawing(0, 0, nullptr);
+        symInst->showDrawing(2, 4, nullptr);
+        QCOMPARE(colorAt(image, symInst, 0, QPoint(11, 15)), QColor(Qt::black));  // line over fill
+        QCOMPARE(colorAt(image, symInst, 0, QPoint(15, 15)), QColor(Qt::yellow)); // frame 0 fill
+        QCOMPARE(colorAt(image, symInst, 2, QPoint(11, 15)), QColor(Qt::black));  // line held from 0
+        QCOMPARE(colorAt(image, symInst, 2, QPoint(15, 15)), QColor(Qt::cyan));   // frame 4 fill
+
+        // --- Phase 3B: Pegbar parenting + Per-Drawing Hooks (H1) ---
+        KisSpriteLayerSP prop = new KisSpriteLayer(image, "prop", OPACITY_OPAQUE_U8, cs());
+        image->addNode(prop);
+        prop->setDrawingSet(set);
+        prop->showDrawing(0, 0, nullptr); // 10x10 red square at (10,10), pivot = (15,15)
+
+        // Pure Pegbar parenting: move symInst by (+10, +5) -> prop follows to (20, 15)
+        KisSpriteLayer::Pose pegPose;
+        pegPose.x = 10;
+        pegPose.y = 5;
+        symInst->setPose(0, pegPose, nullptr);
+        prop->setParentPeg(symInst, 0);
+        QCOMPARE(colorAt(image, prop, 0, QPoint(25, 20)), QColor(Qt::red));
+        QCOMPARE(colorAt(image, prop, 0, QPoint(15, 15)).alpha(), 0);
+
+        // Per-Drawing Hook H1 on symInst's drawing 0 at (30, 25):
+        // prop's pivot (15, 15) snaps to hook (30, 25) in parent space, then parent peg (+10, +5) -> (40, 30)!
+        KisSpriteLayer::setDrawingHook(image, symInst->drawingSetUuid(), 0, 1, QPointF(30, 25));
+        prop->setParentPeg(symInst, 1);
+        QCOMPARE(colorAt(image, prop, 0, QPoint(40, 30)), QColor(Qt::red));
+
+        // .kra round-trip preserves multi-layer symbol, pegbar parent, hook, and materialized frames!
+        doc->exportDocumentSync("phase3_roundtrip.kra", doc->mimeType());
+        QScopedPointer<KisDocument> doc2(KisPart::instance()->createDocument());
+        QVERIFY(doc2->loadNativeFormat("phase3_roundtrip.kra"));
+        KisImageSP img2 = doc2->image();
+        KisSpriteLayerSP sym2 = qobject_cast<KisSpriteLayer *>(
+            KisLayerUtils::findNodeByName(img2->root(), "sym_inst").data());
+        KisSpriteLayerSP prop2 = qobject_cast<KisSpriteLayer *>(
+            KisLayerUtils::findNodeByName(img2->root(), "prop").data());
+        QVERIFY(sym2 && sym2->isSymbolGroup());
+        QVERIFY(prop2 && prop2->parentPeg().data() == sym2.data() && prop2->parentHookIndex() == 1);
+        // sym2 still has pegPose (+10, +5), so its cyan fill at (10..20,10..20) sits at (20..30,15..25)
+        QCOMPARE(colorAt(img2, sym2, 2, QPoint(25, 20)), QColor(Qt::cyan));
+        QCOMPARE(colorAt(img2, prop2, 0, QPoint(40, 30)), QColor(Qt::red));
     }
 };
 
