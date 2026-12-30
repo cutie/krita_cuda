@@ -6,6 +6,9 @@
 
 #include "OkColorSpace.h"
 
+#include <KisLinkedPalette.h>
+#include <kis_image.h>
+#include <kis_types.h>
 #include <QColor>
 #include <QElapsedTimer>
 #include <QKeySequence>
@@ -75,6 +78,7 @@ public:
     void toggleRingMode();
     void toggleCanvasOverlay();
     void shopLastStroke();
+    void shopPaletteStyle(const QString &paletteId, int styleId, const QRect &avoidScreenRect = QRect());
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
@@ -138,6 +142,19 @@ private:
     bool m_applyPending = false;
     std::shared_ptr<OkShopStrokeSession> m_shopSession;
     std::shared_ptr<OkShopStrokeSession> m_lastShopSession;
+
+    struct PaletteShopState {
+        bool active {false};
+        KisImageSP image;
+        KisLinkedPalette origPalette;
+        KisLinkedPalette livePalette;
+        int styleId {0};
+        QColor origColor;
+        QColor pendingColor;
+        bool cancelled {false};
+    };
+    PaletteShopState m_paletteShop;
+    void finishPaletteShop();
 
     QElapsedTimer m_lastSTap;
     QElapsedTimer m_lastFill;

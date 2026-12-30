@@ -24,13 +24,19 @@
 #include <KoColor.h>
 #include <KoColorSpaceRegistry.h>
 #include <KisViewManager.h>
+#include <KisLevelCast.h>
+#include <KisSpriteLayer.h>
 #include <kis_action.h>
 #include <kis_action_manager.h>
 #include <kis_canvas2.h>
 #include <kis_canvas_resource_provider.h>
+#include <kis_command_utils.h>
 #include <kis_coordinates_converter.h>
 #include <kis_image.h>
+#include <kis_processing_applicator.h>
 #include <kis_selection.h>
+#include <klocalizedstring.h>
+#include <kundo2command.h>
 
 // ---------------------------------------------------------------------------
 // OkCanvasColorOverlay
@@ -269,6 +275,13 @@ OkColorPickerPopup::OkColorPickerPopup(KisViewManager *vm, QWidget *parent)
     m_toastTimer.setInterval(900);
     connect(&m_toastTimer, &QTimer::timeout, m_toast, &QLabel::hide);
 
+    connect(KisLinkedPaletteManager::instance(), &KisLinkedPaletteManager::sigRequestEditStyle,
+            this, [this](KisImage *img, const QString &palId, int sid) {
+                if (m_vm && m_vm->image() && m_vm->image().data() == img) {
+                    shopPaletteStyle(palId, sid);
+                }
+            });
+
     m_applyTimer.setSingleShot(true);
     m_applyTimer.setInterval(16);
     connect(&m_applyTimer, &QTimer::timeout, this, &OkColorPickerPopup::flushApply);
@@ -432,6 +445,90 @@ void OkColorPickerPopup::showAtCursor(const QRect &avoidScreenRect, int gap)
     setFocus();
 }
 
+void OkColorPickerPopup::shopPaletteStyle(const QString &paletteId, int styleId, const QRect &avoidScreenRect)
+{
+    if (!m_vm || !m_vm->image() || paletteId.isEmpty() || styleId <= 0) return;
+
+    if (isVisible()) {
+        close();
+    }
+    if (m_shopSession) {
+        auto prev = std::move(m_shopSession);
+        prev->finish();
+        m_lastShopSession = prev->canResume() ? prev : nullptr;
+    }
+    if (m_paletteShop.active) {
+        finishPaletteShop();
+    }
+
+    KisImageSP img = m_vm->image();
+    auto *mgr = KisLinkedPaletteManager::instance();
+    bool ok = false;
+    const KisLinkedPalette pal = mgr->paletteById(img, paletteId, &ok);
+    if (!ok) return;
+    const QColor origColor = pal.effectiveColor(styleId);
+    if (!origColor.isValid()) return;
+
+    m_paletteShop = PaletteShopState();
+    m_paletteShop.active = true;
+    m_paletteShop.image = img;
+    m_paletteShop.origPalette = pal;
+    m_paletteShop.livePalette = pal;
+    m_paletteShop.styleId = styleId;
+    m_paletteShop.origColor = origColor;
+    m_paletteShop.pendingColor = origColor;
+    m_paletteShop.cancelled = false;
+
+    if (m_vm->canvasResourceProvider()) {
+        m_vm->canvasResourceProvider()->setFGColor(KoColor(origColor, img->colorSpace()));
+    }
+
+    bool gapOk = false;
+    const int gapVal = OkColor::readSetting(QStringLiteral("shop_gap"), QStringLiteral("64")).toInt(&gapOk);
+    const int gap = gapOk ? std::clamp(gapVal, 0, 400) : 64;
+
+    showAtCursor(avoidScreenRect, gap);
+
+    const int idx = pal.indexOfStyle(styleId);
+    const QString sName = (idx >= 0) ? pal.styles[idx].name : QString::number(styleId);
+    showModeToast(QStringLiteral("#%1 %2 (live palette)").arg(styleId).arg(sName));
+}
+
+void OkColorPickerPopup::finishPaletteShop()
+{
+    if (!m_paletteShop.active) return;
+    PaletteShopState st = m_paletteShop;
+    m_paletteShop = PaletteShopState();
+
+    auto *mgr = KisLinkedPaletteManager::instance();
+    if (!st.image) return;
+
+    if (st.cancelled || !st.pendingColor.isValid() || st.pendingColor == st.origColor) {
+        mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId);
+        return;
+    }
+
+    // Restore original pixels briefly so the single undo command captures clean before -> after!
+    mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId);
+    st.livePalette.setEffectiveColor(st.styleId, st.pendingColor);
+    mgr->savePalette(st.image, st.livePalette);
+    mgr->setActiveSwatch(st.livePalette.id, st.styleId);
+
+    KisImageSP img = st.image;
+    KisLinkedPalette finalPal = st.livePalette;
+    int sid = st.styleId;
+    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+        kundo2_i18n("Edit Linked Palette Style #%1", sid),
+        [img, finalPal, sid]() -> KUndo2Command * {
+            KUndo2Command *parent = new KUndo2Command();
+            KisLinkedPaletteManager::instance()->applyPaletteRecolor(img, finalPal, sid, KisNodeSP(), parent);
+            return parent;
+        });
+    KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                    KisStrokeJobData::BARRIER,
+                                                    KisStrokeJobData::EXCLUSIVE);
+}
+
 void OkColorPickerPopup::shopLastStroke()
 {
     if (isVisible()) {
@@ -441,6 +538,51 @@ void OkColorPickerPopup::shopLastStroke()
         auto prev = std::move(m_shopSession);
         prev->finish();
         m_lastShopSession = prev->canResume() ? prev : nullptr;
+    }
+    if (m_paletteShop.active) {
+        finishPaletteShop();
+    }
+
+    // If on a palette-bound Level / Sub-Xsheet (and no active selection),
+    // shop the Linked Palette Style ID directly under the cursor!
+    if (m_vm && m_vm->image() && !m_vm->image()->globalSelection()) {
+        KisImageSP img = m_vm->image();
+        KisNodeSP target;
+        if (KisLevelViewController::instance()->isInLevelView(img)) {
+            target = KisLevelViewController::instance()->activeLevel(img);
+        }
+        if (!target) {
+            target = m_vm->activeNode();
+            if (auto *sp = qobject_cast<KisSpriteLayer *>(target.data())) {
+                if (KisNodeSP set = sp->drawingSet()) target = set;
+            }
+        }
+        auto *mgr = KisLinkedPaletteManager::instance();
+        const QString palId = target ? mgr->resolvePaletteIdForNode(img, target.data()) : QString();
+        if (!palId.isEmpty()) {
+            int sid = 0;
+            if (m_vm->canvasBase() && m_vm->canvasBase()->canvasWidget() && m_vm->canvasBase()->coordinatesConverter()) {
+                const QPoint wp = m_vm->canvasBase()->canvasWidget()->mapFromGlobal(QCursor::pos());
+                const QPoint imgPos = m_vm->canvasBase()->coordinatesConverter()->widgetToImage(QPointF(wp)).toPoint();
+                sid = mgr->styleIdAtPoint(img, target, imgPos);
+            }
+            if (sid <= 0 && mgr->activePaletteId() == palId && mgr->activeStyleId() > 0) {
+                sid = mgr->activeStyleId();
+            }
+            if (sid <= 0) {
+                bool ok = false;
+                const KisLinkedPalette pal = mgr->paletteById(img, palId, &ok);
+                if (ok && !pal.styles.isEmpty()) sid = pal.styles.first().id;
+            }
+            if (sid > 0) {
+                QRect avoid;
+                if (OkColor::readSetting(QStringLiteral("shop_avoid"), QStringLiteral("1")) != QLatin1String("0")) {
+                    avoid = docRectToGlobal(target->exactBounds());
+                }
+                shopPaletteStyle(palId, sid, avoid);
+                return;
+            }
+        }
     }
 
     auto session = std::make_shared<OkShopStrokeSession>(m_vm);
@@ -630,6 +772,13 @@ void OkColorPickerPopup::applyNow()
     if (m_canvasOverlay->isOverlayVisible()) {
         m_canvasOverlay->setColor(qc);
     }
+    if (m_paletteShop.active && m_paletteShop.image) {
+        m_paletteShop.pendingColor = qc;
+        m_paletteShop.livePalette.setEffectiveColor(m_paletteShop.styleId, qc);
+        KisLinkedPaletteManager::instance()->applyPaletteRecolor(
+            m_paletteShop.image, m_paletteShop.livePalette, m_paletteShop.styleId);
+        return;
+    }
     if (m_shopSession && m_shopSession->isReady()) {
         m_shopSession->recolor(kc);
     }
@@ -771,7 +920,14 @@ void OkColorPickerPopup::keyPressEvent(QKeyEvent *event)
         toggleCanvasOverlay();
         return;
     }
-    if (event->key() == Qt::Key_Escape || event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+    if (event->key() == Qt::Key_Escape) {
+        if (m_paletteShop.active) {
+            m_paletteShop.cancelled = true;
+        }
+        close();
+        return;
+    }
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
         close();
         return;
     }
@@ -835,6 +991,9 @@ void OkColorPickerPopup::hideEvent(QHideEvent *event)
     }
     m_tooltipTimer.stop();
     m_tooltip->hide();
+    if (m_paletteShop.active) {
+        finishPaletteShop();
+    }
     if (m_shopSession) {
         auto s = std::move(m_shopSession);
         s->finish();

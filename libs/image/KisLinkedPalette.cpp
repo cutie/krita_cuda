@@ -1101,6 +1101,79 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     }
 }
 
+bool KisLinkedPaletteManager::requestEditStyle(KisImageSP image, const QString &paletteId, int styleId)
+{
+    if (!image || paletteId.isEmpty() || styleId <= 0) return false;
+    if (receivers(SIGNAL(sigRequestEditStyle(KisImage*,QString,int))) <= 0) return false;
+    Q_EMIT sigRequestEditStyle(image.data(), paletteId, styleId);
+    return true;
+}
+
+int KisLinkedPaletteManager::styleIdAtPoint(KisImageSP image, KisNodeSP rootNode, const QPoint &imagePos) const
+{
+    if (!image || !rootNode) return 0;
+
+    auto *self = const_cast<KisLinkedPaletteManager *>(this);
+    auto sampleIdxDev = [&](KisPaintDeviceSP idxDev) -> int {
+        if (!idxDev || idxDev->exactBounds().isEmpty()) return 0;
+        // Exact pixel first, then 3x3 neighborhood for thin lineart / AA edges
+        static const QPoint offsets[9] = {
+            {0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1},
+            {-1, -1}, {1, -1}, {-1, 1}, {1, 1}
+        };
+        for (const QPoint &off : offsets) {
+            const QPoint pt = imagePos + off;
+            quint16 raw = 0;
+            idxDev->readBytes(reinterpret_cast<quint8 *>(&raw), pt.x(), pt.y(), 1, 1);
+            const quint16 sid = decodeStylePixel(raw);
+            if (sid > 0) return int(sid);
+        }
+        return 0;
+    };
+
+    QSet<QString> visited;
+    std::function<int(KisNodeSP, int)> searchNode = [&](KisNodeSP n, int forcedTime) -> int {
+        if (!n) return 0;
+        const QString uid = n->uuid().toString();
+        if (visited.contains(uid)) return 0;
+        visited.insert(uid);
+
+        if (auto *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+            KisNodeSP set = sp->drawingSet();
+            if (!set) return 0;
+            const int curTime = (forcedTime >= 0) ? forcedTime
+                : (image->animationInterface() ? image->animationInterface()->currentTime() : 0);
+            const int drw = sp->drawingAt(curTime);
+            return searchNode(set, drw >= 0 ? drw : curTime);
+        }
+
+        if (auto *pl = qobject_cast<KisPaintLayer *>(n.data())) {
+            int fid = currentLayerFrameId(pl);
+            if (forcedTime >= 0) {
+                if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(pl->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+                    KisRasterKeyframeSP kf = ch->activeKeyframeAt<KisRasterKeyframe>(forcedTime);
+                    if (kf) fid = kf->frameID();
+                }
+            }
+            if (KisPaintDeviceSP idxDev = self->loadIndexDeviceIfPresent(image, pl, fid)) {
+                const int sid = sampleIdxDev(idxDev);
+                if (sid > 0) return sid;
+            }
+            return 0;
+        }
+
+        // Group / Sub-Xsheet: walk top-to-bottom (lastChild -> prevSibling), visible children first
+        for (KisNodeSP child = n->lastChild(); child; child = child->prevSibling()) {
+            if (!child->visible()) continue;
+            const int sid = searchNode(child, forcedTime);
+            if (sid > 0) return sid;
+        }
+        return 0;
+    };
+
+    return searchNode(rootNode, -1);
+}
+
 // =========================================================================
 // Studio Palettes (~/.local/share/krita/opentoonz_palettes/*.json)
 // =========================================================================

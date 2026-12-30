@@ -574,7 +574,12 @@ void OtPaletteDock::editStyleColorLive(int styleId)
     const QColor origColor = origPal.effectiveColor(styleId);
     if (!origColor.isValid()) return;
 
-    // Use the exact same color wheel/triangle selector as Krita's Popup Palette!
+    // Prefer OkColorPickerPopup (same OkHSL/OkLCH wheel as Q, Q) if loaded!
+    if (KisLinkedPaletteManager::instance()->requestEditStyle(img, origPal.id, styleId)) {
+        return;
+    }
+
+    // Fallback: Krita's built-in Popup Palette color wheel/triangle
     QDialog dlg(this, Qt::Tool | Qt::FramelessWindowHint);
     dlg.setWindowTitle(i18n("Live Edit Style #%1", styleId));
     dlg.setStyleSheet(QStringLiteral(

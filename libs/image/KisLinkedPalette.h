@@ -107,6 +107,13 @@ public:
                              KisNodeSP specificLevel = KisNodeSP(),
                              KUndo2Command *undoParent = nullptr);
 
+    /// Samples the Style ID under `imagePos` across visible layers under `rootNode` (top-to-bottom).
+    /// Returns 0 if no indexed pixel is found at `imagePos`.
+    int styleIdAtPoint(KisImageSP image, KisNodeSP rootNode, const QPoint &imagePos) const;
+    /// Emits `sigRequestEditStyle` so OkColorPickerPopup (if loaded) opens live-recolor mode for this swatch.
+    /// Returns true if a receiver (e.g. OkColorPickerPopup) handled the request.
+    bool requestEditStyle(KisImageSP image, const QString &paletteId, int styleId);
+
     // ---- Studio Palettes (cross-document JSON files) --------------------
     static QString studioPalettesDir();
     static QVector<KisLinkedPalette> loadStudioPalettes();
@@ -115,6 +122,7 @@ public:
 Q_SIGNALS:
     void sigPalettesChanged(KisImage *image);
     void sigActiveSwatchChanged(const QString &paletteId, int styleId);
+    void sigRequestEditStyle(KisImage *image, const QString &paletteId, int styleId);
 
 private:
     explicit KisLinkedPaletteManager(QObject *parent = nullptr);
