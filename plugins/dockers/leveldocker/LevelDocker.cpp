@@ -39,6 +39,7 @@
 #include <kis_node_manager.h>
 #include <kis_paint_layer.h>
 #include <kis_processing_applicator.h>
+#include <kis_command_utils.h>
 #include <kis_raster_keyframe_channel.h>
 
 namespace {
@@ -842,6 +843,49 @@ void LevelDock::onStripContextMenu(const QPoint &pos)
     menu.addAction(i18n("Duplicate Drawing"), [this]() { onAddDrawing(true); });
     if (it && it->data(ROLE_DRAWING).toInt() >= 0) {
         menu.addAction(i18n("Rename Drawing (TFrameId)..."), [this, it]() { onStripItemDoubleClicked(it); });
+        const QList<int> allDrws = KisLevelCast::levelDrawings(lvl);
+        QList<int> toDelete;
+        for (QListWidgetItem *sel : m_stripList->selectedItems()) {
+            const int d = sel->data(ROLE_DRAWING).toInt();
+            if (d >= 0) toDelete << d;
+        }
+        if (toDelete.isEmpty()) toDelete << it->data(ROLE_DRAWING).toInt();
+        QAction *delDrwAct = menu.addAction(
+            toDelete.size() > 1 ? i18n("Delete %1 Drawings", toDelete.size()) : i18n("Delete Drawing"),
+            [this, img, lvl, toDelete]() {
+                KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+                    kundo2_i18n("Delete Level Drawing"),
+                    [lvl, toDelete]() -> KUndo2Command * {
+                        KUndo2Command *parent = new KUndo2Command();
+                        auto removeOnNode = [&](KisNodeSP n) {
+                            if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(
+                                    n->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+                                for (int d : toDelete) {
+                                    if (ch->keyframeAt(d) && ch->keyframeCount() > 1) {
+                                        ch->removeKeyframe(d, parent);
+                                    }
+                                }
+                            }
+                        };
+                        if (qobject_cast<const KisGroupLayer *>(lvl.data())) {
+                            KisLayerUtils::recursiveApplyNodes(lvl, removeOnNode);
+                        } else {
+                            removeOnNode(lvl);
+                        }
+                        return parent;
+                    });
+                KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                                KisStrokeJobData::BARRIER,
+                                                                KisStrokeJobData::EXCLUSIVE);
+                const QString uuid = lvl->uuid().toString();
+                KisLayerUtils::recursiveApplyNodes(img->root(), [uuid](KisNodeSP n) {
+                    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                        if (sp->drawingSetUuid() == uuid) sp->resyncAll();
+                    }
+                });
+                refreshAll();
+            });
+        delDrwAct->setEnabled(allDrws.size() > 1);
     }
     menu.addSeparator();
     menu.addAction(i18n("Expose Selected in Xsheet / Timeline"), this, &LevelDock::onExposeSelectedLevel);
