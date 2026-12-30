@@ -243,9 +243,11 @@ public:
         KIS_ASSERT_RECOVER(contentChannel) {
             return -1;
         }
-        return !defaultBounds->currentLevelOfDetail() ?
-               contentChannel->activeKeyframeAt<KisRasterKeyframe>(defaultBounds->currentTime())->frameID() :
-               -1;
+        if (defaultBounds->currentLevelOfDetail()) {
+            return -1;
+        }
+        KisRasterKeyframeSP kf = contentChannel->activeKeyframeAt<KisRasterKeyframe>(defaultBounds->currentTime());
+        return kf ? kf->frameID() : -1;
     }
 
     KisDataManagerSP frameDataManager(int frameId) const
