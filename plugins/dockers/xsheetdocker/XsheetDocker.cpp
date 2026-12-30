@@ -169,26 +169,26 @@ QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
             if (!drws.isEmpty()) showD = drws.first();
         }
         if (showD >= 0) {
-            imgThumb = sp->drawingThumbnail(showD, th);
+            imgThumb = sp->drawingThumbnail(showD, tw);
         }
     } else if (KisPaintDeviceSP dev = node->paintDevice()) {
         const QRect b = dev->exactBounds();
         if (!b.isEmpty()) {
-            const qreal k = qMin<qreal>(1.0, qreal(th) / qMax(b.width(), b.height()));
+            const qreal k = qMin<qreal>(1.0, qreal(tw) / qMax(b.width(), b.height()));
             imgThumb = dev->createThumbnailUncached(qMax(1, qRound(b.width() * k)),
-                                                    qMax(1, qRound(b.height() * k)), b);
+                                                    qMax(1, qRound(b.height() * k)), b, 4.0);
         }
     } else {
         imgThumb = node->createThumbnail(tw, th, Qt::KeepAspectRatio);
     }
 
     QPixmap pm(tw, th);
-    pm.fill(QColor(30, 32, 36));
+    pm.fill(QColor(230, 232, 236));
     QPainter tp(&pm);
-    // Checkerboard background so transparent art & dark lines are clearly visible
-    for (int y = 0; y < th; y += 8) {
-        for (int x = 0; x < tw; x += 8) {
-            if (((x / 8) + (y / 8)) & 1) tp.fillRect(x, y, 8, 8, QColor(46, 49, 56));
+    // Light animation-paper checkerboard (OpenToonz / Krita Layers style) so black ink & light colors both pop!
+    for (int y = 0; y < th; y += 6) {
+        for (int x = 0; x < tw; x += 6) {
+            if (((x / 6) + (y / 6)) & 1) tp.fillRect(x, y, 6, 6, QColor(204, 208, 216));
         }
     }
     if (!imgThumb.isNull()) {
@@ -254,7 +254,7 @@ void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &
             return;
         }
         const qreal k = qMin<qreal>(1.0, 112.0 / qMax(b.width(), b.height()));
-        thumb = tmp->createThumbnailUncached(qMax(1, qRound(b.width() * k)), qMax(1, qRound(b.height() * k)), b);
+        thumb = tmp->createThumbnailUncached(qMax(1, qRound(b.width() * k)), qMax(1, qRound(b.height() * k)), b, 4.0);
         caption = QStringLiteral("%1 · #%2 (f%3)").arg(node->name()).arg(kf->frameID() + 1).arg(r);
     } else {
         hideHoverPreview();
@@ -276,9 +276,10 @@ void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &
     QPixmap card(120, 134);
     card.fill(QColor(34, 37, 43));
     QPainter cp(&card);
+    cp.fillRect(0, 0, 120, 116, QColor(230, 232, 236));
     for (int y = 0; y < 116; y += 8) {
         for (int x = 0; x < 120; x += 8) {
-            if (((x / 8) + (y / 8)) & 1) cp.fillRect(x, y, 8, 8, QColor(44, 47, 54));
+            if (((x / 8) + (y / 8)) & 1) cp.fillRect(x, y, 8, 8, QColor(204, 208, 216));
         }
     }
     QImage scaled = thumb.scaled(112, 112, Qt::KeepAspectRatio, Qt::SmoothTransformation);

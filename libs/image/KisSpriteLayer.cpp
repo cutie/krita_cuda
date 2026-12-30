@@ -568,7 +568,7 @@ QImage KisSpriteLayer::drawingThumbnail(int drawing, int size) const
     const QRect bounds = px->exactBounds();
     const qreal k = qMin<qreal>(1.0, qreal(size) / qMax(bounds.width(), bounds.height()));
     QImage thumb = px->createThumbnailUncached(qMax(1, qRound(bounds.width() * k)), qMax(1, qRound(bounds.height() * k)),
-                                       bounds);
+                                       bounds, 4.0);
     const bool small = thumb.width() < size && thumb.height() < size;
     thumb = thumb.scaled(size, size, Qt::KeepAspectRatio,
                          small ? Qt::FastTransformation : Qt::SmoothTransformation);
