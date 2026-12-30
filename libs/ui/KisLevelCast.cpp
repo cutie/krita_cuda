@@ -690,9 +690,13 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
     st.currentDrawing = qMax(0, drawingTime);
 
     // Pick editable target node (for multi-layer Symbol groups, activate top-most paint child and isolate group!)
+    if (KisGroupLayerSP levelsRoot = KisLevelCast::findLevelsRoot(img)) {
+        levelsRoot->setCollapsed(false);
+    }
     KisNodeSP targetToActivate = levelNode;
     bool isolateGroup = false;
     if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(levelNode.data())) {
+        grp->setCollapsed(false);
         isolateGroup = true;
         for (KisNodeSP c = grp->lastChild(); c; c = c->prevSibling()) {
             if (qobject_cast<KisPaintLayer *>(c.data())) {

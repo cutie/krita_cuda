@@ -44,6 +44,10 @@ KisNodeFilterProxyModel::KisNodeFilterProxyModel(QObject *parent)
       m_d(new Private)
 {
     connect(&m_d->activeNodeCompressor, SIGNAL(timeout()), SLOT(slotUpdateCurrentNodeFilter()), Qt::QueuedConnection);
+    connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
+            this, [this](bool, KisNodeSP, int) {
+                invalidateFilter();
+            });
 }
 
 KisNodeFilterProxyModel::~KisNodeFilterProxyModel()
@@ -109,8 +113,24 @@ bool KisNodeFilterProxyModel::filterAcceptsRow(int source_row, const QModelIndex
     if (!index.isValid()) return false;
 
     KisNodeSP node = m_d->nodeModel->nodeFromIndex(index);
-    if (m_d->hideLevelsGroup && node && KisLevelCast::isLevelsRoot(node.data())) {
-        return false;
+    if (node) {
+        KisImageWSP imgW = node->image();
+        KisImageSP img = (imgW.isValid() && imgW->refCount() > 0) ? imgW.toStrongRef() : KisImageSP();
+        if (img && KisLevelViewController::instance()->isInLevelView(img)) {
+            if (KisNodeSP activeLvl = KisLevelViewController::instance()->activeLevel(img)) {
+                if (node == activeLvl) return true;
+                for (KisNodeSP p = activeLvl->parent(); p; p = p->parent()) {
+                    if (p == node) return true;
+                }
+                for (KisNodeSP p = node->parent(); p; p = p->parent()) {
+                    if (p == activeLvl) return true;
+                }
+                return false;
+            }
+        }
+        if (m_d->hideLevelsGroup && KisLevelCast::isLevelsRoot(node.data())) {
+            return false;
+        }
     }
 
     return !node ||
