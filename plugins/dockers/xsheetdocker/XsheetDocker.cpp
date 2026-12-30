@@ -116,6 +116,7 @@ void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
 {
     m_canvas = canvas;
     m_selCol = -1;
+    m_selCols.clear();
     m_selRowStart = -1;
     m_selRowEnd = -1;
     m_headerThumbCache.clear();
@@ -301,6 +302,10 @@ void XsheetGridWidget::rebuildColumns()
     }
     if (m_selCol >= m_columns.size()) {
         m_selCol = m_columns.size() - 1;
+    }
+    for (auto it = m_selCols.begin(); it != m_selCols.end();) {
+        if (*it < 0 || *it >= m_columns.size()) it = m_selCols.erase(it);
+        else ++it;
     }
     updateGeometrySize();
     update();
@@ -553,10 +558,11 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
         const QRect hr(GUTTER_W + col * COL_W, 0, COL_W, HEADER_H);
         KisNodeSP node = m_columns[col];
         const bool isActive = (node == activeNode);
+        const bool isMultiSel = m_selCols.contains(col);
 
         p.fillRect(hr, columnHeaderColor(node.data()));
-        if (isActive) {
-            p.setPen(QPen(QColor(255, 215, 90), 2.0));
+        if (isActive || isMultiSel) {
+            p.setPen(QPen(isActive ? QColor(255, 215, 90) : QColor(120, 195, 255), 2.0));
             p.drawRect(hr.adjusted(1, 1, -1, -1));
         } else {
             p.setPen(QColor(30, 32, 36));
@@ -622,6 +628,8 @@ void XsheetGridWidget::selectCell(int row, int col, bool extendRange)
             m_selRowEnd = row;
         } else {
             m_selCol = col;
+            m_selCols.clear();
+            m_selCols.insert(col);
             m_selRowStart = row;
             m_selRowEnd = row;
         }
@@ -669,8 +677,25 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
                         pl->setOnionSkinEnabled(!pl->onionSkinEnabled());
                     }
                 }
-            } else if (viewManager() && viewManager()->nodeManager()) {
-                viewManager()->nodeManager()->slotNonUiActivatedNode(node);
+            } else {
+                // Multi-column selection via Ctrl+click or Shift+click on headers!
+                if (event->modifiers() & Qt::ControlModifier) {
+                    if (m_selCols.contains(col)) m_selCols.remove(col);
+                    else m_selCols.insert(col);
+                    m_selCol = col;
+                } else if ((event->modifiers() & Qt::ShiftModifier) && m_selCol >= 0) {
+                    const int c0 = qMin(m_selCol, col);
+                    const int c1 = qMax(m_selCol, col);
+                    for (int k = c0; k <= c1; ++k) m_selCols.insert(k);
+                    m_selCol = col;
+                } else {
+                    m_selCols.clear();
+                    m_selCols.insert(col);
+                    m_selCol = col;
+                    if (viewManager() && viewManager()->nodeManager()) {
+                        viewManager()->nodeManager()->slotNonUiActivatedNode(node);
+                    }
+                }
             }
             update();
         }
@@ -960,16 +985,31 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
         return;
     }
 
-    if (r < 0 || c < 0 || c >= m_columns.size()) return;
+    if (c < 0 || c >= m_columns.size()) return;
 
-    if (c != m_selCol || m_selRowStart < 0 || r < qMin(m_selRowStart, m_selRowEnd) || r > qMax(m_selRowStart, m_selRowEnd)) {
-        selectCell(r, c, false);
+    // Preserve multi-layer selection from Layers docker OR multi-column selection in Xsheet!
+    KisNodeList preservedNodes;
+    if (m_selCols.size() > 1 && m_selCols.contains(c)) {
+        for (int k = 0; k < m_columns.size(); ++k) {
+            if (m_selCols.contains(k)) preservedNodes.append(m_columns[k]);
+        }
+    } else if (viewManager() && viewManager()->nodeManager()) {
+        const KisNodeList layerSel = viewManager()->nodeManager()->selectedNodes();
+        if (layerSel.size() > 1) {
+            preservedNodes = layerSel;
+        }
+    }
+
+    if (r >= 0 && preservedNodes.isEmpty()) {
+        if (c != m_selCol || m_selRowStart < 0 || r < qMin(m_selRowStart, m_selRowEnd) || r > qMax(m_selRowStart, m_selRowEnd)) {
+            selectCell(r, c, false);
+        }
     }
 
     KisNodeSP node = m_columns[c];
     KisSpriteLayerSP sp = qobject_cast<KisSpriteLayer *>(node.data());
-    const int r0 = qMin(m_selRowStart, m_selRowEnd);
-    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    const int r0 = (r >= 0) ? qMin(m_selRowStart, m_selRowEnd) : 0;
+    const int r1 = (r >= 0) ? qMax(m_selRowStart, m_selRowEnd) : 0;
 
     QMenu menu(this);
     if (sp) {
@@ -982,56 +1022,64 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
             });
             menu.addSeparator();
         }
-        QMenu *drawingsMenu = menu.addMenu(i18n("Show Drawing"));
-        KisSpriteDrawingMenu::populate(drawingsMenu, sp, img, r);
-        menu.addAction(i18n("Type Drawing Number..."), [this, r, c]() { beginInlineEdit(r, c); });
-        menu.addAction(i18n("Clear Cell (No Drawing)"), [img, sp, r]() {
-            KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
-                kundo2_i18n("Xsheet: Clear Cell"),
-                [sp, r]() mutable -> KUndo2Command * {
-                    KUndo2Command *parent = new KUndo2Command();
-                    sp->showDrawing(r, KisSpriteLayer::NoDrawing, parent);
-                    return parent;
-                });
-            KisProcessingApplicator::runSingleCommandStroke(img, cmd,
-                                                            KisStrokeJobData::BARRIER,
-                                                            KisStrokeJobData::EXCLUSIVE);
-        });
-        menu.addSeparator();
-    }
-
-    if (auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
-        if (r1 > r0) {
-            QMenu *timing = menu.addMenu(i18n("Xsheet Timing (%1..%2)", r0, r1));
-            timing->addAction(i18n("Reframe on 1s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 1); });
-            timing->addAction(i18n("Reframe on 2s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 2); });
-            timing->addAction(i18n("Reframe on 3s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 3); });
-            timing->addSeparator();
-            timing->addAction(i18n("Reverse Frames"), [img, node, r0, r1]() { KisXsheetTimingOps::runReverseFrames(img, node, r0, r1); });
-            timing->addAction(i18n("Swing (Ping-Pong)"), [img, node, r0, r1]() { KisXsheetTimingOps::runSwingFrames(img, node, r0, r1); });
-            timing->addAction(i18n("Cycle (+1 Repeat)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 1); });
-            timing->addAction(i18n("Cycle (+3 Repeats)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 3); });
-        }
-        if (rch->keyframeAt(r) && r > 0) {
-            menu.addAction(i18n("Remove Exposure Key"), [img, rch, r]() {
+        if (r >= 0) {
+            QMenu *drawingsMenu = menu.addMenu(i18n("Show Drawing"));
+            KisSpriteDrawingMenu::populate(drawingsMenu, sp, img, r);
+            menu.addAction(i18n("Type Drawing Number..."), [this, r, c]() { beginInlineEdit(r, c); });
+            menu.addAction(i18n("Clear Cell (No Drawing)"), [img, sp, r]() {
                 KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
-                    kundo2_i18n("Xsheet: Remove Key"),
-                    [rch, r]() -> KUndo2Command * {
+                    kundo2_i18n("Xsheet: Clear Cell"),
+                    [sp, r]() mutable -> KUndo2Command * {
                         KUndo2Command *parent = new KUndo2Command();
-                        rch->removeKeyframe(r, parent);
+                        sp->showDrawing(r, KisSpriteLayer::NoDrawing, parent);
                         return parent;
                     });
                 KisProcessingApplicator::runSingleCommandStroke(img, cmd,
                                                                 KisStrokeJobData::BARRIER,
                                                                 KisStrokeJobData::EXCLUSIVE);
             });
+            menu.addSeparator();
+        }
+    }
+
+    if (r >= 0) {
+        if (auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+            if (r1 > r0) {
+                QMenu *timing = menu.addMenu(i18n("Xsheet Timing (%1..%2)", r0, r1));
+                timing->addAction(i18n("Reframe on 1s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 1); });
+                timing->addAction(i18n("Reframe on 2s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 2); });
+                timing->addAction(i18n("Reframe on 3s"), [img, node, r0, r1]() { KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, 3); });
+                timing->addSeparator();
+                timing->addAction(i18n("Reverse Frames"), [img, node, r0, r1]() { KisXsheetTimingOps::runReverseFrames(img, node, r0, r1); });
+                timing->addAction(i18n("Swing (Ping-Pong)"), [img, node, r0, r1]() { KisXsheetTimingOps::runSwingFrames(img, node, r0, r1); });
+                timing->addAction(i18n("Cycle (+1 Repeat)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 1); });
+                timing->addAction(i18n("Cycle (+3 Repeats)"), [img, node, r0, r1]() { KisXsheetTimingOps::runCycleFrames(img, node, r0, r1, 3); });
+            }
+            if (rch->keyframeAt(r) && r > 0) {
+                menu.addAction(i18n("Remove Exposure Key"), [img, rch, r]() {
+                    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+                        kundo2_i18n("Xsheet: Remove Key"),
+                        [rch, r]() -> KUndo2Command * {
+                            KUndo2Command *parent = new KUndo2Command();
+                            rch->removeKeyframe(r, parent);
+                            return parent;
+                        });
+                    KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                                    KisStrokeJobData::BARRIER,
+                                                                    KisStrokeJobData::EXCLUSIVE);
+                });
+            }
         }
     }
 
     menu.addSeparator();
-    menu.addAction(i18n("Collapse Selected Layers to Sub-Xsheet..."), [this, img, node]() {
+    const int collapseCount = !preservedNodes.isEmpty() ? preservedNodes.size() : 1;
+    menu.addAction(
+        collapseCount > 1 ? i18n("Collapse %1 Selected Columns to Sub-Xsheet...", collapseCount)
+                          : i18n("Collapse Column to Sub-Xsheet..."),
+        [this, img, node, preservedNodes]() {
         KisViewManager *vm = m_canvas ? m_canvas->viewManager() : nullptr;
-        KisNodeList nodes = (vm && vm->nodeManager()) ? vm->nodeManager()->selectedNodes() : KisNodeList();
+        KisNodeList nodes = preservedNodes;
         if (nodes.isEmpty()) nodes.append(node);
         bool ok = false;
         const QString defName = (nodes.size() == 1)
@@ -1041,6 +1089,7 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
                                                    QLineEdit::Normal, defName, &ok);
         if (!ok || name.trimmed().isEmpty()) return;
         if (KisNodeSP exposed = KisLevelCast::collapseToSubXsheet(img, nodes, name.trimmed())) {
+            m_selCols.clear();
             if (vm && vm->nodeManager()) {
                 vm->nodeManager()->slotNonUiActivatedNode(exposed);
             }

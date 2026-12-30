@@ -12,6 +12,7 @@
 #include <QPixmap>
 #include <QPointer>
 #include <QScrollArea>
+#include <QSet>
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
@@ -89,6 +90,7 @@ private:
     QVector<KisNodeSP> m_columns;
 
     int m_selCol {-1};
+    QSet<int> m_selCols;
     int m_selRowStart {-1};
     int m_selRowEnd {-1};
     bool m_scrubbingGutter {false};

@@ -487,39 +487,70 @@ KisNodeSP KisLevelCast::collapseToSubXsheet(KisImageSP image,
             rawSet.insert(n.data());
         }
     }
+    // Collect in true bottom-to-top scene stacking order so compositing inside the Sub-Xsheet matches 1:1!
     QList<KisNodeSP> filtered;
-    for (const KisNodeSP &n : sourceNodes) {
-        if (!n || !rawSet.contains(n.data())) continue;
-        bool ancestorSelected = false;
+    KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
+        if (!n || !rawSet.contains(n.data())) return;
         for (KisNodeSP p = n->parent(); p; p = p->parent()) {
-            if (rawSet.contains(p.data())) {
-                ancestorSelected = true;
-                break;
-            }
+            if (rawSet.contains(p.data())) return;
         }
-        if (!ancestorSelected) {
-            filtered.append(n);
+        filtered.append(n);
+    });
+    if (filtered.isEmpty()) return KisNodeSP();
+
+    // Check whether any collapsed layer is static (no raster keyframe channel -> visible from frame 0)
+    bool hasStaticLayer = false;
+    for (const KisNodeSP &n : filtered) {
+        if (!n->getKeyframeChannel(KisKeyframeChannel::Raster.id())) {
+            hasStaticLayer = true;
+            break;
         }
     }
-    if (filtered.isEmpty()) return KisNodeSP();
 
     KisGroupLayerSP sub = createSymbolLevel(image, name, folderPath, filtered);
     if (!sub) return KisNodeSP();
 
-    // Expose the new Sub-Xsheet right above the last selected layer, starting at its earliest drawing
-    const QList<int> drws = levelDrawings(sub);
-    const int startFrame = drws.isEmpty() ? 0 : drws.first();
-    KisNodeSP exposed = exposeLevel(image, sub, startFrame, nullptr, drws, filtered.last());
-
-    // Remove the original collapsed scene layers (undoable)
-    KUndo2Command *rmCmd = new KUndo2Command(kundo2_i18n("Collapse to Sub-Xsheet '%1'", name));
-    for (const KisNodeSP &n : filtered) {
-        new KisImageLayerRemoveCommand(image, n, true, rmCmd);
+    QList<int> drws = levelDrawings(sub);
+    if (drws.isEmpty() || (hasStaticLayer && !drws.contains(0))) {
+        drws.prepend(0);
     }
-    KisProcessingApplicator::runSingleCommandStroke(image, rmCmd,
+
+    KisSpriteLayerSP sprite = new KisSpriteLayer(image, name, OPACITY_OPAQUE_U8, image->colorSpace());
+    sprite->setDrawingSet(sub);
+    sprite->setPinnedToTimeline(true);
+
+    KisNodeSP topSelected = filtered.last();
+    KisNodeSP parentNode = (topSelected->parent() && !isLevelsRoot(topSelected->parent().data()))
+        ? topSelected->parent()
+        : KisNodeSP(image->rootLayer());
+    KisNodeSP aboveNode = topSelected;
+
+    // Single atomic undoable stroke: add Sub-Xsheet column, expose every frame at its exact original time,
+    // and remove the original collapsed scene layers.
+    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+        kundo2_i18n("Collapse to Sub-Xsheet '%1'", name),
+        [image, sprite, parentNode, aboveNode, drws, filtered]() mutable -> KUndo2Command * {
+            KUndo2Command *parent = new KUndo2Command();
+            auto *addCmd = new KisImageLayerAddCommand(image, sprite, parentNode, aboveNode, true, parent);
+            addCmd->redo();
+            if (!drws.isEmpty() && drws.first() > 0) {
+                sprite->showDrawing(0, KisSpriteLayer::NoDrawing, parent);
+            }
+            for (int d : drws) {
+                sprite->showDrawing(d, d, parent);
+            }
+            for (const KisNodeSP &n : filtered) {
+                auto *rmCmd = new KisImageLayerRemoveCommand(image, n, true, parent);
+                rmCmd->redo();
+            }
+            return parent;
+        });
+    KisProcessingApplicator::runSingleCommandStroke(image, cmd,
                                                     KisStrokeJobData::BARRIER,
                                                     KisStrokeJobData::EXCLUSIVE);
-    return exposed;
+    sprite->resyncAll();
+    image->refreshGraphAsync();
+    return sprite;
 }
 
 int KisLevelCast::addDrawingToLevel(KisImageSP image, KisNodeSP levelNode, bool duplicateFromTime, int sourceTime)
