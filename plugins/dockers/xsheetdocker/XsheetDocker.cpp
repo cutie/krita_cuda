@@ -75,6 +75,23 @@ void collectSceneColumns(const KisNode *parent, QVector<KisNodeSP> &out)
     }
 }
 
+quint64 nodeContentSig(const KisNode *node, int depth = 0)
+{
+    if (!node || depth >= 8) return 0;
+    quint64 h = 1469598103934665603ULL;
+    if (const auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
+        if (KisNodeSP set = sp->drawingSet()) {
+            h ^= nodeContentSig(set.data(), depth + 1) + 0x9e3779b97f4a7c15ULL;
+        }
+    } else if (KisPaintDeviceSP dev = node->paintDevice()) {
+        h ^= quint64(dev->sequenceNumber()) + 0x9e3779b97f4a7c15ULL;
+    }
+    for (KisNodeSP c = node->firstChild(); c; c = c->nextSibling()) {
+        h ^= nodeContentSig(c.data(), depth + 1) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+
 QColor columnFillColor(const KisNode *node)
 {
     if (auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
@@ -133,18 +150,9 @@ QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
 {
     if (!node) return QPixmap();
     const QString key = node->uuid().toString();
-    quint64 sig = 0;
     KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
-    if (sp) {
-        const int d = sp->drawingAt(curTime);
-        KisNodeSP set = sp->drawingSet();
-        const quint64 seq = (set && set->paintDevice()) ? quint64(set->paintDevice()->sequenceNumber()) : 0;
-        sig = (quint64(d + 10) << 32) ^ seq ^ quint64(curTime);
-    } else if (KisPaintDeviceSP dev = node->paintDevice()) {
-        sig = quint64(dev->sequenceNumber()) ^ (quint64(curTime) << 32);
-    } else {
-        sig = quint64(curTime);
-    }
+    const int d = sp ? sp->drawingAt(curTime) : -1;
+    const quint64 sig = nodeContentSig(node.data()) ^ (quint64(d + 16) << 32) ^ quint64(curTime);
 
     auto it = m_headerThumbCache.constFind(key);
     if (it != m_headerThumbCache.constEnd() && it.value().first == sig) {
@@ -155,13 +163,20 @@ QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
     constexpr int tw = COL_W - 8;
     constexpr int th = 40;
     if (sp) {
-        int d = sp->drawingAt(curTime);
-        if (d < 0) {
+        int showD = d;
+        if (showD < 0) {
             const QList<int> drws = sp->drawings();
-            if (!drws.isEmpty()) d = drws.first();
+            if (!drws.isEmpty()) showD = drws.first();
         }
-        if (d >= 0) {
-            imgThumb = sp->drawingThumbnail(d, th);
+        if (showD >= 0) {
+            imgThumb = sp->drawingThumbnail(showD, th);
+        }
+    } else if (KisPaintDeviceSP dev = node->paintDevice()) {
+        const QRect b = dev->exactBounds();
+        if (!b.isEmpty()) {
+            const qreal k = qMin<qreal>(1.0, qreal(th) / qMax(b.width(), b.height()));
+            imgThumb = dev->createThumbnailUncached(qMax(1, qRound(b.width() * k)),
+                                                    qMax(1, qRound(b.height() * k)), b);
         }
     } else {
         imgThumb = node->createThumbnail(tw, th, Qt::KeepAspectRatio);
@@ -169,17 +184,18 @@ QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
 
     QPixmap pm(tw, th);
     pm.fill(QColor(30, 32, 36));
+    QPainter tp(&pm);
+    // Checkerboard background so transparent art & dark lines are clearly visible
+    for (int y = 0; y < th; y += 8) {
+        for (int x = 0; x < tw; x += 8) {
+            if (((x / 8) + (y / 8)) & 1) tp.fillRect(x, y, 8, 8, QColor(46, 49, 56));
+        }
+    }
     if (!imgThumb.isNull()) {
         QImage scaled = imgThumb.scaled(tw - 2, th - 2, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        QPainter tp(&pm);
-        for (int y = 0; y < th; y += 8) {
-            for (int x = 0; x < tw; x += 8) {
-                if (((x / 8) + (y / 8)) & 1) tp.fillRect(x, y, 8, 8, QColor(42, 44, 48));
-            }
-        }
         tp.drawImage((tw - scaled.width()) / 2, (th - scaled.height()) / 2, scaled);
-        tp.end();
     }
+    tp.end();
     m_headerThumbCache.insert(key, qMakePair(sig, pm));
     return pm;
 }
