@@ -136,9 +136,23 @@ QString indexAnnotationKey(const QString &layerUuid, int frameId)
         + layerUuid + QLatin1Char('/') + QString::number(frameId);
 }
 
+// Style-ID index devices use graya8 (2 bytes/px: [gray = styleId (1..255), alpha = 255]).
+// Using alpha=255 for indexed pixels ensures KisPaintDevice::exactBounds() is 100% exact
+// (unlike alpha16 where values 1..128 quantize to opacityU8==0 and yield empty exactBounds!).
+inline quint16 encodeStylePixel(int sid)
+{
+    if (sid <= 0) return 0;
+    return quint16(0xFF00u | quint8(qBound(1, sid, 255)));
+}
+
+inline quint16 decodeStylePixel(quint16 raw)
+{
+    return (raw & 0xFF00u) ? quint16(raw & 0x00FFu) : 0u;
+}
+
 KisPaintDeviceSP createEmptyIndexDevice()
 {
-    return new KisPaintDevice(KoColorSpaceRegistry::instance()->alpha16());
+    return new KisPaintDevice(KoColorSpaceRegistry::instance()->graya8());
 }
 
 void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
@@ -181,7 +195,7 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
             const quint16 *idxRow = idxBytes.constData() + size_t(y) * size_t(w);
             quint8 *pxRow = pxBytes.data() + size_t(y) * size_t(w) * size_t(ps);
             for (int x = 0; x < w; ++x) {
-                const quint16 sid = idxRow[x];
+                const quint16 sid = decodeStylePixel(idxRow[x]);
                 if (sid == 0) continue;
                 auto cit = convertedColors.constFind(sid);
                 if (cit == convertedColors.constEnd()) continue;
@@ -589,7 +603,7 @@ void KisLinkedPaletteManager::stampChangedPixels(KisNode *node,
     QVector<quint16> idxBytes(size_t(w) * size_t(h));
     idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rect);
 
-    const quint16 stampVal = quint16(qBound(1, sid, 65535));
+    const quint16 stampVal = encodeStylePixel(sid);
     bool any = false;
     for (int i = 0; i < w * h; ++i) {
         const quint8 *bPx = beforeBytes.constData() + size_t(i) * size_t(ps);
@@ -660,7 +674,7 @@ void KisLinkedPaletteManager::stampLayerPixels(KisNode *node, KisPaintDeviceSP s
     srcOrResult->readBytes(srcBytes.data(), rc);
     idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rc);
 
-    const quint16 stampVal = isEraser ? 0 : quint16(qBound(1, sid, 65535));
+    const quint16 stampVal = isEraser ? 0 : encodeStylePixel(sid);
     for (int i = 0; i < w * h; ++i) {
         const quint8 op = cs->opacityU8(srcBytes.constData() + size_t(i) * size_t(ps));
         if (op > 0) {
@@ -703,7 +717,7 @@ void KisLinkedPaletteManager::stampMaskPixels(KisNode *node, KisPaintDeviceSP ma
     mask->readBytes(maskBytes.data(), rect);
     idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rect);
 
-    const quint16 stampVal = quint16(qBound(1, sid, 65535));
+    const quint16 stampVal = encodeStylePixel(sid);
     for (int i = 0; i < w * h; ++i) {
         if (maskBytes[i] > 0) idxBytes[i] = stampVal;
     }
@@ -912,7 +926,7 @@ int KisLinkedPaletteManager::indexExistingLevelFromPalette(KisImageSP image,
                     }
                 }
                 if (bestId > 0) {
-                    idxBytes[i] = bestId;
+                    idxBytes[i] = encodeStylePixel(bestId);
                     ++matchedPixels;
                 }
             }
@@ -1083,6 +1097,7 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
                 }
             }
         });
+        image->refreshGraphAsync();
     }
 }
 

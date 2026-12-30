@@ -5,7 +5,9 @@
  */
 #include "OtPaletteDocker.h"
 
-#include <QColorDialog>
+#include <QCursor>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QComboBox>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -14,14 +16,21 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
 
+#include <KConfigGroup>
+#include <KSharedConfig>
+#include <KisColorSelectorInterface.h>
+#include <KisVisualColorSelector.h>
 #include <KoColor.h>
+#include <KoColorDisplayRendererInterface.h>
 #include <KoDockFactoryBase.h>
 #include <KoDockRegistry.h>
+#include <KoTriangleColorSelector.h>
 #include <klocalizedstring.h>
 #include <kpluginfactory.h>
 #include <kundo2command.h>
@@ -32,6 +41,7 @@
 #include <KisViewManager.h>
 #include <kis_canvas_resource_provider.h>
 #include <kis_command_utils.h>
+#include <kis_display_color_converter.h>
 #include <kis_group_layer.h>
 #include <kis_image.h>
 #include <kis_node_manager.h>
@@ -564,29 +574,97 @@ void OtPaletteDock::editStyleColorLive(int styleId)
     const QColor origColor = origPal.effectiveColor(styleId);
     if (!origColor.isValid()) return;
 
-    QColorDialog dlg(origColor, this);
+    // Use the exact same color wheel/triangle selector as Krita's Popup Palette!
+    QDialog dlg(this, Qt::Tool | Qt::FramelessWindowHint);
     dlg.setWindowTitle(i18n("Live Edit Style #%1", styleId));
-    dlg.setOption(QColorDialog::DontUseNativeDialog, true);
+    dlg.setStyleSheet(QStringLiteral(
+        "QDialog { background: #262930; border: 1px solid #4e5666; border-radius: 8px; }"));
+
+    QVBoxLayout *vlay = new QVBoxLayout(&dlg);
+    vlay->setContentsMargins(10, 8, 10, 8);
+    vlay->setSpacing(6);
+
+    const int sIdx = origPal.indexOfStyle(styleId);
+    const QString styleName = (sIdx >= 0) ? origPal.styles[sIdx].name : QString::number(styleId);
+    QLabel *hdr = new QLabel(i18n("#%1 %2", styleId, styleName), &dlg);
+    hdr->setStyleSheet(QStringLiteral("color: #e6eaf2; font-weight: bold; font-size: 12px;"));
+    vlay->addWidget(hdr);
+
+    const KoColorDisplayRendererInterface *dispRenderer =
+        (m_canvas && m_canvas->displayColorConverter())
+            ? m_canvas->displayColorConverter()->displayRendererInterface()
+            : KoDumbColorDisplayRenderer::instance();
+
+    KConfigGroup cfg(KSharedConfig::openConfig(), QStringLiteral("advancedColorSelector"));
+    const bool useVisual = cfg.readEntry<bool>("popuppalette/usevisualcolorselector", false);
+    KisColorSelectorInterface *selector = nullptr;
+    if (useVisual) {
+        auto *vis = new KisVisualColorSelector(&dlg);
+        vis->setAcceptTabletEvents(true);
+        selector = vis;
+    } else {
+        selector = new KoTriangleColorSelector(dispRenderer, &dlg);
+    }
+    selector->setDisplayRenderer(dispRenderer);
+    selector->setConfig(true, false);
+    selector->slotSetColorSpace(img->colorSpace());
+    selector->slotSetColor(KoColor(origColor, img->colorSpace()));
+    selector->setFixedSize(220, 220);
+    vlay->addWidget(selector, 0, Qt::AlignCenter);
+
+    // Before / After swatch strip
+    QHBoxLayout *cmpRow = new QHBoxLayout();
+    cmpRow->setSpacing(4);
+    QLabel *beforeBox = new QLabel(&dlg);
+    beforeBox->setFixedHeight(20);
+    beforeBox->setStyleSheet(QStringLiteral("background: %1; border: 1px solid #181a20; border-radius: 3px;")
+                                 .arg(origColor.name()));
+    QLabel *afterBox = new QLabel(&dlg);
+    afterBox->setFixedHeight(20);
+    afterBox->setStyleSheet(QStringLiteral("background: %1; border: 1px solid #181a20; border-radius: 3px;")
+                                .arg(origColor.name()));
+    QLabel *hexLbl = new QLabel(origColor.name(), &dlg);
+    hexLbl->setStyleSheet(QStringLiteral("color: #b4bccb; font-family: monospace; font-size: 11px;"));
+    cmpRow->addWidget(beforeBox, 1);
+    cmpRow->addWidget(afterBox, 1);
+    cmpRow->addWidget(hexLbl);
+    vlay->addLayout(cmpRow);
+
+    QDialogButtonBox *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    vlay->addWidget(bb);
+
+    // Position right beside the cursor / swatch
+    dlg.adjustSize();
+    QPoint pos = QCursor::pos() - QPoint(dlg.width() + 14, dlg.height() / 2);
+    if (pos.x() < 10) pos.setX(QCursor::pos().x() + 14);
+    if (pos.y() < 10) pos.setY(10);
+    dlg.move(pos);
 
     KisLinkedPalette livePal = origPal;
     QTimer debounce;
     debounce.setSingleShot(true);
-    debounce.setInterval(40);
+    debounce.setInterval(35);
     QColor pendingColor = origColor;
 
     connect(&debounce, &QTimer::timeout, &dlg, [&]() {
         livePal.setEffectiveColor(styleId, pendingColor);
         KisLinkedPaletteManager::instance()->applyPaletteRecolor(img, livePal, styleId);
     });
-    connect(&dlg, &QColorDialog::currentColorChanged, &dlg, [&](const QColor &c) {
+    connect(selector, &KisColorSelectorInterface::sigNewColor, &dlg, [&](const KoColor &kc) {
+        const QColor c = kc.toQColor();
         if (!c.isValid()) return;
         pendingColor = c;
+        afterBox->setStyleSheet(QStringLiteral("background: %1; border: 1px solid #181a20; border-radius: 3px;")
+                                    .arg(c.name()));
+        hexLbl->setText(c.name());
         if (!debounce.isActive()) debounce.start();
     });
 
     if (dlg.exec() == QDialog::Accepted) {
         debounce.stop();
-        const QColor finalColor = dlg.selectedColor();
+        const QColor finalColor = pendingColor.isValid() ? pendingColor : origColor;
         // Restore original pixels briefly so the undo command captures clean before -> after!
         KisLinkedPaletteManager::instance()->applyPaletteRecolor(img, origPal, styleId);
         livePal.setEffectiveColor(styleId, finalColor);
