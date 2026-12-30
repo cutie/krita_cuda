@@ -37,6 +37,8 @@
 #include <KisSpriteLayer.h>
 #include <KisViewManager.h>
 #include <KisXsheetTimingOps.h>
+#include <animation/KisFrameDisplayProxy.h>
+#include <canvas/KisCanvasAnimationState.h>
 #include <kis_action.h>
 #include <kis_action_manager.h>
 #include <kis_paint_device_frames_interface.h>
@@ -54,6 +56,18 @@
 #include <kis_time_span.h>
 
 namespace {
+
+int activeDisplayTime(KisCanvas2 *canvas)
+{
+    if (!canvas) return 0;
+    if (KisCanvasAnimationState *st = canvas->animationState()) {
+        if (st->playbackState() == PlaybackState::PLAYING && st->displayProxy()) {
+            return st->displayProxy()->activeFrame();
+        }
+    }
+    KisImageSP img = canvas->image();
+    return (img && img->animationInterface()) ? img->animationInterface()->currentUITime() : 0;
+}
 
 KisGroupLayer *activeOpenSubXsheet(KisImageSP img)
 {
@@ -444,7 +458,7 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
     p.fillRect(clip, QColor(36, 38, 42));
 
     KisImageSP img = image();
-    const int curTime = img ? img->animationInterface()->currentUITime() : 0;
+    const int curTime = activeDisplayTime(m_canvas);
     const int rows = totalRows();
     const int rStart = qMax(0, (clip.top() - HEADER_H) / ROW_H - 1);
     const int rEnd = qMin(rows - 1, (clip.bottom() - HEADER_H) / ROW_H + 1);
@@ -1506,6 +1520,9 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
         if (KisViewManager *vm = m_canvas->viewManager()) {
             if (vm->nodeManager()) disconnect(vm->nodeManager(), nullptr, this, nullptr);
         }
+        if (KisCanvasAnimationState *st = m_canvas->animationState()) {
+            disconnect(st, nullptr, this, nullptr);
+        }
         if (KisImageSP img = m_canvas->image()) {
             disconnect(img.data(), nullptr, this, nullptr);
             if (img->animationInterface()) {
@@ -1524,6 +1541,16 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
                             if (m_stagePanel->isVisible()) refreshStagePanel();
                         });
             }
+        }
+        if (KisCanvasAnimationState *st = m_canvas->animationState()) {
+            connect(st, &KisCanvasAnimationState::sigFrameChanged,
+                    this, [this]() {
+                        m_grid->update();
+                    });
+            connect(st, &KisCanvasAnimationState::sigPlaybackStateChanged,
+                    this, [this](PlaybackState) {
+                        m_grid->update();
+                    });
         }
         if (KisImageSP img = m_canvas->image()) {
             connect(img.data(), &KisImage::sigImageModified, this, &XsheetDock::scheduleRefresh);
@@ -1610,8 +1637,7 @@ KisSpriteLayer *XsheetDock::activeColumnSprite() const
 
 int XsheetDock::currentTime() const
 {
-    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
-    return (img && img->animationInterface()) ? img->animationInterface()->currentUITime() : 0;
+    return activeDisplayTime(m_canvas);
 }
 
 void XsheetDock::undoable(const KUndo2MagicString &title, const std::function<void(KUndo2Command *)> &fn)

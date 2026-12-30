@@ -15,6 +15,10 @@
 #include <KisPart.h>
 #include <kis_paint_device.h>
 #include <KisMainWindow.h>
+#include <KisView.h>
+#include <animation/KisFrameDisplayProxy.h>
+#include <canvas/KisCanvasAnimationState.h>
+#include <kis_canvas2.h>
 #include <kis_node_manager.h>
 #include <kis_node_selection_adapter.h>
 #include <KisViewManager.h>
@@ -1080,6 +1084,21 @@ int Document::currentTime()
 {
     if (!d->document) return false;
     if (!d->document->image()) return false;
+
+    // During active playback, KisPlaybackEngine advances displayProxy()->activeFrame()
+    // without mutating image->animationInterface()->currentTime() on every frame.
+    // Returning activeFrame() while playing lets Python timeline widgets track playback live.
+    if (KisMainWindow *mw = KisPart::instance()->currentMainwindow()) {
+        if (KisView *v = mw->activeView()) {
+            if (v->document() == d->document && v->canvasBase()) {
+                if (KisCanvasAnimationState *st = v->canvasBase()->animationState()) {
+                    if (st->playbackState() == PlaybackState::PLAYING && st->displayProxy()) {
+                        return st->displayProxy()->activeFrame();
+                    }
+                }
+            }
+        }
+    }
 
     return d->document->image()->animationInterface()->currentTime();
 }
