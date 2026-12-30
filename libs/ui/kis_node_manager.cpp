@@ -668,15 +668,18 @@ void KisNodeManager::setIsolateActiveGroupMode(bool checked)
 void KisNodeManager::changeIsolationMode(bool isolateActiveLayer, bool isolateActiveGroup)
 {
     KisImageWSP image = m_d->view->image();
-    KisNodeSP activeNode = this->activeNode();
-    KIS_ASSERT_RECOVER_RETURN(image && activeNode);
+    if (!image) return;
 
-    if (isolateActiveLayer || isolateActiveGroup) {
-        if (image->startIsolatedMode(activeNode, isolateActiveLayer, isolateActiveGroup) == false) {
-            reinitializeIsolationActionGroup();
-        }
-    } else {
+    if (!isolateActiveLayer && !isolateActiveGroup) {
         image->stopIsolatedMode();
+        return;
+    }
+
+    KisNodeSP activeNode = this->activeNode();
+    if (!activeNode) return;
+
+    if (image->startIsolatedMode(activeNode, isolateActiveLayer, isolateActiveGroup) == false) {
+        reinitializeIsolationActionGroup();
     }
 }
 

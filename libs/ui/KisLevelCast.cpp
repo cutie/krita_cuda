@@ -790,11 +790,13 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
     if (img->isolationRootNode()) {
         img->stopIsolatedMode();
     }
+    // Emit sigLevelViewChanged(false) BEFORE activating restoreNode so
+    // KisNodeFilterProxyModel restores the full scene tree first!
+    Q_EMIT sigLevelViewChanged(false, KisNodeSP(), -1);
     if (restoreNode && restoreNode->graphListener() && vm->nodeManager()) {
         vm->nodeManager()->slotNonUiActivatedNode(restoreNode);
     }
     if (restoreSceneTime) {
         img->animationInterface()->switchCurrentTimeAsync(restoreTime);
     }
-    Q_EMIT sigLevelViewChanged(false, KisNodeSP(), -1);
 }
