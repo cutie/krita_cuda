@@ -83,7 +83,8 @@ private:
     void cancelInlineEdit();
     void applyExtenderDrag(int targetRow, bool cycleMode);
     QPixmap columnHeaderThumb(KisNodeSP node, int curTime);
-    void updateHoverPreview(const QPoint &localPos, const QPoint &globalPos);
+    void scheduleHoverPreview(const QPoint &localPos);
+    void showScheduledHoverPreview();
     void hideHoverPreview();
 
     QPointer<KisCanvas2> m_canvas;
@@ -99,11 +100,16 @@ private:
     bool m_draggingExtender {false};
     int m_extenderTargetRow {-1};
 
-    // Cached column header thumbnails & cell hover preview popup
+    // Cached column header thumbnails & debounced cell hover preview popup
     QHash<QString, QPair<quint64, QPixmap>> m_headerThumbCache;
+    QHash<QString, QPixmap> m_hoverThumbCache;
     QPointer<QLabel> m_hoverPopup;
+    QTimer m_hoverTimer;
+    int m_pendingHoverRow {-1};
+    int m_pendingHoverCol {-1};
     int m_hoverRow {-1};
     int m_hoverCol {-1};
+    int m_hoverDrawingId {-999};
 
     // Drag-and-drop preview highlight
     int m_dropRow {-1};

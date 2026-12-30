@@ -139,6 +139,10 @@ XsheetGridWidget::XsheetGridWidget(QWidget *parent)
     connect(m_inlineEdit, &QLineEdit::editingFinished, this, [this]() {
         if (m_inlineEdit->isVisible()) cancelInlineEdit();
     });
+
+    m_hoverTimer.setSingleShot(true);
+    m_hoverTimer.setInterval(300);
+    connect(&m_hoverTimer, &QTimer::timeout, this, &XsheetGridWidget::showScheduledHoverPreview);
 }
 
 void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
@@ -149,6 +153,7 @@ void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
     m_selRowStart = -1;
     m_selRowEnd = -1;
     m_headerThumbCache.clear();
+    m_hoverThumbCache.clear();
     hideHoverPreview();
     rebuildColumns();
 }
@@ -156,6 +161,7 @@ void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
 void XsheetGridWidget::clearThumbnailCache()
 {
     m_headerThumbCache.clear();
+    m_hoverThumbCache.clear();
 }
 
 QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
@@ -214,14 +220,18 @@ QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
 
 void XsheetGridWidget::hideHoverPreview()
 {
+    m_hoverTimer.stop();
+    m_pendingHoverRow = -1;
+    m_pendingHoverCol = -1;
     m_hoverRow = -1;
     m_hoverCol = -1;
+    m_hoverDrawingId = -999;
     if (m_hoverPopup) {
         m_hoverPopup->hide();
     }
 }
 
-void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &globalPos)
+void XsheetGridWidget::scheduleHoverPreview(const QPoint &localPos)
 {
     const int r = rowAtY(localPos.y());
     const int c = colAtX(localPos.x());
@@ -229,53 +239,101 @@ void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &
         hideHoverPreview();
         return;
     }
-    if (r == m_hoverRow && c == m_hoverCol && m_hoverPopup && m_hoverPopup->isVisible()) {
+    if (r == m_pendingHoverRow && c == m_pendingHoverCol) {
         return;
     }
-    m_hoverRow = r;
-    m_hoverCol = c;
+    m_pendingHoverRow = r;
+    m_pendingHoverCol = c;
+    // Only restart debounce timer — never move/repaint X11 popup while cursor is sweeping!
+    m_hoverTimer.start();
+}
+
+void XsheetGridWidget::showScheduledHoverPreview()
+{
+    const int r = m_pendingHoverRow;
+    const int c = m_pendingHoverCol;
+    if (r < 0 || c < 0 || c >= m_columns.size()) {
+        hideHoverPreview();
+        return;
+    }
 
     KisImageSP img = image();
+    if (!img) return;
     KisNodeSP node = m_columns[c];
     KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
-    QImage thumb;
+    int drawingId = -1;
     QString caption;
 
     if (sp) {
-        const int d = sp->drawingAt(r);
-        if (d < 0) {
+        drawingId = sp->drawingAt(r);
+        if (drawingId < 0) {
             hideHoverPreview();
             return;
         }
-        thumb = sp->drawingThumbnail(d, 112);
         KisNodeSP set = sp->drawingSet();
         const QList<int> allD = set ? KisLevelCast::levelDrawings(set) : QList<int>();
-        const QString lbl = set ? KisLevelCast::drawingLabel(img, set, d, allD.indexOf(d)) : QString::number(d + 1);
-        caption = QStringLiteral("%1 · %2 (f%3)").arg(node->name(), lbl).arg(r);
+        const QString lbl = set ? KisLevelCast::drawingLabel(img, set, drawingId, allD.indexOf(drawingId)) : QString::number(drawingId + 1);
+        caption = QStringLiteral("%1 · %2").arg(node->name(), lbl);
     } else if (auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
         KisRasterKeyframeSP kf = rch->activeKeyframeAt<KisRasterKeyframe>(r);
         if (!kf || !node->paintDevice() || !node->paintDevice()->framesInterface()) {
             hideHoverPreview();
             return;
         }
-        KisPaintDeviceSP tmp = new KisPaintDevice(node->paintDevice()->colorSpace());
-        node->paintDevice()->framesInterface()->writeFrameToDevice(kf->frameID(), tmp);
-        const QRect b = tmp->exactBounds();
-        if (b.isEmpty()) {
-            hideHoverPreview();
-            return;
-        }
-        const qreal k = qMin<qreal>(1.0, 112.0 / qMax(b.width(), b.height()));
-        thumb = tmp->createThumbnailUncached(qMax(1, qRound(b.width() * k)), qMax(1, qRound(b.height() * k)), b, 4.0);
-        caption = QStringLiteral("%1 · #%2 (f%3)").arg(node->name()).arg(kf->frameID() + 1).arg(r);
+        drawingId = kf->frameID();
+        caption = QStringLiteral("%1 · #%2").arg(node->name()).arg(drawingId + 1);
     } else {
         hideHoverPreview();
         return;
     }
 
-    if (thumb.isNull()) {
-        hideHoverPreview();
+    // If still hovering the exact same drawing (e.g. held frames in the same column), don't move or redraw!
+    if (c == m_hoverCol && drawingId == m_hoverDrawingId && m_hoverPopup && m_hoverPopup->isVisible()) {
+        m_hoverRow = r;
         return;
+    }
+    m_hoverRow = r;
+    m_hoverCol = c;
+    m_hoverDrawingId = drawingId;
+
+    const QString cacheKey = QStringLiteral("%1:%2:%3").arg(node->uuid().toString()).arg(drawingId).arg(nodeContentSig(node.data()));
+    QPixmap card = m_hoverThumbCache.value(cacheKey);
+    if (card.isNull()) {
+        QImage thumb;
+        if (sp) {
+            thumb = sp->drawingThumbnail(drawingId, 112);
+        } else if (node->paintDevice() && node->paintDevice()->framesInterface()) {
+            KisPaintDeviceSP tmp = new KisPaintDevice(node->paintDevice()->colorSpace());
+            node->paintDevice()->framesInterface()->writeFrameToDevice(drawingId, tmp);
+            const QRect b = tmp->exactBounds();
+            if (!b.isEmpty()) {
+                const qreal k = qMin<qreal>(1.0, 112.0 / qMax(b.width(), b.height()));
+                thumb = tmp->createThumbnailUncached(qMax(1, qRound(b.width() * k)), qMax(1, qRound(b.height() * k)), b, 4.0);
+            }
+        }
+        if (thumb.isNull()) {
+            hideHoverPreview();
+            return;
+        }
+        card = QPixmap(120, 134);
+        card.fill(QColor(34, 37, 43));
+        QPainter cp(&card);
+        cp.fillRect(0, 0, 120, 116, QColor(230, 232, 236));
+        for (int y = 0; y < 116; y += 8) {
+            for (int x = 0; x < 120; x += 8) {
+                if (((x / 8) + (y / 8)) & 1) cp.fillRect(x, y, 8, 8, QColor(204, 208, 216));
+            }
+        }
+        QImage scaled = thumb.scaled(112, 112, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        cp.drawImage((120 - scaled.width()) / 2, (116 - scaled.height()) / 2, scaled);
+        cp.setPen(QColor(225, 230, 240));
+        QFont f = cp.font();
+        f.setPointSize(8);
+        cp.setFont(f);
+        cp.drawText(QRect(2, 117, 116, 16), Qt::AlignCenter, cp.fontMetrics().elidedText(caption, Qt::ElideRight, 116));
+        cp.end();
+        if (m_hoverThumbCache.size() > 64) m_hoverThumbCache.clear();
+        m_hoverThumbCache.insert(cacheKey, card);
     }
 
     if (!m_hoverPopup) {
@@ -285,27 +343,14 @@ void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &
             "QLabel { background: #22252b; border: 1px solid #5a6270; border-radius: 4px; padding: 4px; }"));
     }
 
-    QPixmap card(120, 134);
-    card.fill(QColor(34, 37, 43));
-    QPainter cp(&card);
-    cp.fillRect(0, 0, 120, 116, QColor(230, 232, 236));
-    for (int y = 0; y < 116; y += 8) {
-        for (int x = 0; x < 120; x += 8) {
-            if (((x / 8) + (y / 8)) & 1) cp.fillRect(x, y, 8, 8, QColor(204, 208, 216));
-        }
-    }
-    QImage scaled = thumb.scaled(112, 112, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    cp.drawImage((120 - scaled.width()) / 2, (116 - scaled.height()) / 2, scaled);
-    cp.setPen(QColor(225, 230, 240));
-    QFont f = cp.font();
-    f.setPointSize(8);
-    cp.setFont(f);
-    cp.drawText(QRect(2, 117, 116, 16), Qt::AlignCenter, cp.fontMetrics().elidedText(caption, Qt::ElideRight, 116));
-    cp.end();
-
     m_hoverPopup->setPixmap(card);
     m_hoverPopup->adjustSize();
-    m_hoverPopup->move(globalPos + QPoint(18, 12));
+    // Anchor discretely to the cell's top-right edge (never chases cursor pixels)
+    const QRect cr = cellRect(r, c);
+    const QPoint anchor = mapToGlobal(QPoint(cr.right() + 8, cr.top()));
+    if (!m_hoverPopup->isVisible() || (m_hoverPopup->pos() - anchor).manhattanLength() > 40) {
+        m_hoverPopup->move(anchor);
+    }
     m_hoverPopup->show();
 }
 
@@ -805,7 +850,7 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
 
     const QRect ext = extenderHandleRect();
     setCursor((!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) ? Qt::SizeVerCursor : Qt::ArrowCursor);
-    updateHoverPreview(pos, event->globalPosition().toPoint());
+    scheduleHoverPreview(pos);
 }
 
 void XsheetGridWidget::leaveEvent(QEvent *event)
