@@ -9,6 +9,8 @@
 #include <QTimer>
 #include <kpluginfactory.h>
 
+#include <KisLevelCast.h>
+#include <KisSpriteLayer.h>
 #include <KisViewManager.h>
 #include <KisXsheetTimingOps.h>
 #include <kis_action.h>
@@ -73,6 +75,9 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     bind(QStringLiteral("anim_xsheet_reverse"), &AnimToolsPlugin::slotXsheetReverse);
     bind(QStringLiteral("anim_xsheet_swing"), &AnimToolsPlugin::slotXsheetSwing);
     bind(QStringLiteral("anim_xsheet_cycle"), &AnimToolsPlugin::slotXsheetCycle);
+
+    bind(QStringLiteral("anim_exit_level_view"), &AnimToolsPlugin::slotExitLevelView);
+    bind(QStringLiteral("anim_toggle_level_view"), &AnimToolsPlugin::slotToggleLevelView);
 
     for (int i = 1; i <= 9; ++i) {
         KisAction *a = createAction(QStringLiteral("anim_go_to_keyframe_%1").arg(i));
@@ -395,6 +400,32 @@ void AnimToolsPlugin::slotXsheetCycle()
     if (!node || m_lockedLayers.contains(node->uuid())) return;
     KisXsheetTimingOps::runCycleFrames(viewManager()->image(), node, s, e, 1);
     if (m_ruler) m_ruler->refreshNow();
+}
+
+void AnimToolsPlugin::slotExitLevelView()
+{
+    if (!viewManager() || !viewManager()->image()) return;
+    if (KisLevelViewController::instance()->isInLevelView(viewManager()->image())) {
+        KisLevelViewController::instance()->exitLevelView(viewManager(), true);
+    }
+}
+
+void AnimToolsPlugin::slotToggleLevelView()
+{
+    if (!viewManager() || !viewManager()->image()) return;
+    KisImageSP img = viewManager()->image();
+    auto *ctrl = KisLevelViewController::instance();
+    if (ctrl->isInLevelView(img)) {
+        ctrl->exitLevelView(viewManager(), true);
+        return;
+    }
+    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(viewManager()->activeNode().data())) {
+        if (KisNodeSP set = sp->drawingSet()) {
+            const int curTime = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
+            const int d = sp->drawingAt(curTime);
+            ctrl->enterLevelView(viewManager(), set, qMax(0, d));
+        }
+    }
 }
 
 #include "AnimToolsPlugin.moc"

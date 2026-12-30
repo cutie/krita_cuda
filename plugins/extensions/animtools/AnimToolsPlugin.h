@@ -55,6 +55,9 @@ private Q_SLOTS:
     void slotXsheetSwing();
     void slotXsheetCycle();
 
+    void slotExitLevelView();
+    void slotToggleLevelView();
+
 private:
     AnimTimelineRuler *ensureRuler();
     void jumpToKeyframeIndex(int oneBasedIndex);

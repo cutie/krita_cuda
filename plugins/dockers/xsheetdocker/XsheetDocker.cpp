@@ -62,11 +62,23 @@ KisGroupLayer *activeOpenSubXsheet(KisImageSP img)
     return qobject_cast<KisGroupLayer *>(lvl.data());
 }
 
+bool isIgnoredXsheetGuide(const KisNode *node)
+{
+    if (!node) return true;
+    const QString name = node->name();
+    return name.contains(QStringLiteral("[crop]"), Qt::CaseInsensitive)
+        || name.contains(QStringLiteral("[bubble]"), Qt::CaseInsensitive)
+        || name.contains(QStringLiteral("[foil]"), Qt::CaseInsensitive)
+        || name.contains(QStringLiteral("[censor]"), Qt::CaseInsensitive)
+        || name.contains(QStringLiteral("[ignore]"), Qt::CaseInsensitive)
+        || name.contains(QStringLiteral("[fx:"), Qt::CaseInsensitive);
+}
+
 void collectSceneColumns(const KisNode *parent, QVector<KisNodeSP> &out)
 {
     if (!parent) return;
     for (KisNodeSP c = parent->firstChild(); c; c = c->nextSibling()) {
-        if (KisLevelCast::isLevelsRoot(c.data())) continue;
+        if (KisLevelCast::isLevelsRoot(c.data()) || isIgnoredXsheetGuide(c.data())) continue;
         if (qobject_cast<KisSpriteLayer *>(c.data()) || qobject_cast<KisPaintLayer *>(c.data())) {
             out.append(c);
         } else if (qobject_cast<KisGroupLayer *>(c.data())) {
