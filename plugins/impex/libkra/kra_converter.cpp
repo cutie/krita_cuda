@@ -7,8 +7,10 @@
 #include "kra_converter.h"
 
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QUrl>
 #include <QVersionNumber>
+#include <cstdio>
 
 #include <KoStore.h>
 #include <KoStoreDevice.h>
@@ -67,7 +69,12 @@ void fixCloneLayers(KisImageSP image, KisNodeSP root)
 
 KisImportExportErrorCode KraConverter::buildImage(QIODevice *io)
 {
+    static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+    QElapsedTimer tTotal, tStep;
+    if (s_openProf) { tTotal.start(); tStep.start(); }
+
     m_store = KoStore::createStore(io, KoStore::Read, "", KoStore::Zip);
+    const qint64 msStore = s_openProf ? tStep.restart() : 0;
 
     if (m_store->bad()) {
         m_doc->setErrorMessage(i18n("Not a valid Krita file"));
@@ -75,13 +82,16 @@ KisImportExportErrorCode KraConverter::buildImage(QIODevice *io)
     }
 
     bool success = false;
+    qint64 msMaindoc = 0, msLoadXml = 0, msComplete = 0;
     {
         if (m_store->hasFile("root") || m_store->hasFile("maindoc.xml")) {   // Fallback to "old" file format (maindoc.xml)
             QDomDocument doc;
 
             KisImportExportErrorCode res = oldLoadAndParse(m_store, "root", doc);
+            if (s_openProf) msMaindoc = tStep.restart();
             if (res.isOk())
                 res = loadXML(doc, m_store);
+            if (s_openProf) msLoadXml = tStep.restart();
             if (!res.isOk()) {
                 return res;
             }
@@ -99,10 +109,18 @@ KisImportExportErrorCode KraConverter::buildImage(QIODevice *io)
                 m_doc->documentInfo()->load(doc);
             }
         }
+        if (s_openProf) tStep.restart();
         success = completeLoading(m_store);
+        if (s_openProf) msComplete = tStep.restart();
     }
 
     fixCloneLayers(m_image, m_image->root());
+
+    if (s_openProf) {
+        std::fprintf(stderr,
+            "[KRITA_OPEN_PROFILE] KraConverter::buildImage total=%lld ms (store=%lld, maindoc=%lld, loadXML=%lld, completeLoading=%lld)\n",
+            (long long)tTotal.elapsed(), (long long)msStore, (long long)msMaindoc, (long long)msLoadXml, (long long)msComplete);
+    }
 
     return success ? ImportExportCodes::OK : ImportExportCodes::Failure;
 }

@@ -58,6 +58,9 @@
 #define GL_CLAMP_TO_EDGE 0x812F
 #endif
 
+#include <QElapsedTimer>
+#include <cstdio>
+
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
 #endif
@@ -132,10 +135,20 @@ void KisOpenGLImageTextures::initGL(QOpenGLFunctions *f)
 
     m_checkerTexture = GLuint();
     m_glFuncs->glGenTextures(1, &(*m_checkerTexture));
+    static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+    QElapsedTimer tGl;
+    if (s_openProf) tGl.start();
+
     recreateImageTextureTiles();
+    const qint64 msRecreate = s_openProf ? tGl.restart() : 0;
 
     KisOpenGLUpdateInfoSP info = updateCache(m_image->bounds(), m_image);
+    const qint64 msUpdateCache = s_openProf ? tGl.restart() : 0;
     recalculateCache(info, false);
+    if (s_openProf) {
+        std::fprintf(stderr, "[KRITA_OPEN_PROFILE] KisOpenGLImageTextures::initGL recreate=%lld ms, updateCache=%lld ms, recalculateCache=%lld ms (%d tiles)\n",
+                     (long long)msRecreate, (long long)msUpdateCache, (long long)tGl.elapsed(), info ? int(info->tileList.size()) : 0);
+    }
 }
 
 KisOpenGLImageTextures::~KisOpenGLImageTextures()

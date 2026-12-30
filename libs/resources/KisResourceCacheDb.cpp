@@ -180,6 +180,15 @@ QSqlError createDatabase(const QString &location)
             warnDbMigration << "Could not connect to resource cache database";
             return db.lastError();
         }
+
+        // Speed up ephemeral memory-storage and resource cache writes on file open/startup
+        // by avoiding synchronous rollback-journal fdatasync() on every commit.
+        {
+            QSqlQuery pragmaQuery(db);
+            pragmaQuery.exec(QStringLiteral("PRAGMA journal_mode = WAL;"));
+            pragmaQuery.exec(QStringLiteral("PRAGMA synchronous = NORMAL;"));
+            pragmaQuery.exec(QStringLiteral("PRAGMA temp_store = MEMORY;"));
+        }
     } else {
         db = QSqlDatabase::database();
     }

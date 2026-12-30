@@ -6,15 +6,24 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <QBuffer>
 #include <QRect>
+#include <QRunnable>
+#include <QSemaphore>
+#include <QThread>
+#include <QThreadPool>
 #include <QVector>
+#include <atomic>
+#include <cstring>
 
 #include "kis_tile.h"
 #include "kis_tiled_data_manager.h"
 #include "kis_tile_data_wrapper.h"
 #include "kis_tiled_data_manager_p.h"
 #include "kis_memento_manager.h"
+#include "swap/kis_abstract_compression.h"
 #include "swap/kis_legacy_tile_compressor.h"
+#include "swap/kis_lzf_compression.h"
 #include "swap/kis_tile_compressor_factory.h"
 
 #include "kis_paint_device_writer.h"
@@ -130,6 +139,37 @@ bool KisTiledDataManager::write(KisPaintDeviceWriter &store)
 
     return retval;
 }
+namespace {
+
+struct FastTileSpan {
+    qint32 col;
+    qint32 row;
+    const quint8 *src;
+    qint32 size;
+};
+
+inline bool parseSignedInt(const char *&p, const char *end, qint32 &out)
+{
+    if (p >= end) return false;
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+    } else if (*p == '+') {
+        ++p;
+    }
+    if (p >= end || *p < '0' || *p > '9') return false;
+    qint64 val = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        val = val * 10 + (*p - '0');
+        ++p;
+    }
+    out = static_cast<qint32>(neg ? -val : val);
+    return true;
+}
+
+} // namespace
+
 bool KisTiledDataManager::read(QIODevice *stream)
 {
     clear();
@@ -149,7 +189,7 @@ bool KisTiledDataManager::read(QIODevice *stream)
     quint32 numTiles;
     qint32 tilesVersion = LEGACY_VERSION;
 
-    if (line[0] == 'V') {
+    if (!line.isEmpty() && line[0] == 'V') {
         QList<QByteArray> lineItems = line.split(' ');
 
         QString keyword = lineItems.takeFirst();
@@ -162,6 +202,155 @@ bool KisTiledDataManager::read(QIODevice *stream)
     }
     else {
         numTiles = line.toUInt();
+    }
+
+    // Fast zero-COW, zero-alloc, parallel path for VERSION 2 (LZF) tiles
+    if (tilesVersion == 2 && numTiles > 0) {
+        QByteArray ownedBytes;
+        const char *bufStart = nullptr;
+        qint64 bufLen = 0;
+
+        if (QBuffer *qbuf = qobject_cast<QBuffer *>(stream)) {
+            const QByteArray &backing = qbuf->buffer();
+            const qint64 pos = qbuf->pos();
+            if (pos >= 0 && pos <= backing.size()) {
+                bufStart = backing.constData() + pos;
+                bufLen = backing.size() - pos;
+            }
+        } else {
+            ownedBytes = stream->readAll();
+            bufStart = ownedBytes.constData();
+            bufLen = ownedBytes.size();
+        }
+
+        if (bufStart && bufLen > 0) {
+            QVector<FastTileSpan> spans;
+            spans.reserve(static_cast<int>(numTiles));
+
+            const char *p = bufStart;
+            const char *end = bufStart + bufLen;
+            bool parseOk = true;
+
+            for (quint32 i = 0; i < numTiles; ++i) {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+                qint32 x = 0, y = 0, dataSize = 0;
+                if (!parseSignedInt(p, end, x) || p >= end || *p != ',') { parseOk = false; break; }
+                ++p;
+                if (!parseSignedInt(p, end, y) || p >= end || *p != ',') { parseOk = false; break; }
+                ++p;
+                // Expect "LZF,"
+                if (end - p < 4 || p[0] != 'L' || p[1] != 'Z' || p[2] != 'F' || p[3] != ',') {
+                    parseOk = false;
+                    break;
+                }
+                p += 4;
+                if (!parseSignedInt(p, end, dataSize) || dataSize < 1) { parseOk = false; break; }
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+                if (p >= end || *p != '\n') { parseOk = false; break; }
+                ++p;
+                if (end - p < dataSize) { parseOk = false; break; }
+
+                spans.push_back({xToCol(x), yToRow(y), reinterpret_cast<const quint8 *>(p), dataSize});
+                p += dataSize;
+            }
+
+            if (parseOk) {
+                const qint32 pSize = static_cast<qint32>(m_pixelSize);
+                const qint32 tileDataSize = pSize * KisTileData::WIDTH * KisTileData::HEIGHT;
+                QVector<KisTileData *> decoded(static_cast<int>(numTiles), nullptr);
+                std::atomic<bool> allOk {true};
+
+                auto decodeRange = [&](int beginIdx, int endIdx) {
+                    QVector<quint8> linearBuf(tileDataSize);
+                    KisLzfCompression lzf;
+                    KisTileDataStore *store = KisTileDataStore::instance();
+
+                    for (int i = beginIdx; i < endIdx; ++i) {
+                        const FastTileSpan &sp = spans[i];
+                        KisTileData *td = store->createDefaultTileData(pSize, nullptr);
+                        td->acquire();
+                        td->blockSwapping();
+
+                        bool ok = false;
+                        if (sp.src[0] == 1) { // COMPRESSED_DATA_FLAG
+                            const qint32 bytesWritten = lzf.decompress(
+                                sp.src + 1, sp.size - 1, linearBuf.data(), tileDataSize);
+                            if (bytesWritten == tileDataSize) {
+                                KisAbstractCompression::delinearizeColors(
+                                    linearBuf.data(), td->data(), tileDataSize, pSize);
+                                ok = true;
+                            }
+                        } else if (sp.src[0] == 0) { // RAW_DATA_FLAG
+                            if (sp.size - 1 >= tileDataSize) {
+                                std::memcpy(td->data(), sp.src + 1, static_cast<size_t>(tileDataSize));
+                                ok = true;
+                            }
+                        }
+
+                        td->unblockSwapping();
+                        if (ok) {
+                            decoded[i] = td;
+                        } else {
+                            td->release();
+                            allOk.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                };
+
+                constexpr int kChunkSize = 128;
+                QThreadPool *pool = QThreadPool::globalInstance();
+                const int nTiles = static_cast<int>(numTiles);
+                if (nTiles >= kChunkSize * 2 && pool && pool->maxThreadCount() > 1) {
+                    const int numChunks = (nTiles + kChunkSize - 1) / kChunkSize;
+                    QSemaphore doneSem;
+                    // Run chunks 1..numChunks-1 on thread pool, chunk 0 on current thread
+                    for (int c = 1; c < numChunks; ++c) {
+                        const int b = c * kChunkSize;
+                        const int e = qMin(b + kChunkSize, nTiles);
+                        pool->start(QRunnable::create([&decodeRange, &doneSem, b, e]() {
+                            decodeRange(b, e);
+                            doneSem.release();
+                        }));
+                    }
+                    decodeRange(0, qMin(kChunkSize, nTiles));
+                    doneSem.acquire(numChunks - 1);
+                } else {
+                    decodeRange(0, nTiles);
+                }
+
+                for (int i = 0; i < nTiles; ++i) {
+                    KisTileData *td = decoded[i];
+                    if (!td) continue;
+                    const FastTileSpan &sp = spans[i];
+                    KisTileSP tile = new KisTile(sp.col, sp.row, td, m_mementoManager);
+                    td->release();
+                    m_hashTable->addTile(tile);
+                    m_extentManager.notifyTileAdded(sp.col, sp.row);
+                }
+
+                if (QBuffer *qbuf = qobject_cast<QBuffer *>(stream)) {
+                    qbuf->seek(p - qbuf->buffer().constData());
+                }
+
+                m_mementoManager->commit();
+                return allOk.load(std::memory_order_relaxed);
+            }
+
+            // Malformed or non-LZF v2 stream: fall back to legacy path using buffered bytes
+            if (!ownedBytes.isEmpty()) {
+                QBuffer fallbackBuf(&ownedBytes);
+                fallbackBuf.open(QIODevice::ReadOnly);
+                KisAbstractTileCompressorSP compressor = KisTileCompressorFactory::create(tilesVersion);
+                bool readSuccess = true;
+                for (quint32 i = 0; i < numTiles; i++) {
+                    if (!compressor->readTile(&fallbackBuf, this)) {
+                        readSuccess = false;
+                    }
+                }
+                m_mementoManager->commit();
+                return readSuccess;
+            }
+        }
     }
 
     KisAbstractTileCompressorSP compressor =

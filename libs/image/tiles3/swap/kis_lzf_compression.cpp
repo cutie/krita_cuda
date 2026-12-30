@@ -7,6 +7,7 @@
 
 #include "kis_lzf_compression.h"
 #include "kis_debug.h"
+#include <cstring>
 
 
 #define HASH_LOG  12
@@ -187,25 +188,12 @@ int lzff_decompress(const void* input, int length, void* output, int maxout)
             /* literal copy */
             if (op + ctrl > op_limit)
                 return 0;
+            if (ip + ctrl > ip_limit + 1)
+                return 0;
 
-            /* crazy unrolling */
-            if (ctrl) {
-                *op++ = *ip++;
-                ctrl--;
-
-                if (ctrl) {
-                    *op++ = *ip++;
-                    ctrl--;
-
-                    if (ctrl) {
-                        *op++ = *ip++;
-                        ctrl--;
-
-                        for (; ctrl; ctrl--)
-                            *op++ = *ip++;
-                    }
-                }
-            }
+            std::memcpy(op, ip, ctrl);
+            op += ctrl;
+            ip += ctrl;
         } else {
             /* back reference */
             len--;
@@ -217,18 +205,26 @@ int lzff_decompress(const void* input, int length, void* output, int maxout)
 
             ref -= *ip++;
 
-            if (op + len + 3 > op_limit)
+            const quint32 matchLen = len + 3;
+            if (op + matchLen > op_limit)
                 return 0;
 
             if (ref < (quint8 *)output)
                 return 0;
 
-            *op++ = *ref++;
-            *op++ = *ref++;
-            *op++ = *ref++;
-            if (len)
-                for (; len; --len)
+            const ptrdiff_t dist = op - ref;
+            if (dist == 1) {
+                // Solid/transparent run (very common in 2D art tiles)
+                std::memset(op, ref[0], matchLen);
+                op += matchLen;
+            } else if (dist >= static_cast<ptrdiff_t>(matchLen)) {
+                std::memcpy(op, ref, matchLen);
+                op += matchLen;
+            } else {
+                quint8 *end = op + matchLen;
+                while (op < end)
                     *op++ = *ref++;
+            }
         }
     }
 

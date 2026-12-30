@@ -13,6 +13,9 @@
 
 #include <QReadWriteLock>
 #include <QReadLocker>
+#include <QRunnable>
+#include <QSemaphore>
+#include <QThreadPool>
 #include <QWriteLocker>
 
 
@@ -141,22 +144,48 @@ KisOpenGLUpdateInfoSP KisOpenGLUpdateInfoBuilder::buildUpdateInfo(const QRect &r
                                                      m_d->pool));
             // Don't update empty tiles
             if (tileInfo->valid()) {
-                tileInfo->retrieveData(projection, channelFlags, m_d->onlyOneChannelSelected, m_d->selectedChannelIndex);
-
-                if (convertColorSpace) {
-                    if (m_d->proofingTransform) {
-                        tileInfo->proofTo(m_d->conversionOptions.m_destinationColorSpace, m_d->proofingConfig->displayFlags, m_d->proofingTransform.data());
-                    } else {
-                        tileInfo->convertTo(m_d->conversionOptions.m_destinationColorSpace, m_d->conversionOptions.m_renderingIntent, m_d->conversionOptions.m_conversionFlags);
-                    }
-                }
-
                 info->tileList.append(tileInfo);
             }
             else {
                 dbgUI << "Trying to create an empty tileinfo record" << col << row << alignedTileTextureRect << updateRect << bounds;
             }
         }
+    }
+
+    auto processRange = [&](int beginIdx, int endIdx) {
+        for (int i = beginIdx; i < endIdx; ++i) {
+            KisTextureTileUpdateInfoSP &tileInfo = info->tileList[i];
+            tileInfo->retrieveData(projection, channelFlags, m_d->onlyOneChannelSelected, m_d->selectedChannelIndex);
+
+            if (convertColorSpace) {
+                if (m_d->proofingTransform) {
+                    tileInfo->proofTo(m_d->conversionOptions.m_destinationColorSpace, m_d->proofingConfig->displayFlags, m_d->proofingTransform.data());
+                } else {
+                    tileInfo->convertTo(m_d->conversionOptions.m_destinationColorSpace, m_d->conversionOptions.m_renderingIntent, m_d->conversionOptions.m_conversionFlags);
+                }
+            }
+        }
+    };
+
+    const int nTiles = info->tileList.size();
+    QThreadPool *pool = QThreadPool::globalInstance();
+    if (nTiles >= 16 && !m_d->proofingTransform && pool && pool->maxThreadCount() > 1) {
+        const int numWorkers = qMin(nTiles / 4, qMin(pool->maxThreadCount(), 16));
+        const int chunkSize = (nTiles + numWorkers - 1) / numWorkers;
+        const int numChunks = (nTiles + chunkSize - 1) / chunkSize;
+        QSemaphore doneSem;
+        for (int c = 1; c < numChunks; ++c) {
+            const int b = c * chunkSize;
+            const int e = qMin(b + chunkSize, nTiles);
+            pool->start(QRunnable::create([&processRange, &doneSem, b, e]() {
+                processRange(b, e);
+                doneSem.release();
+            }));
+        }
+        processRange(0, qMin(chunkSize, nTiles));
+        doneSem.acquire(numChunks - 1);
+    } else {
+        processRange(0, nTiles);
     }
 
     info->assignDirtyImageRect(rect);

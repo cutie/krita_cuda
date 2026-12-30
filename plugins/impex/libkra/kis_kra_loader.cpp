@@ -14,6 +14,8 @@
 
 #include <QUrl>
 #include <QBuffer>
+#include <QElapsedTimer>
+#include <cstdio>
 #include <QVersionNumber>
 
 #include <KoStore.h>
@@ -137,6 +139,8 @@ public:
     QStringList errorMessages;
     QStringList warningMessages;
     QList<KisAnnotationSP> annotations;
+    int pendingCurrentTime {-1};
+    bool loadingXmlOnly {false};
 };
 
 void convertColorSpaceNames(QString &colorspacename, QString &profileProductName) {
@@ -357,7 +361,9 @@ KisImageSP KisKraLoader::loadXML(const QDomElement& imageElement)
 
             // COMPATIBILITY -- Load Animation Metadata from OLD KRA files.
             if (e.tagName().toLower() == "animation") {
+                m_d->loadingXmlOnly = true;
                 loadAnimationMetadataFromXML(e, image);
+                m_d->loadingXmlOnly = false;
             }
         }
 
@@ -444,6 +450,9 @@ KisImageSP KisKraLoader::loadXML(const QDomElement& imageElement)
 
 void KisKraLoader::loadBinaryData(KoStore * store, KisImageSP image, const QString & uri, bool external)
 {
+    static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+    QElapsedTimer tStep;
+    if (s_openProf) tStep.start();
     // icc profile: if present, this overrides the profile product name loaded in loadXML.
     QString location = external ? QString() : uri;
     location += m_d->imageName + ICC_PATH;
@@ -495,7 +504,11 @@ void KisKraLoader::loadBinaryData(KoStore * store, KisImageSP image, const QStri
         visitor.setExternalUri(uri);
     }
 
+    if (s_openProf) tStep.restart();
     image->rootLayer()->accept(visitor);
+    const qint64 msVisitorZip = s_openProf ? tStep.restart() : 0;
+    visitor.waitForPendingLoads();
+    const qint64 msVisitorWait = s_openProf ? tStep.restart() : 0;
     if (!visitor.errorMessages().isEmpty()) {
         m_d->errorMessages.append(visitor.errorMessages());
     }
@@ -539,12 +552,24 @@ void KisKraLoader::loadBinaryData(KoStore * store, KisImageSP image, const QStri
         store->close();
 
         if (serializer.isValid()) {
+            const qint64 msStylesRead = s_openProf ? tStep.restart() : 0;
             const QString resourceLocation = m_d->document->embeddedResourcesStorageId();
             serializer.assignAllLayerStylesToLayers(image->root(), resourceLocation);
+            if (s_openProf) {
+                std::fprintf(stderr,
+                    "[KRITA_OPEN_PROFILE]   layerStyles read=%lld ms, assign=%lld ms\n",
+                    (long long)msStylesRead, (long long)tStep.restart());
+            }
 
         } else {
             warnKrita << "WARNING: Couldn't load layer styles library from .kra!";
         }
+    }
+
+    if (s_openProf) {
+        std::fprintf(stderr,
+            "[KRITA_OPEN_PROFILE]   loadBinaryData layers: zipRead=%lld ms, decodeWait=%lld ms\n",
+            (long long)msVisitorZip, (long long)msVisitorWait);
     }
 
     if (m_d->document && m_d->document->documentInfo()->aboutInfo("title").isNull())
@@ -642,7 +667,16 @@ void KisKraLoader::loadStoryboards(KoStore *store, KisDocument */*doc*/)
 
 void KisKraLoader::loadAnimationMetadata(KoStore *store, KisImageSP image)
 {
-    if (!store->hasFile(m_d->imageName + ANIMATION_METADATA_PATH + "index.xml")) return;
+    if (!store->hasFile(m_d->imageName + ANIMATION_METADATA_PATH + "index.xml")) {
+        if (m_d->pendingCurrentTime >= 0) {
+            const int targetTime = m_d->pendingCurrentTime;
+            m_d->pendingCurrentTime = -1;
+            if (targetTime != image->animationInterface()->currentUITime()) {
+                image->animationInterface()->switchCurrentTimeAsync(targetTime);
+            }
+        }
+        return;
+    }
 
     if (store->open(m_d->imageName + ANIMATION_METADATA_PATH + "index.xml")) {
         QByteArray data = store->read(store->size());
@@ -651,6 +685,7 @@ void KisKraLoader::loadAnimationMetadata(KoStore *store, KisImageSP image)
         store->close();
 
         QDomElement root = document.documentElement();
+        m_d->pendingCurrentTime = -1;
         loadAnimationMetadataFromXML(root, image);
     }
 }
@@ -806,7 +841,13 @@ void KisKraLoader::loadAnimationMetadataFromXML(const QDomElement &element, KisI
     }
 
     if (KisDomUtils::loadValue(rootElement, "currentTime", &currentTime)) {
-        animation->switchCurrentTimeAsync(currentTime);
+        if (m_d->loadingXmlOnly) {
+            // Defer switching frame until binary pixel data has finished loading
+            // to avoid launching a premature projection stroke before pixels exist.
+            m_d->pendingCurrentTime = currentTime;
+        } else if (currentTime != animation->currentUITime()) {
+            animation->switchCurrentTimeAsync(currentTime);
+        }
     }
 
     {
@@ -1038,7 +1079,9 @@ KisNodeSP KisKraLoader::loadNode(const QDomElement& element, KisImageSP image)
             if (!uuid.isNull()) {
                 KisPSDLayerStyleSP dumbLayerStyle(new KisPSDLayerStyle());
                 dumbLayerStyle->setUuid(uuid);
-                layer->setLayerStyle(dumbLayerStyle->cloneWithResourcesSnapshot(KisGlobalResourcesInterface::instance(), 0));
+                // Placeholder carrying only the UUID until assignAllLayerStylesToLayers()
+                // replaces it; avoid querying KisGlobalResourcesInterface during loadXML().
+                layer->setLayerStyle(dumbLayerStyle->cloneWithResourcesSnapshot(dumbLayerStyle->resourcesInterface(), 0));
             } else {
                 warnKrita << "WARNING: Layer style for layer" << layer->name() << "contains invalid UUID" << uuidString;
             }

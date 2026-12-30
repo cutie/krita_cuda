@@ -19,6 +19,7 @@
 #include <QTextCodec>
 #include <QByteArray>
 #include <QBuffer>
+#include <QSet>
 
 #include <KConfig>
 #include <KSharedConfig>
@@ -32,6 +33,7 @@ struct KoQuaZipStore::Private {
     QuaZip *archive {0};
     QuaZipFile *currentFile {0};
     QStringList directoryListCache;
+    QSet<QString> directorySetCache;
     bool directoryListCached {false};
     int compressionLevel {Z_DEFAULT_COMPRESSION};
     bool usingSaveFile {false};
@@ -129,6 +131,7 @@ QStringList KoQuaZipStore::directoryList() const
     if(mode() == Read) {
         if(!dd->directoryListCached) {
             dd->directoryListCache = dd->archive->getFileNameList();
+            dd->directorySetCache = QSet<QString>(dd->directoryListCache.begin(), dd->directoryListCache.end());
             dd->directoryListCached = true;
         }
         return dd->directoryListCache;
@@ -304,5 +307,11 @@ bool KoQuaZipStore::fileExists(const QString &absPath) const
         fixedPath = fixedPath.replace(d->substituteThis, d->substituteWith);
     }
 
+    if (mode() == Read) {
+        if (!dd->directoryListCached) {
+            directoryList();
+        }
+        return dd->directorySetCache.contains(fixedPath);
+    }
     return directoryList().contains(fixedPath);
 }

@@ -8,7 +8,10 @@
 #ifndef KIS_KRA_LOAD_VISITOR_H_
 #define KIS_KRA_LOAD_VISITOR_H_
 
+#include <QMutex>
 #include <QStringList>
+#include <QThreadPool>
+#include <QVector>
 
 // kritaimage
 #include "kis_types.h"
@@ -34,6 +37,9 @@ public:
                       QMap<KisNode *, QString> &keyframeFilenames,
                       const QString & name,
                       int syntaxVersion);
+    ~KisKraLoadVisitor() override;
+
+    void waitForPendingLoads();
 
 public:
     void setExternalUri(const QString &uri);
@@ -95,6 +101,20 @@ private:
     QStringList m_warningMessages;
     KoShapeControllerBase *m_shapeController;
     QMap<QString, const KoColorProfile *> m_profileCache;
+
+    struct PendingDecode {
+        KisPaintDeviceSP device;
+        int frameId {-1};
+        QString location;
+        bool ok {true};
+    };
+    struct PendingProfile {
+        KisPaintDeviceSP device;
+        const KoColorProfile *profile {nullptr};
+    };
+    QThreadPool m_decodePool;
+    QVector<QSharedPointer<PendingDecode>> m_pendingDecodes;
+    QVector<PendingProfile> m_pendingProfiles;
 };
 
 #endif // KIS_KRA_LOAD_VISITOR_H_

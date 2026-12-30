@@ -16,6 +16,8 @@
 #include <QByteArray>
 #include <QMessageBox>
 #include <QApplication>
+#include <QRunnable>
+#include <QThread>
 
 #include <KoMD5Generator.h>
 #include <KoColorSpaceRegistry.h>
@@ -116,6 +118,40 @@ KisKraLoadVisitor::KisKraLoadVisitor(KisImageSP image,
         m_store->popDirectory();
     }
     m_syntaxVersion = syntaxVersion;
+    m_decodePool.setMaxThreadCount(qBound(2, QThread::idealThreadCount() / 2, 12));
+}
+
+KisKraLoadVisitor::~KisKraLoadVisitor()
+{
+    waitForPendingLoads();
+}
+
+void KisKraLoadVisitor::waitForPendingLoads()
+{
+    if (m_pendingDecodes.isEmpty() && m_pendingProfiles.isEmpty()) {
+        return;
+    }
+
+    m_decodePool.waitForDone();
+
+    for (const auto &job : m_pendingDecodes) {
+        if (!job->ok) {
+            m_warningMessages << i18n("Could not read pixel data: %1.", job->location);
+            job->device->disconnect();
+        } else if (job->frameId >= 0 && job->device->framesInterface()) {
+            job->device->framesInterface()->invalidateFrameCache(job->frameId);
+        } else {
+            job->device->setDirty();
+        }
+    }
+    m_pendingDecodes.clear();
+
+    for (auto &prof : m_pendingProfiles) {
+        if (prof.device && prof.profile) {
+            prof.device->setProfile(prof.profile, 0);
+        }
+    }
+    m_pendingProfiles.clear();
 }
 
 void KisKraLoadVisitor::setExternalUri(const QString &uri)
@@ -481,6 +517,7 @@ bool KisKraLoadVisitor::visit(KisColorizeMask *mask)
     mask->setKeyStrokesDirect(QList<KisLazyFillTools::KeyStroke>::fromVector(strokes));
 
     loadPaintDevice(mask->coloringProjection(), COLORIZE_COLORING_DEVICE);
+    waitForPendingLoads();
 
     const KoColorProfile *profile =
         loadProfile(getLocation(mask, DOT_ICC), mask->colorSpace()->colorModelId().id(), mask->colorSpace()->colorDepthId().id());
@@ -532,6 +569,12 @@ struct SimpleDevicePolicy
         return dev->read(stream);
     }
 
+    KisDataManagerSP dataManager(KisPaintDeviceSP dev) const {
+        return dev->dataManager();
+    }
+
+    int frameId() const { return -1; }
+
     void setDefaultPixel(KisPaintDeviceSP dev, const KoColor &defaultPixel) const {
         return dev->setDefaultPixel(defaultPixel);
     }
@@ -545,6 +588,12 @@ struct FramedDevicePolicy
     bool read(KisPaintDeviceSP dev, QIODevice *stream) {
         return dev->framesInterface()->readFrame(stream, m_frameId);
     }
+
+    KisDataManagerSP dataManager(KisPaintDeviceSP dev) const {
+        return dev->framesInterface()->frameDataManager(m_frameId);
+    }
+
+    int frameId() const { return m_frameId; }
 
     void setDefaultPixel(KisPaintDeviceSP dev, const KoColor &defaultPixel) const {
         return dev->framesInterface()->setFrameDefaultPixel(defaultPixel, m_frameId);
@@ -607,6 +656,33 @@ bool KisKraLoadVisitor::loadPaintDeviceFrame(KisPaintDeviceSP device, const QStr
     }
 
     if (m_store->open(location)) {
+        const qint64 entrySize = m_store->size();
+        // Stream-read from ZIP on main thread and decode tiles in parallel on worker pool
+        if (entrySize >= 4096) {
+            QByteArray raw;
+            raw.resize(static_cast<int>(entrySize));
+            const qint64 nRead = m_store->read(raw.data(), entrySize);
+            m_store->close();
+            if (nRead > 0) {
+                if (nRead < entrySize) raw.resize(static_cast<int>(nRead));
+                KisDataManagerSP dm = policy.dataManager(device);
+                auto job = QSharedPointer<PendingDecode>::create();
+                job->device = device;
+                job->frameId = policy.frameId();
+                job->location = location;
+                m_pendingDecodes.append(job);
+                m_decodePool.start(QRunnable::create([dm, raw = std::move(raw), job]() mutable {
+                    QBuffer buf(&raw);
+                    buf.open(QIODevice::ReadOnly);
+                    job->ok = dm->read(&buf);
+                }));
+                return true;
+            }
+            m_warningMessages << i18n("Could not read pixel data: %1.", location);
+            device->disconnect();
+            return true;
+        }
+
         if (!policy.read(device, m_store->device())) {
             m_warningMessages << i18n("Could not read pixel data: %1.", location);
             device->disconnect();
@@ -628,8 +704,11 @@ bool KisKraLoadVisitor::loadProfile(KisPaintDeviceSP device, const QString& loca
     const KoColorProfile *profile = loadProfile(location, device->colorSpace()->colorModelId().id(), device->colorSpace()->colorDepthId().id());
 
     if (profile) {
-        // TODO: check result!
-        device->setProfile(profile, 0);
+        if (!m_pendingDecodes.isEmpty()) {
+            m_pendingProfiles.append({device, profile});
+        } else {
+            device->setProfile(profile, 0);
+        }
     } else {
         m_warningMessages << i18n("Could not load profile: %1.", location);
     }

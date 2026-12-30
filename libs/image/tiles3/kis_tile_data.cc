@@ -64,7 +64,9 @@ KisTileData::KisTileData(qint32 pixelSize, const quint8 *defPixel, KisTileDataSt
     }
     m_data = allocateData(m_pixelSize);
 
-    fillWithPixel(defPixel);
+    if (defPixel) {
+        fillWithPixel(defPixel);
+    }
 }
 
 

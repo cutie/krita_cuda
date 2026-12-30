@@ -6,7 +6,9 @@
  */
 
 #include "KisMainWindow.h" // XXX: remove
+#include <QElapsedTimer>
 #include <QMessageBox>
+#include <cstdio>
 
 #include <KisMimeDatabase.h>
 
@@ -603,6 +605,9 @@ private:
 KisDocument::KisDocument(bool addStorage)
     : d(new Private(this))
 {
+    static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+    QElapsedTimer tCtor;
+    if (s_openProf) tCtor.start();
     connect(KisConfigNotifier::instance(), SIGNAL(configChanged()), SLOT(slotConfigChanged()));
     connect(d->undoStack, SIGNAL(cleanChanged(bool)), this, SLOT(slotUndoStackCleanChanged(bool)));
     connect(d->autoSaveTimer, SIGNAL(timeout()), this, SLOT(slotAutoSave()));
@@ -635,6 +640,10 @@ KisDocument::KisDocument(bool addStorage)
     d->koShapeController = new KoShapeController(0, d->shapeController);
 
     slotConfigChanged();
+    if (s_openProf) {
+        fprintf(stderr, "[KRITA_OPEN_PROFILE] KisDocument::ctor=%lld ms (addStorage=%d)\n",
+                (long long)tCtor.elapsed(), int(addStorage));
+    }
 }
 
 KisDocument::KisDocument(const KisDocument &rhs, bool addStorage)
@@ -2067,7 +2076,15 @@ bool KisDocument::openFile()
         d->importExportManager->setUpdater(updater);
     }
 
+    static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+    QElapsedTimer tOpen;
+    if (s_openProf) tOpen.start();
+
     KisImportExportErrorCode status = d->importExportManager->importDocument(localFilePath(), typeName);
+    if (s_openProf) {
+        fprintf(stderr, "[KRITA_OPEN_PROFILE] KisDocument::openFile importDocument=%lld ms (%s)\n",
+                (long long)tOpen.elapsed(), qPrintable(localFilePath()));
+    }
 
     if (!status.isOk()) {
         if (window && window->viewManager()) {
@@ -2895,7 +2912,14 @@ void KisDocument::setCurrentImage(KisImageSP image, bool forceInitialUpdate, Kis
     connect(d->image, SIGNAL(sigLayersChangedAsync()), this, SLOT(slotImageRootChanged()));
 
     if (forceInitialUpdate) {
+        static const bool s_openProf = !qEnvironmentVariableIsEmpty("KRITA_OPEN_PROFILE");
+        QElapsedTimer tRefresh;
+        if (s_openProf) tRefresh.start();
         d->image->initialRefreshGraph();
+        if (s_openProf) {
+            fprintf(stderr, "[KRITA_OPEN_PROFILE] KisImage::initialRefreshGraph=%lld ms (%dx%d)\n",
+                    (long long)tRefresh.elapsed(), d->image->width(), d->image->height());
+        }
     }
 }
 
