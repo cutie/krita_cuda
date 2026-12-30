@@ -5,17 +5,24 @@
  */
 #include "XsheetDocker.h"
 
+#include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDoubleSpinBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
+#include <QSignalBlocker>
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <functional>
 
 #include <KoDockFactoryBase.h>
 #include <KoDockRegistry.h>
@@ -38,6 +45,7 @@
 #include <kis_paint_layer.h>
 #include <kis_processing_applicator.h>
 #include <kis_raster_keyframe_channel.h>
+#include <kis_scalar_keyframe_channel.h>
 #include <kis_time_span.h>
 
 namespace {
@@ -826,7 +834,187 @@ XsheetDock::XsheetDock()
     m_grid = new XsheetGridWidget(m_scroll);
     m_scroll->setWidget(m_grid);
     lay->addWidget(m_scroll, 1);
+
+    // Collapsible Stage / Column inspector drawer (replaces legacy Sprites docker)
+    m_stageToggle = new QToolButton(root);
+    m_stageToggle->setText(i18n("Stage / Column"));
+    m_stageToggle->setCheckable(true);
+    m_stageToggle->setChecked(false);
+    m_stageToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_stageToggle->setArrowType(Qt::RightArrow);
+    m_stageToggle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_stageToggle->setToolTip(i18n("Show or hide Column Stage controls (Transform, Pivot, Pegbar, Hooks, Stepped Curves)"));
+    lay->addWidget(m_stageToggle);
+
+    m_stagePanel = new QWidget(root);
+    m_stagePanel->setVisible(false);
+    QVBoxLayout *spLay = new QVBoxLayout(m_stagePanel);
+    spLay->setContentsMargins(4, 2, 4, 4);
+    spLay->setSpacing(3);
+
+    m_stageHint = new QLabel(i18n("Select a Level column to edit Stage transforms, Pegbars, Hooks, or stepped curves."), m_stagePanel);
+    m_stageHint->setWordWrap(true);
+    spLay->addWidget(m_stageHint);
+
+    m_stageForm = new QWidget(m_stagePanel);
+    QFormLayout *pose = new QFormLayout(m_stageForm);
+    pose->setContentsMargins(0, 0, 0, 0);
+    pose->setSpacing(3);
+
+    m_stageFrameLabel = new QLabel(m_stageForm);
+    pose->addRow(m_stageFrameLabel);
+
+    auto makeSpin = [&](qreal lo, qreal hi, int decimals, const QString &suffix) {
+        auto *s = new QDoubleSpinBox(m_stageForm);
+        s->setRange(lo, hi);
+        s->setDecimals(decimals);
+        s->setSuffix(suffix);
+        s->setKeyboardTracking(false);
+        return s;
+    };
+
+    m_x = makeSpin(-100000, 100000, 1, i18n(" px"));
+    m_y = makeSpin(-100000, 100000, 1, i18n(" px"));
+    m_x->setPrefix(QStringLiteral("X "));
+    m_y->setPrefix(QStringLiteral("Y "));
+    QHBoxLayout *xy = new QHBoxLayout();
+    xy->setSpacing(2);
+    xy->addWidget(m_x);
+    xy->addWidget(m_y);
+    pose->addRow(i18n("Position:"), xy);
+
+    m_rotation = makeSpin(-3600, 3600, 1, QStringLiteral("°"));
+    pose->addRow(i18n("Rotation:"), m_rotation);
+
+    m_scale = makeSpin(1, 10000, 1, QStringLiteral(" %"));
+    m_flipH = new QToolButton(m_stageForm);
+    m_flipH->setText(QStringLiteral("⇆"));
+    m_flipH->setCheckable(true);
+    m_flipH->setToolTip(i18n("Flip column horizontally"));
+    m_flipV = new QToolButton(m_stageForm);
+    m_flipV->setText(QStringLiteral("⇅"));
+    m_flipV->setCheckable(true);
+    m_flipV->setToolTip(i18n("Flip column vertically"));
+    QHBoxLayout *scaleRow = new QHBoxLayout();
+    scaleRow->setSpacing(2);
+    scaleRow->addWidget(m_scale, 1);
+    scaleRow->addWidget(m_flipH);
+    scaleRow->addWidget(m_flipV);
+    pose->addRow(i18n("Scale:"), scaleRow);
+
+    m_pivotX = makeSpin(-100000, 100000, 0, i18n(" px"));
+    m_pivotY = makeSpin(-100000, 100000, 0, i18n(" px"));
+    m_pivotX->setPrefix(QStringLiteral("X "));
+    m_pivotY->setPrefix(QStringLiteral("Y "));
+    m_pivotCentre = new QToolButton(m_stageForm);
+    m_pivotCentre->setText(i18n("Centre"));
+    m_pivotCentre->setToolTip(i18n("Centre column pivot on the current drawing"));
+    QHBoxLayout *pivotRow = new QHBoxLayout();
+    pivotRow->setSpacing(2);
+    pivotRow->addWidget(m_pivotX);
+    pivotRow->addWidget(m_pivotY);
+    pivotRow->addWidget(m_pivotCentre);
+    pose->addRow(i18n("Pivot:"), pivotRow);
+
+    m_interp = new QComboBox(m_stageForm);
+    m_interp->addItems({i18n("Hold"), i18n("Linear"), i18n("Smooth")});
+    m_step = new QComboBox(m_stageForm);
+    m_step->addItems({i18n("1s"), i18n("2s"), i18n("3s"), i18n("4s")});
+    m_step->setToolTip(i18n("Curve step: hold tweened values on 1s, 2s, 3s, or 4s"));
+    QHBoxLayout *curveRow = new QHBoxLayout();
+    curveRow->setSpacing(2);
+    curveRow->addWidget(m_interp, 1);
+    curveRow->addWidget(m_step);
+    pose->addRow(i18n("Curve:"), curveRow);
+
+    m_sampling = new QComboBox(m_stageForm);
+    m_sampling->addItems({i18n("Crisp"), i18n("Smooth")});
+    pose->addRow(i18n("Sampling:"), m_sampling);
+
+    m_parentPeg = new QComboBox(m_stageForm);
+    m_parentPeg->setToolTip(i18n("Parent column / Pegbar"));
+    m_parentHook = new QComboBox(m_stageForm);
+    m_parentHook->addItem(i18n("Pegbar"), 0);
+    for (int h = 1; h <= KisSpriteLayer::MaxHookIndex; ++h) {
+        m_parentHook->addItem(QStringLiteral("H%1").arg(h), h);
+    }
+    m_parentHook->setToolTip(i18n("Attachment hook on parent (Pegbar or H1..H8)"));
+    QHBoxLayout *pegRow = new QHBoxLayout();
+    pegRow->setSpacing(2);
+    pegRow->addWidget(m_parentPeg, 1);
+    pegRow->addWidget(m_parentHook);
+    pose->addRow(i18n("Parent:"), pegRow);
+
+    m_keyBtn = new QPushButton(i18n("Key Pose"), m_stageForm);
+    m_clearBtn = new QPushButton(i18n("Clear Keys"), m_stageForm);
+    QHBoxLayout *keyRow = new QHBoxLayout();
+    keyRow->setSpacing(4);
+    keyRow->addWidget(m_keyBtn);
+    keyRow->addWidget(m_clearBtn);
+    keyRow->addStretch(1);
+    pose->addRow(keyRow);
+
+    spLay->addWidget(m_stageForm);
+    lay->addWidget(m_stagePanel);
+
     setWidget(root);
+
+    connect(m_stageToggle, &QToolButton::toggled, this, [this](bool on) {
+        m_stageToggle->setArrowType(on ? Qt::DownArrow : Qt::RightArrow);
+        m_stagePanel->setVisible(on);
+        if (on) refreshStagePanel();
+    });
+    connect(m_x, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double v) { onPoseEdited(KisKeyframeChannel::PositionX.id(), v); });
+    connect(m_y, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double v) { onPoseEdited(KisKeyframeChannel::PositionY.id(), v); });
+    connect(m_rotation, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double v) { onPoseEdited(KisKeyframeChannel::RotationZ.id(), v); });
+    connect(m_scale, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        KisSpriteLayer *s = activeColumnSprite();
+        if (!s || m_updatingStage) return;
+        const int t = currentTime();
+        const KisSpriteLayer::Pose p = s->poseAt(t);
+        const qreal sx = (p.scaleX < 0 ? -v : v);
+        const qreal sy = (p.scaleY < 0 ? -v : v);
+        undoable(kundo2_i18n("Column Scale"), [s, t, sx, sy](KUndo2Command *parent) {
+            s->setPoseValue(KisKeyframeChannel::ScaleX.id(), t, sx, parent);
+            s->setPoseValue(KisKeyframeChannel::ScaleY.id(), t, sy, parent);
+        });
+    });
+    connect(m_flipH, &QToolButton::clicked, this, [this]() { onFlip(true); });
+    connect(m_flipV, &QToolButton::clicked, this, [this]() { onFlip(false); });
+    connect(m_pivotX, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double v) { onSetPivot(QPointF(v, m_pivotY->value())); });
+    connect(m_pivotY, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+            [this](double v) { onSetPivot(QPointF(m_pivotX->value(), v)); });
+    connect(m_pivotCentre, &QToolButton::clicked, this, [this]() {
+        if (KisSpriteLayer *s = activeColumnSprite()) {
+            const QRect b = s->original() ? s->original()->exactBounds()
+                                          : (s->paintDevice() ? s->paintDevice()->exactBounds() : QRect());
+            if (!b.isEmpty()) onSetPivot(KisSpriteLayer::boundsPivot(b));
+        }
+    });
+    connect(m_interp, qOverload<int>(&QComboBox::activated), this, &XsheetDock::onSetInterpolation);
+    connect(m_step, qOverload<int>(&QComboBox::activated), this, &XsheetDock::onSetCurveStep);
+    connect(m_sampling, qOverload<int>(&QComboBox::activated), this, [this](int i) {
+        if (KisSpriteLayer *s = activeColumnSprite()) s->setSampling(KisSpriteLayer::Sampling(i));
+    });
+    connect(m_parentPeg, qOverload<int>(&QComboBox::activated), this, &XsheetDock::onParentChanged);
+    connect(m_parentHook, qOverload<int>(&QComboBox::activated), this, &XsheetDock::onParentChanged);
+    connect(m_keyBtn, &QPushButton::clicked, this, [this]() {
+        KisSpriteLayer *s = activeColumnSprite();
+        if (!s) return;
+        const int t = currentTime();
+        const KisSpriteLayer::Pose p = s->poseAt(t);
+        undoable(kundo2_i18n("Key Column Pose"), [s, t, p](KUndo2Command *parent) { s->setPose(t, p, parent); });
+    });
+    connect(m_clearBtn, &QPushButton::clicked, this, [this]() {
+        KisSpriteLayer *s = activeColumnSprite();
+        if (!s) return;
+        const int t = currentTime();
+        undoable(kundo2_i18n("Clear Column Pose Keys"), [s, t](KUndo2Command *parent) { s->clearPoseKeys(t, parent); });
+    });
 
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(80);
@@ -836,6 +1024,9 @@ XsheetDock::XsheetDock()
 void XsheetDock::setCanvas(KoCanvasBase *canvas)
 {
     if (m_canvas) {
+        if (KisViewManager *vm = m_canvas->viewManager()) {
+            if (vm->nodeManager()) disconnect(vm->nodeManager(), nullptr, this, nullptr);
+        }
         if (KisImageSP img = m_canvas->image()) {
             disconnect(img.data(), nullptr, this, nullptr);
             if (img->animationInterface()) {
@@ -846,13 +1037,25 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
     m_canvas = dynamic_cast<KisCanvas2 *>(canvas);
     m_grid->setCanvas(m_canvas);
     if (m_canvas) {
+        if (KisViewManager *vm = m_canvas->viewManager()) {
+            if (vm->nodeManager()) {
+                connect(vm->nodeManager(), &KisNodeManager::sigNodeActivated,
+                        this, [this](KisNodeSP) {
+                            m_grid->update();
+                            if (m_stagePanel->isVisible()) refreshStagePanel();
+                        });
+            }
+        }
         if (KisImageSP img = m_canvas->image()) {
             connect(img.data(), &KisImage::sigImageModified, this, &XsheetDock::scheduleRefresh);
             connect(img.data(), &KisImage::sigNodeAddedAsync, this, &XsheetDock::scheduleRefresh);
             connect(img.data(), &KisImage::sigRemoveNodeAsync, this, &XsheetDock::scheduleRefresh);
             if (img->animationInterface()) {
                 connect(img->animationInterface(), &KisImageAnimationInterface::sigUiTimeChanged,
-                        this, [this](int) { m_grid->update(); });
+                        this, [this](int) {
+                            m_grid->update();
+                            if (m_stagePanel->isVisible()) refreshStagePanel();
+                        });
             }
         }
     }
@@ -889,6 +1092,179 @@ void XsheetDock::scheduleRefresh()
 void XsheetDock::refreshNow()
 {
     m_grid->rebuildColumns();
+    if (m_stagePanel->isVisible()) {
+        refreshStagePanel();
+    }
+}
+
+KisSpriteLayer *XsheetDock::activeColumnSprite() const
+{
+    if (!m_canvas || !m_canvas->viewManager() || !m_canvas->viewManager()->nodeManager()) return nullptr;
+    KisNodeSP active = m_canvas->viewManager()->nodeManager()->activeNode();
+    return qobject_cast<KisSpriteLayer *>(active.data());
+}
+
+int XsheetDock::currentTime() const
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    return (img && img->animationInterface()) ? img->animationInterface()->currentUITime() : 0;
+}
+
+void XsheetDock::undoable(const KUndo2MagicString &title, const std::function<void(KUndo2Command *)> &fn)
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img) return;
+    KisProcessingApplicator app(img, img->root(), KisProcessingApplicator::NONE, KisImageSignalVector(), title);
+    app.applyCommand(new KisCommandUtils::LambdaCommand([fn]() mutable {
+        auto *cmd = new KUndo2Command();
+        fn(cmd);
+        return cmd;
+    }));
+    app.end();
+    scheduleRefresh();
+}
+
+void XsheetDock::refreshStagePanel()
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    m_stageHint->setVisible(!s);
+    m_stageForm->setVisible(s != nullptr);
+    if (!s) {
+        m_stageToggle->setText(i18n("Stage / Column"));
+        return;
+    }
+
+    m_updatingStage = true;
+    const int t = currentTime();
+    const KisSpriteLayer::Pose p = s->poseAt(t);
+    const bool keyed = s->hasPoseKeyAt(t);
+    m_stageToggle->setText(i18n("Stage / Column: %1", s->name()));
+    m_stageFrameLabel->setText(keyed ? i18n("Frame %1 ◆ keyed", t + 1) : i18n("Frame %1", t + 1));
+
+    const QSignalBlocker b1(m_x), b2(m_y), b3(m_rotation), b4(m_scale), b5(m_flipH), b6(m_flipV),
+        b7(m_pivotX), b8(m_pivotY), b9(m_interp), b10(m_step), b11(m_sampling);
+    m_x->setValue(p.x);
+    m_y->setValue(p.y);
+    m_rotation->setValue(p.rotation);
+    m_scale->setValue(qAbs(p.scaleX));
+    m_flipH->setChecked(p.scaleX < 0);
+    m_flipV->setChecked(p.scaleY < 0);
+    const QPointF piv = s->pivot();
+    m_pivotX->setValue(piv.x());
+    m_pivotY->setValue(piv.y());
+    m_sampling->setCurrentIndex(int(s->sampling()));
+
+    int mode = 0;
+    int step = 1;
+    for (const QString &id : KisSpriteLayer::poseChannelIds()) {
+        auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(s->getKeyframeChannel(id));
+        if (KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(t) : KisScalarKeyframeSP()) {
+            mode = int(kf->interpolationMode());
+            step = qBound(1, kf->step(), 4);
+            break;
+        }
+    }
+    m_interp->setCurrentIndex(mode);
+    m_interp->setEnabled(keyed);
+    m_step->setCurrentIndex(step - 1);
+    m_step->setEnabled(keyed && mode != int(KisScalarKeyframe::Constant));
+    m_clearBtn->setEnabled(keyed);
+
+    if (KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP()) {
+        const QSignalBlocker bp(m_parentPeg), bh(m_parentHook);
+        m_parentPeg->clear();
+        m_parentPeg->addItem(i18n("None"), QString());
+        int selIdx = 0;
+        QVector<KisNodeSP> cols;
+        collectSceneColumns(img->root().data(), cols);
+        for (const KisNodeSP &node : cols) {
+            if (node.data() == s) continue;
+            m_parentPeg->addItem(node->name(), node->uuid().toString());
+            if (node->uuid().toString() == s->parentPegUuid()) {
+                selIdx = m_parentPeg->count() - 1;
+            }
+        }
+        m_parentPeg->setCurrentIndex(selIdx);
+        m_parentHook->setCurrentIndex(qBound(0, s->parentHookIndex(), KisSpriteLayer::MaxHookIndex));
+        m_parentHook->setEnabled(selIdx > 0);
+    }
+
+    m_updatingStage = false;
+}
+
+void XsheetDock::onPoseEdited(const QString &channelId, qreal value)
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    if (!s || m_updatingStage) return;
+    const int t = currentTime();
+    undoable(kundo2_i18n("Column Pose"), [s, channelId, t, value](KUndo2Command *parent) {
+        s->setPoseValue(channelId, t, value, parent);
+    });
+}
+
+void XsheetDock::onFlip(bool horizontal)
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    if (!s) return;
+    const int t = currentTime();
+    const KisSpriteLayer::Pose p = s->poseAt(t);
+    const QString id = horizontal ? KisKeyframeChannel::ScaleX.id() : KisKeyframeChannel::ScaleY.id();
+    const qreal v = -(horizontal ? p.scaleX : p.scaleY);
+    undoable(kundo2_i18n("Flip Column"), [s, id, t, v](KUndo2Command *parent) {
+        s->setPoseValue(id, t, v, parent);
+    });
+}
+
+void XsheetDock::onSetPivot(const QPointF &pivot)
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    if (!s || m_updatingStage || s->pivot() == pivot) return;
+    undoable(kundo2_i18n("Column Pivot"), [s, pivot](KUndo2Command *parent) {
+        s->setPivot(pivot, parent);
+    });
+}
+
+void XsheetDock::onSetInterpolation(int mode)
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    if (!s || m_updatingStage) return;
+    const int t = currentTime();
+    undoable(kundo2_i18n("Column Pose Interpolation"), [s, t, mode](KUndo2Command *parent) {
+        for (const QString &id : KisSpriteLayer::poseChannelIds()) {
+            auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(s->getKeyframeChannel(id));
+            if (KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(t) : KisScalarKeyframeSP()) {
+                kf->setInterpolationMode(KisScalarKeyframe::InterpolationMode(mode), parent);
+            }
+        }
+    });
+}
+
+void XsheetDock::onSetCurveStep(int index)
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    if (!s || m_updatingStage) return;
+    const int t = currentTime();
+    const int step = qBound(1, index + 1, 4);
+    undoable(kundo2_i18n("Column Pose Step"), [s, t, step](KUndo2Command *parent) {
+        for (const QString &id : KisSpriteLayer::poseChannelIds()) {
+            auto *ch = dynamic_cast<KisScalarKeyframeChannel *>(s->getKeyframeChannel(id));
+            if (KisScalarKeyframeSP kf = ch ? ch->keyframeAt<KisScalarKeyframe>(t) : KisScalarKeyframeSP()) {
+                kf->setStep(step, parent);
+            }
+        }
+    });
+}
+
+void XsheetDock::onParentChanged()
+{
+    KisSpriteLayer *s = activeColumnSprite();
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!s || !img || m_updatingStage) return;
+    const QString uuid = m_parentPeg->currentData().toString();
+    KisNodeSP parentNode = uuid.isEmpty() ? KisNodeSP() : KisLayerUtils::findNodeByUuid(img->root(), QUuid(uuid));
+    const int hookIdx = parentNode ? m_parentHook->currentData().toInt() : 0;
+    s->setParentPeg(parentNode, hookIdx);
+    refreshStagePanel();
 }
 
 // =========================================================================

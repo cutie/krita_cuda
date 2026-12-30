@@ -20,6 +20,11 @@
 
 class KisViewManager;
 class KisSpriteLayer;
+class QComboBox;
+class QDoubleSpinBox;
+class QLabel;
+class QPushButton;
+class QToolButton;
 
 /**
  * OpenToonz-style Vertical Xsheet (Exposure Sheet) grid widget:
@@ -108,12 +113,46 @@ protected:
 private:
     void scheduleRefresh();
     void refreshNow();
+    void refreshStagePanel();
+    KisSpriteLayer *activeColumnSprite() const;
+    int currentTime() const;
+    void undoable(const KUndo2MagicString &title, const std::function<void(KUndo2Command *)> &fn);
+    void onPoseEdited(const QString &channelId, qreal value);
+    void onFlip(bool horizontal);
+    void onSetPivot(const QPointF &pivot);
+    void onSetInterpolation(int mode);
+    void onSetCurveStep(int index);
+    void onParentChanged();
 
     QPointer<KisCanvas2> m_canvas;
     QScrollArea *m_scroll {nullptr};
     XsheetGridWidget *m_grid {nullptr};
     QTimer m_refreshTimer;
     bool m_dirtyWhileHidden {false};
+    bool m_updatingStage {false};
+
+    // Collapsible OpenToonz Stage / Column inspector drawer
+    QToolButton *m_stageToggle {nullptr};
+    QWidget *m_stagePanel {nullptr};
+    QLabel *m_stageHint {nullptr};
+    QWidget *m_stageForm {nullptr};
+    QLabel *m_stageFrameLabel {nullptr};
+    QDoubleSpinBox *m_x {nullptr};
+    QDoubleSpinBox *m_y {nullptr};
+    QDoubleSpinBox *m_rotation {nullptr};
+    QDoubleSpinBox *m_scale {nullptr};
+    QToolButton *m_flipH {nullptr};
+    QToolButton *m_flipV {nullptr};
+    QDoubleSpinBox *m_pivotX {nullptr};
+    QDoubleSpinBox *m_pivotY {nullptr};
+    QToolButton *m_pivotCentre {nullptr};
+    QComboBox *m_interp {nullptr};
+    QComboBox *m_step {nullptr};
+    QComboBox *m_sampling {nullptr};
+    QComboBox *m_parentPeg {nullptr};
+    QComboBox *m_parentHook {nullptr};
+    QPushButton *m_keyBtn {nullptr};
+    QPushButton *m_clearBtn {nullptr};
 };
 
 #endif // XSHEET_DOCKER_H
