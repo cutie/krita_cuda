@@ -327,7 +327,24 @@ void PeekPlugin::slotLayerPeekTick()
     const int px = int(std::floor(imgPos.x()));
     const int py = int(std::floor(imgPos.y()));
 
-    KisNodeSP hit = hitTestNode(image->root(), px, py);
+    KisNodeSP isoRoot = image->isolationRootNode();
+    KisNodeSP hit;
+    if (isoRoot) {
+        if (qobject_cast<KisGroupLayer *>(isoRoot.data())) {
+            hit = hitTestNode(isoRoot, px, py);
+        } else if (qobject_cast<KisLayer *>(isoRoot.data())) {
+            KisPaintDeviceSP dev = isoRoot->projection();
+            if (!dev) dev = isoRoot->paintDevice();
+            if (dev && dev->extent().contains(px, py)) {
+                KoColor c;
+                if (dev->pixel(px, py, &c) && c.opacityU8() > 0) {
+                    hit = isoRoot;
+                }
+            }
+        }
+    } else {
+        hit = hitTestNode(image->root(), px, py);
+    }
     if (!hit) {
         if (!m_layerLabel) m_layerLabel = new PeekLabel();
         m_layerLabel->showAt(gpos, QStringLiteral("(empty)"), {});
@@ -335,7 +352,8 @@ void PeekPlugin::slotLayerPeekTick()
     }
 
     QStringList path;
-    for (KisNodeSP cur = hit; cur && cur->parent(); cur = cur->parent()) {
+    KisNodeSP stopAt = isoRoot ? isoRoot->parent() : KisNodeSP();
+    for (KisNodeSP cur = hit; cur && cur->parent() && cur != stopAt; cur = cur->parent()) {
         path.prepend(cur->name());
     }
     QString meta;
