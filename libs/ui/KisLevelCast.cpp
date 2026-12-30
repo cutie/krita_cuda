@@ -777,7 +777,7 @@ bool KisLevelViewController::isInLevelView(KisImageSP image) const
 {
     if (!image) return false;
     auto it = m_states.constFind(image.data());
-    return it != m_states.constEnd() && it->active && image->isolationRootNode();
+    return it != m_states.constEnd() && it->active;
 }
 
 KisNodeSP KisLevelViewController::activeLevel(KisImageSP image) const

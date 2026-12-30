@@ -46,7 +46,10 @@ KisNodeFilterProxyModel::KisNodeFilterProxyModel(QObject *parent)
     connect(&m_d->activeNodeCompressor, SIGNAL(timeout()), SLOT(slotUpdateCurrentNodeFilter()), Qt::QueuedConnection);
     connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
             this, [this](bool, KisNodeSP, int) {
+                if (m_d->isUpdatingFilter) return;
+                m_d->isUpdatingFilter = true;
                 invalidateFilter();
+                m_d->isUpdatingFilter = false;
             });
 }
 

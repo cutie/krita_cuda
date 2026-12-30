@@ -577,7 +577,9 @@ void LevelDock::onNewPaintLevel()
     m_selectedLevelUuid = lvl->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {
-        KisLevelViewController::instance()->enterLevelView(vm, lvl, 0);
+        QTimer::singleShot(0, this, [vm, lvl]() {
+            KisLevelViewController::instance()->enterLevelView(vm, lvl, 0);
+        });
     }
 }
 
@@ -598,7 +600,9 @@ void LevelDock::onNewSymbolLevel()
     m_selectedLevelUuid = sym->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {
-        KisLevelViewController::instance()->enterLevelView(vm, sym, 0);
+        QTimer::singleShot(0, this, [vm, sym]() {
+            KisLevelViewController::instance()->enterLevelView(vm, sym, 0);
+        });
     }
 }
 
