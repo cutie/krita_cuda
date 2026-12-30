@@ -16,6 +16,7 @@
 #include <QPainter>
 #include <QSignalBlocker>
 #include <QToolButton>
+#include <QUuid>
 #include <QVBoxLayout>
 
 #include <KoColor.h>
@@ -663,17 +664,43 @@ void OtPaletteDock::onIndexExistingArt()
 {
     KisImageSP img = image();
     KisNodeSP target = activeTargetLevel();
-    bool ok = false;
-    const KisLinkedPalette pal = currentPalette(&ok);
-    if (!img || !target || !ok) return;
+    if (!img || !target) {
+        if (viewManager()) {
+            viewManager()->showFloatingMessage(i18n("Select a layer, Level, or Sub-Xsheet first"), QIcon());
+        }
+        return;
+    }
 
-    KisLinkedPaletteManager::instance()->bindPaletteToLevel(img, target->uuid().toString(), pal.id);
-    const int count = KisLinkedPaletteManager::instance()->indexExistingLevelFromPalette(img, target, pal, 36);
+    auto *mgr = KisLinkedPaletteManager::instance();
+    bool ok = false;
+    KisLinkedPalette pal = currentPalette(&ok);
+    if (!ok) {
+        // Auto-create a clean palette for this target so Index Art works in 1 click!
+        pal = KisLinkedPalette();
+        pal.id = QUuid::createUuid().toString();
+        pal.name = i18n("%1 Palette", target->name());
+        mgr->savePalette(img, pal);
+        m_currentPaletteId = pal.id;
+    }
+
+    mgr->bindPaletteToLevel(img, target->uuid().toString(), pal.id);
+    int addedStyles = 0;
+    const int count = mgr->indexExistingLevelFromPalette(img, target, pal, 64, true, &addedStyles);
     syncPaletteForActiveNode();
     if (viewManager()) {
-        viewManager()->showFloatingMessage(
-            i18n("Indexed %1 frame(s) of '%2' to palette '%3'", count, target->name(), pal.name),
-            QIcon());
+        if (count > 0) {
+            viewManager()->showFloatingMessage(
+                addedStyles > 0
+                    ? i18n("Indexed %1 frame(s) of '%2' (+%3 extracted color(s)) — double-click a swatch to live-recolor",
+                           count, target->name(), addedStyles)
+                    : i18n("Indexed %1 frame(s) of '%2' to '%3' — double-click a swatch to live-recolor",
+                           count, target->name(), pal.name),
+                QIcon());
+        } else {
+            viewManager()->showFloatingMessage(
+                i18n("No painted pixels found in '%1' to index", target->name()),
+                QIcon());
+        }
     }
 }
 

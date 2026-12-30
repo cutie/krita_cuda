@@ -163,6 +163,22 @@ KisSpriteLayer::KisSpriteLayer(KisImageWSP image, const QString &name, quint8 op
 {
     getKeyframeChannel(KisKeyframeChannel::Raster.id(), true);
     if (image) setImage(image);
+    connect(this, &QObject::objectNameChanged, this, [this](const QString &newName) {
+        if (newName.isEmpty() || m_setUuid.isEmpty()) return;
+        KisImageSP img = safeStrongRef(this->image());
+        if (!img) return;
+        KisNodeSP set = drawingSet();
+        if (!set || set->name() == newName) return;
+        int refs = 0;
+        KisLayerUtils::recursiveApplyNodes(img->root(), [&](KisNodeSP n) {
+            if (auto *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                if (sp->drawingSetUuid() == m_setUuid) ++refs;
+            }
+        });
+        if (refs <= 1) {
+            set->setName(newName);
+        }
+    });
 }
 
 KisSpriteLayer::KisSpriteLayer(const KisSpriteLayer &rhs)

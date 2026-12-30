@@ -89,8 +89,14 @@ public:
     void stampChangedPixels(KisNode *node, const QVector<quint8> &beforeBytes, KisPaintDeviceSP afterDev, const QRect &rect);
     /// Stamps styleId wherever mask pixels have alpha > 0 (used by flood fill).
     void stampMaskPixels(KisNode *node, KisPaintDeviceSP mask, const QRect &rect);
-    /// Scans an existing RGBA level/Sub-Xsheet and assigns each non-transparent pixel its closest palette Style ID.
-    int indexExistingLevelFromPalette(KisImageSP image, KisNodeSP levelNode, const KisLinkedPalette &palette, int tolerance = 32);
+    /// Scans an existing RGBA level/Sub-Xsheet, optionally extracts missing dominant flat colors into `palette`,
+    /// and assigns each non-transparent pixel its closest palette Style ID.
+    int indexExistingLevelFromPalette(KisImageSP image,
+                                      KisNodeSP levelNode,
+                                      KisLinkedPalette &palette,
+                                      int tolerance = 64,
+                                      bool extractMissingColors = true,
+                                      int *outAddedStyles = nullptr);
 
     // ---- Live & undoable recolor across all frames of a Level/Sub-Xsheet -
     /// Recolors all frames of every layer bound to `palette.id` (or `specificLevel` if non-null).
