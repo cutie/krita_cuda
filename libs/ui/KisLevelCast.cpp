@@ -76,6 +76,25 @@ void collectGroupTimes(const KisNode *node, QSet<int> &out, int depth = 0)
     }
 }
 
+bool subXsheetWouldCycle(KisNodeSP candidateLevel, KisNodeSP targetContainer, int depth = 0)
+{
+    if (!candidateLevel || !targetContainer || depth >= 8) return false;
+    if (candidateLevel == targetContainer) return true;
+    for (KisNodeSP p = targetContainer->parent(); p; p = p->parent()) {
+        if (p == candidateLevel) return true;
+    }
+    if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(candidateLevel.data())) {
+        for (KisNodeSP c = grp->firstChild(); c; c = c->nextSibling()) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(c.data())) {
+                if (subXsheetWouldCycle(sp->drawingSet(), targetContainer, depth + 1)) return true;
+            } else if (qobject_cast<KisGroupLayer *>(c.data())) {
+                if (subXsheetWouldCycle(c, targetContainer, depth + 1)) return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 KisGroupLayerSP KisLevelCast::findLevelsRoot(KisImageSP image)
@@ -587,9 +606,13 @@ KisNodeSP KisLevelCast::exposeLevel(KisImageSP image,
                                     int startFrame,
                                     KisSpriteLayer *targetSprite,
                                     const QList<int> &drawings,
-                                    KisNodeSP insertAbove)
+                                    KisNodeSP insertAbove,
+                                    KisNodeSP targetContainer)
 {
     if (!image || !levelNode) return KisNodeSP();
+    if (targetContainer && subXsheetWouldCycle(levelNode, targetContainer)) {
+        return KisNodeSP();
+    }
     const int baseFrame = qMax(0, startFrame);
     const QList<int> list = drawings.isEmpty() ? levelDrawings(levelNode) : drawings;
     if (list.isEmpty()) return KisNodeSP();
@@ -615,18 +638,23 @@ KisNodeSP KisLevelCast::exposeLevel(KisImageSP image,
     // Create a brand new KisSpriteLayer exposing this level!
     KisSpriteLayerSP sprite = new KisSpriteLayer(image, levelNode->name(), OPACITY_OPAQUE_U8, image->colorSpace());
     sprite->setDrawingSet(levelNode);
-    sprite->setPinnedToTimeline(true);
+    sprite->setPinnedToTimeline(!targetContainer);
 
     KisNodeSP parentNode = image->rootLayer();
     KisNodeSP aboveNode = image->rootLayer()->lastChild();
-    if (insertAbove && insertAbove->parent() && !isInsideLevelsRoot(insertAbove.data()) && !isLevelsRoot(insertAbove.data())) {
+    if (targetContainer && qobject_cast<KisGroupLayer *>(targetContainer.data())) {
+        parentNode = targetContainer;
+        aboveNode = (insertAbove && insertAbove->parent() == targetContainer)
+            ? insertAbove
+            : targetContainer->lastChild();
+    } else if (insertAbove && insertAbove->parent() && !isInsideLevelsRoot(insertAbove.data()) && !isLevelsRoot(insertAbove.data())) {
         parentNode = insertAbove->parent();
         aboveNode = insertAbove;
     }
 
     KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
         kundo2_i18n("Expose Level '%1'", levelNode->name()),
-        [image, sprite, parentNode, aboveNode, baseFrame, list]() mutable -> KUndo2Command * {
+        [image, sprite, parentNode, aboveNode, baseFrame, list, targetContainer]() mutable -> KUndo2Command * {
             KUndo2Command *parent = new KUndo2Command();
             auto *addCmd = new KisImageLayerAddCommand(image, sprite, parentNode, aboveNode, true, parent);
             addCmd->redo();
@@ -641,6 +669,16 @@ KisNodeSP KisLevelCast::exposeLevel(KisImageSP image,
     KisProcessingApplicator::runSingleCommandStroke(image, cmd,
                                                     KisStrokeJobData::BARRIER,
                                                     KisStrokeJobData::EXCLUSIVE);
+
+    // If exposed inside an open Sub-Xsheet, refresh any parent exposures of that Sub-Xsheet!
+    if (targetContainer) {
+        const QString subUuid = targetContainer->uuid().toString();
+        KisLayerUtils::recursiveApplyNodes(image->root(), [subUuid](KisNodeSP n) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                if (sp->drawingSetUuid() == subUuid) sp->resyncAll();
+            }
+        });
+    }
     return sprite;
 }
 

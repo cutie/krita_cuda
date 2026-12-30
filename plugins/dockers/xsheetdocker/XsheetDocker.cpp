@@ -51,6 +51,13 @@
 
 namespace {
 
+KisGroupLayer *activeOpenSubXsheet(KisImageSP img)
+{
+    if (!img || !KisLevelViewController::instance()->isInLevelView(img)) return nullptr;
+    KisNodeSP lvl = KisLevelViewController::instance()->activeLevel(img);
+    return qobject_cast<KisGroupLayer *>(lvl.data());
+}
+
 void collectSceneColumns(const KisNode *parent, QVector<KisNodeSP> &out)
 {
     if (!parent) return;
@@ -124,7 +131,11 @@ void XsheetGridWidget::rebuildColumns()
 {
     m_columns.clear();
     if (KisImageSP img = image()) {
-        collectSceneColumns(img->rootLayer().data(), m_columns);
+        if (KisGroupLayer *sub = activeOpenSubXsheet(img)) {
+            collectSceneColumns(sub, m_columns);
+        } else {
+            collectSceneColumns(img->rootLayer().data(), m_columns);
+        }
     }
     if (m_selCol >= m_columns.size()) {
         m_selCol = m_columns.size() - 1;
@@ -704,6 +715,15 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
 
     QMenu menu(this);
     if (sp) {
+        if (sp->isSymbolGroup() && sp->drawingSet()) {
+            menu.addAction(i18n("Open Sub-Xsheet '%1'", sp->drawingSet()->name()), [this, sp, r]() {
+                if (viewManager()) {
+                    const int d = sp->drawingAt(r);
+                    KisLevelViewController::instance()->enterLevelView(viewManager(), sp->drawingSet(), qMax(0, d));
+                }
+            });
+            menu.addSeparator();
+        }
         QMenu *drawingsMenu = menu.addMenu(i18n("Show Drawing"));
         KisSpriteDrawingMenu::populate(drawingsMenu, sp, img, r);
         menu.addAction(i18n("Type Drawing Number..."), [this, r, c]() { beginInlineEdit(r, c); });
@@ -815,7 +835,8 @@ void XsheetGridWidget::dropEvent(QDropEvent *event)
         if (img && payload.valid && img->root()->uuid().toString() == payload.rootUuid) {
             KisNodeSP levelNode = KisLayerUtils::findNodeByUuid(img->root(), QUuid(payload.levelUuid));
             if (levelNode) {
-                if (KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
+                KisGroupLayer *openSub = activeOpenSubXsheet(img);
+                if (!openSub && KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
                     KisLevelViewController::instance()->exitLevelView(viewManager(), false);
                 }
                 const QPoint pos = event->position().toPoint();
@@ -825,7 +846,8 @@ void XsheetGridWidget::dropEvent(QDropEvent *event)
                     ? qobject_cast<KisSpriteLayer *>(m_columns[col].data())
                     : nullptr;
                 KisNodeSP insertAbove = (col >= 0 && col < m_columns.size()) ? m_columns[col] : KisNodeSP();
-                KisLevelCast::exposeLevel(img, levelNode, row, targetSprite, payload.drawings, insertAbove);
+                KisLevelCast::exposeLevel(img, levelNode, row, targetSprite, payload.drawings, insertAbove,
+                                          openSub ? KisNodeSP(openSub) : KisNodeSP());
                 rebuildColumns();
                 event->acceptProposedAction();
                 return;
@@ -1040,6 +1062,8 @@ XsheetDock::XsheetDock()
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(80);
     connect(&m_refreshTimer, &QTimer::timeout, this, &XsheetDock::refreshNow);
+    connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
+            this, [this](bool, KisNodeSP, int) { refreshNow(); });
 }
 
 void XsheetDock::setCanvas(KoCanvasBase *canvas)
@@ -1112,6 +1136,13 @@ void XsheetDock::scheduleRefresh()
 
 void XsheetDock::refreshNow()
 {
+    if (KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP()) {
+        if (KisGroupLayer *sub = activeOpenSubXsheet(img)) {
+            setWindowTitle(i18n("OpenToonz: Xsheet · %1", sub->name()));
+        } else {
+            setWindowTitle(i18n("OpenToonz: Xsheet"));
+        }
+    }
     m_grid->rebuildColumns();
     if (m_stagePanel->isVisible()) {
         refreshStagePanel();

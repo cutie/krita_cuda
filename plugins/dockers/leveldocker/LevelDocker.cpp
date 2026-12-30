@@ -771,8 +771,23 @@ void LevelDock::onExposeSelectedLevel()
     }
     std::sort(drawings.begin(), drawings.end());
 
-    // Exit Level View first so we expose cleanly at the Scene playhead
+    // If currently stepped inside a Sub-Xsheet (and exposing a different Level/Sub-Xsheet),
+    // expose it directly inside that open Sub-Xsheet (true OpenToonz nested Sub-Xsheet workflow!).
     auto *ctrl = KisLevelViewController::instance();
+    KisGroupLayer *openSub = ctrl->isInLevelView(img)
+        ? qobject_cast<KisGroupLayer *>(ctrl->activeLevel(img).data())
+        : nullptr;
+    if (openSub && lvl.data() != openSub) {
+        const int curFrame = img->animationInterface()->currentUITime();
+        KisSpriteLayer *activeSprite = viewManager()
+            ? qobject_cast<KisSpriteLayer *>(viewManager()->activeNode().data())
+            : nullptr;
+        KisLevelCast::exposeLevel(img, lvl, curFrame, activeSprite, drawings, KisNodeSP(), KisNodeSP(openSub));
+        refreshCast();
+        return;
+    }
+
+    // Otherwise exit Level View and expose cleanly at the Scene playhead
     const int startFrame = ctrl->isInLevelView(img)
         ? ctrl->savedSceneTime(img)
         : img->animationInterface()->currentUITime();

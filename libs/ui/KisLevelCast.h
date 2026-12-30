@@ -82,7 +82,7 @@ public:
     static int addDrawingToLevel(KisImageSP image, KisNodeSP levelNode, bool duplicateFromTime = false, int sourceTime = -1);
     static int removeUnusedLevels(KisImageSP image);
 
-    /// Exposure onto Scene / Xsheet / Timeline
+    /// Exposure onto Scene / Xsheet / Timeline (or directly inside an open Sub-Xsheet when targetContainer is set).
     /// If targetSprite is non-null and bound to levelNode, exposes drawings at startFrame on it.
     /// Otherwise creates a new KisSpriteLayer bound to levelNode and exposes drawings at startFrame.
     static KisNodeSP exposeLevel(KisImageSP image,
@@ -90,7 +90,8 @@ public:
                                  int startFrame,
                                  KisSpriteLayer *targetSprite = nullptr,
                                  const QList<int> &drawings = {},
-                                 KisNodeSP insertAbove = nullptr);
+                                 KisNodeSP insertAbove = nullptr,
+                                 KisNodeSP targetContainer = nullptr);
 
     /// Drag-and-drop MIME payload helpers
     struct DragPayload {
