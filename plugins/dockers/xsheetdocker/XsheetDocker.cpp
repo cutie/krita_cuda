@@ -557,6 +557,7 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
             p.setBrush(QColor(110, 235, 140));
             p.drawPolygon(tri);
         }
+        p.setBrush(Qt::NoBrush);
         p.setPen(QColor(68, 72, 80));
         p.drawLine(gr.left(), gr.top(), gr.right(), gr.top());
         p.drawLine(gr.right(), gr.top(), gr.right(), gr.bottom());
