@@ -187,20 +187,39 @@ void KisSelectLayerAction::inputEvent(QEvent *event)
         inputManager()->canvas()->
         coordinatesConverter()->widgetToImage(eventPosF(event)).toPoint();
 
-    // First make a list with the nodes to be selected
+    // First make a list with the nodes to be selected.
+    // When isolation mode (including OpenToonz Level View) is active, restrict
+    // layer picking to the isolated subtree so R-click never jumps out to hidden scene layers.
+    KisImageSP img = inputManager()->canvas()->image();
+    KisNodeSP isoRoot = img ? img->isolationRootNode() : KisNodeSP();
     KisNodeList nodesToSelect;
 
     if (layerSelectionMode == LayerSelectionMode_TopLayer) {
-        KisNodeSP foundNode = KisToolUtils::findNode(inputManager()->canvas()->image()->root(), pos, false);
+        KisNodeSP foundNode;
+        if (isoRoot) {
+            if (isoRoot->childCount() > 0) {
+                foundNode = KisToolUtils::findNode(isoRoot->lastChild(), pos, false);
+            } else {
+                foundNode = isoRoot;
+            }
+        } else if (img) {
+            foundNode = KisToolUtils::findNode(img->root(), pos, false);
+        }
         if (!foundNode) {
             return;
         }
         nodesToSelect.append(foundNode);
     } else {
+        KisNodeSP searchStart;
+        if (isoRoot) {
+            searchStart = isoRoot->childCount() > 0 ? isoRoot->firstChild() : isoRoot;
+        } else if (img) {
+            searchStart = img->root()->firstChild();
+        }
         // Retrieve group nodes only if the mode is LayerSelectionMode_Ask
-        const KisNodeList foundNodes = KisToolUtils::findNodes(
-                                            inputManager()->canvas()->image()->root()->firstChild(),
-                                            pos, false, layerSelectionMode == LayerSelectionMode_Ask);
+        const KisNodeList foundNodes = searchStart
+            ? KisToolUtils::findNodes(searchStart, pos, false, layerSelectionMode == LayerSelectionMode_Ask)
+            : KisNodeList();
 
         if (foundNodes.isEmpty()) {
             return;
