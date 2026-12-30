@@ -128,7 +128,7 @@ void collectGroupBoundsAtTime(const KisNode *node, int childTime, QRect &out, in
     for (KisNodeSP child = node->firstChild(); child; child = child->nextSibling()) {
         if (!child->visible()) continue;
         if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(child.data())) {
-            out |= sp->amortizedProjectionRectForCleanupInChangePass();
+            out |= sp->amortizedProjectionBoundsAtTime(childTime, depth + 1);
         } else if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(child.data())) {
             if (KisPaintDeviceSP dev = pl->paintDevice()) {
                 if (auto *ch = rasterChannel(child)) {
@@ -233,6 +233,13 @@ void KisSpriteLayer::setImage(KisImageWSP image)
 
 void KisSpriteLayer::setDrawingSet(KisNodeSP set)
 {
+    // Prevent self-reference or ancestor-group cycles (sprite inside its own symbol group)
+    if (set) {
+        if (set.data() == this) return;
+        for (KisNodeSP p = parent(); p; p = p->parent()) {
+            if (p.data() == set.data()) return;
+        }
+    }
     {
         QMutexLocker ml(&m_mapMutex);
         m_set = set;
@@ -690,15 +697,16 @@ void KisSpriteLayer::invalidateSetFrame(int setFrameId)
     notifyDependentSprites(-1);
 }
 
-void KisSpriteLayer::notifyDependentSprites(int time)
+void KisSpriteLayer::notifyDependentSprites(int time, int depth)
 {
+    if (depth >= kMaxPegDepth) return;
     KisImageSP img = image().toStrongRef();
     if (!img) return;
     const QString myUuid = uuid().toString();
-    KisLayerUtils::recursiveApplyNodes(img->root(), [this, myUuid, time](KisNodeSP node) {
+    KisLayerUtils::recursiveApplyNodes(img->root(), [this, myUuid, time, depth](KisNodeSP node) {
         KisSpriteLayer *child = qobject_cast<KisSpriteLayer *>(node.data());
         if (child && child != this && child->parentPegUuid() == myUuid) {
-            child->poseChanged(time);
+            child->poseChanged(time, depth + 1);
         }
     });
 }
@@ -839,8 +847,9 @@ KisSpriteLayer::Pose KisSpriteLayer::poseFromTransform(const QTransform &t, cons
     return p;
 }
 
-void KisSpriteLayer::poseChanged(int time)
+void KisSpriteLayer::poseChanged(int time, int depth)
 {
+    if (depth >= kMaxPegDepth) return;
     m_poseRevision.fetchAndAddOrdered(1);
     KisImageSP img = image().toStrongRef();
     if (!img) return;
@@ -854,12 +863,12 @@ void KisSpriteLayer::poseChanged(int time)
         }
         if (span.isValid()) {
             img->animationInterface()->invalidateFrames(span, img->bounds());
-            notifyDependentSprites(time);
+            notifyDependentSprites(time, depth + 1);
             return;
         }
     }
     img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
-    notifyDependentSprites(time);
+    notifyDependentSprites(time, depth + 1);
 }
 
 KisSpriteLayer::Pose KisSpriteLayer::poseAt(int time) const
@@ -1284,17 +1293,22 @@ QRect KisSpriteLayer::unposedDrawingBounds(int time, int depth) const
     return QRect();
 }
 
+QRect KisSpriteLayer::amortizedProjectionBoundsAtTime(int time, int depth) const
+{
+    if (depth >= kMaxSymbolDepth) return QRect();
+    const QRect bounds = unposedDrawingBounds(time, depth);
+    if (bounds.isEmpty()) return bounds;
+    const QTransform world = worldTransformAt(time, bounds, depth);
+    return world.isIdentity() ? bounds : world.mapRect(QRectF(bounds)).toAlignedRect();
+}
+
 QRect KisSpriteLayer::amortizedProjectionRectForCleanupInChangePass() const
 {
     KisPaintDeviceSP dev = KisPaintLayer::original();
     if (!dev || hasEffectMasks()) {
         return KisPaintLayer::amortizedProjectionRectForCleanupInChangePass();
     }
-    const int time = dev->defaultBounds()->currentTime();
-    const QRect bounds = unposedDrawingBounds(time);
-    if (bounds.isEmpty()) return bounds;
-    const QTransform world = worldTransformAt(time, bounds);
-    return world.isIdentity() ? bounds : world.mapRect(QRectF(bounds)).toAlignedRect();
+    return amortizedProjectionBoundsAtTime(dev->defaultBounds()->currentTime(), 0);
 }
 
 KisPaintDeviceSP KisSpriteLayer::resolveUnposedDevice(int time, int depth) const

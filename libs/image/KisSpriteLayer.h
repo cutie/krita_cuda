@@ -145,6 +145,7 @@ protected:
 public:
     /// The posed bounds without rendering the pose (the update walker asks on the GUI thread).
     QRect amortizedProjectionRectForCleanupInChangePass() const override;
+    QRect amortizedProjectionBoundsAtTime(int time, int depth = 0) const;
     qint32 x() const override;
     qint32 y() const override;
     void setX(qint32 x) override;
@@ -218,10 +219,10 @@ private:
     int setFrameIdOf(int drawing) const;
     void invalidateTimes(const QList<int> &times);
     void invalidateSetFrame(int setFrameId);
-    void notifyDependentSprites(int time);
+    void notifyDependentSprites(int time, int depth = 0);
     void slotImageModified();
     void watchPoseChannel(KisKeyframeChannel *channel);
-    void poseChanged(int time = -1);
+    void poseChanged(int time = -1, int depth = 0);
     KisPaintDeviceSP renderTransform(KisPaintDeviceSP src, const QTransform &fwd, bool exactGrid) const;
     KisPaintDeviceSP renderPosed(KisPaintDeviceSP src, const Pose &pose) const;
     bool hasAnyLocalPoseKey() const;
