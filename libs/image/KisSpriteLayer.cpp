@@ -56,6 +56,17 @@ const char *ATTR_PARENT_HOOK = "sprite-parent-hook";
 constexpr int kMaxSymbolDepth = 8;
 constexpr int kMaxPegDepth = 16;
 
+// KisWeakSharedPtr::toStrongRef() increments _ref even when _ref == 0 (during
+// KisImage::clone() construction or ~KisImage() teardown, before ~KisShared()
+// clears the weak-ref odd bit). Calling toStrongRef() on a dying KisImage
+// resurrects it 0->1 and re-enters ~KisImage() on deref -> infinite recursion!
+template <typename T>
+KisSharedPtr<T> safeStrongRef(KisWeakSharedPtr<T> w)
+{
+    if (!w.isValid() || w->refCount() <= 0) return KisSharedPtr<T>();
+    return w.toStrongRef();
+}
+
 qreal poseDefault(const QString &id)
 {
     return (id == KisKeyframeChannel::ScaleX.id() || id == KisKeyframeChannel::ScaleY.id()) ? 100.0 : 0.0;
@@ -264,10 +275,10 @@ KisNodeSP KisSpriteLayer::drawingSet() const
 {
     if (m_detaching) return KisNodeSP();
     QMutexLocker ml(&m_mapMutex);
-    if (KisNodeSP s = m_set.toStrongRef()) {
+    if (KisNodeSP s = safeStrongRef(m_set)) {
         if ((s->graphListener() && (!image() || s->image() == image())) || !image()) return s;
     }
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (!img || !img->root() || m_setUuid.isEmpty()) return KisNodeSP();
     KisNodeSP s = KisLayerUtils::findNodeByUuid(img->root(), QUuid(m_setUuid));
     m_set = s;
@@ -305,10 +316,10 @@ KisNodeSP KisSpriteLayer::parentPeg() const
 {
     if (m_detaching) return KisNodeSP();
     QMutexLocker ml(&m_mapMutex);
-    if (KisNodeSP p = m_parentPeg.toStrongRef()) {
+    if (KisNodeSP p = safeStrongRef(m_parentPeg)) {
         if ((p->graphListener() && (!image() || p->image() == image())) || !image()) return p;
     }
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (!img || !img->root() || m_parentUuid.isEmpty()) return KisNodeSP();
     KisNodeSP p = KisLayerUtils::findNodeByUuid(img->root(), QUuid(m_parentUuid));
     m_parentPeg = p;
@@ -700,7 +711,7 @@ void KisSpriteLayer::invalidateSetFrame(int setFrameId)
 void KisSpriteLayer::notifyDependentSprites(int time, int depth)
 {
     if (depth >= kMaxPegDepth) return;
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (!img) return;
     const QString myUuid = uuid().toString();
     KisLayerUtils::recursiveApplyNodes(img->root(), [this, myUuid, time, depth](KisNodeSP node) {
@@ -851,7 +862,7 @@ void KisSpriteLayer::poseChanged(int time, int depth)
 {
     if (depth >= kMaxPegDepth) return;
     m_poseRevision.fetchAndAddOrdered(1);
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (!img) return;
     setDirty(img->bounds());
     if (time >= 0) {
@@ -970,7 +981,7 @@ QTransform KisSpriteLayer::worldTransformAt(int time, const QRect &localBounds, 
     KisNodeSP parent = parentPeg();
     if (!parent) return local;
 
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     QTransform hookSnap;
     QTransform parentWorld;
 
@@ -1016,7 +1027,7 @@ quint64 KisSpriteLayer::parentTransformHash(int time, int depth) const
     quint64 h = qHash(m_parentUuid);
     h = mixHash(h, quint64(m_parentHook));
 
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (KisSpriteLayer *psp = qobject_cast<KisSpriteLayer *>(parent.data())) {
         const Pose pp = psp->poseAt(time);
         h = mixHash(h, hashDouble(pp.x));
@@ -1142,8 +1153,8 @@ void KisSpriteLayer::mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parent
                         void apply(KisPaintDeviceSP px) {
                             if (!dev || !dev->framesInterface() || !px) return;
                             dev->framesInterface()->uploadFrame(frameId, px);
-                            if (KisNodeSP s = setNode.toStrongRef()) s->setDirty();
-                            if (KisImageSP im = img.toStrongRef()) {
+                            if (KisNodeSP s = safeStrongRef(setNode)) s->setDirty();
+                            if (KisImageSP im = safeStrongRef(img)) {
                                 KisLayerUtils::recursiveApplyNodes(im->root(), [this](KisNodeSP node) {
                                     if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
                                         if (sp->drawingSetUuid() == setUuid) sp->invalidateSetFrame(frameId);
@@ -1177,7 +1188,7 @@ void KisSpriteLayer::mergeToLayerThreaded(KisNodeSP layer, KUndo2Command *parent
         KisImageWSP imgW = image();
         KritaUtils::addJobSequential(*jobs, [this, set, setFrameId, uuid, imgW]() mutable {
             if (set) set->setDirty();
-            if (KisImageSP img = imgW.toStrongRef()) {
+            if (KisImageSP img = safeStrongRef(imgW)) {
                 if (KisRasterKeyframeChannel *setCh = rasterChannel(set)) {
                     for (int t : setCh->timesForFrameID(setFrameId)) {
                         img->animationInterface()->invalidateFrames(
@@ -1361,6 +1372,10 @@ KisPaintDeviceSP KisSpriteLayer::original() const
 {
     KisPaintDeviceSP own = KisPaintLayer::original();
     if (!own || m_detaching) return own;
+    {
+        KisImageWSP imgW = image();
+        if (imgW.isValid() && imgW->refCount() <= 0) return own;
+    }
 
     const int time = own->defaultBounds()->currentTime();
     const int ownFrameId = own->framesInterface() ? own->framesInterface()->currentFrameId() : -1;
@@ -1678,7 +1693,7 @@ void KisSpriteLayer::switchDrawingSet(KisNodeSP newSet)
     {
         QMutexLocker ml(&m_mapMutex);
         resolvePending();
-        KisImageSP img = image().toStrongRef();
+        KisImageSP img = safeStrongRef(image());
         const QList<int> oldDrawings = drawings();
         const QString oldUuid = m_setUuid;
         QHash<int, int> ownToOldDrawing;
@@ -1721,7 +1736,7 @@ void KisSpriteLayer::resyncAll()
     resolvePending();
     m_poseRevision.fetchAndAddOrdered(1);
     setDirty();
-    if (KisImageSP img = image().toStrongRef()) {
+    if (KisImageSP img = safeStrongRef(image())) {
         img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
     }
     notifyDependentSprites(-1);
@@ -1754,7 +1769,7 @@ void KisSpriteLayer::syncChanged()
 
 void KisSpriteLayer::invalidateTimes(const QList<int> &times)
 {
-    KisImageSP img = image().toStrongRef();
+    KisImageSP img = safeStrongRef(image());
     if (!img) return;
     for (int t : times) {
         img->animationInterface()->invalidateFrames(KisTimeSpan::calculateNodeIdenticalFrames(this, t), img->bounds());
