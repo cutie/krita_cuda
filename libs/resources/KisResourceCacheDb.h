@@ -159,6 +159,7 @@ private:
     ///  location - relative
     static bool deleteStorage(QString location);
     static bool synchronizeStorage(KisResourceStorageSP storage);
+    static bool synchronizeStorage(KisResourceStorageSP storage, bool *wasSkipped, bool forceResync = false);
 
     /**
      * @brief metaDataForId

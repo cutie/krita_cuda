@@ -10,6 +10,8 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QDirIterator>
+#include <QMutex>
+#include <QMutexLocker>
 
 #include <KisTag.h>
 #include "KisResourceStorage.h"
@@ -26,8 +28,20 @@ class KisBundleStorage::Private {
 public:
     Private(KisBundleStorage *_q) : q(_q) {}
 
+    void ensureLoaded() const {
+        QMutexLocker l(&bundleMutex);
+        if (!bundleLoaded) {
+            bundleLoaded = true;
+            if (!bundle->load()) {
+                qWarning() << "Could not load bundle" << bundle->filename();
+            }
+        }
+    }
+
     KisBundleStorage *q;
     QScopedPointer<KoResourceBundle> bundle;
+    mutable QMutex bundleMutex;
+    mutable bool bundleLoaded {false};
 };
 
 
@@ -84,9 +98,6 @@ KisBundleStorage::KisBundleStorage(const QString &location)
     , d(new Private(this))
 {
     d->bundle.reset(new KoResourceBundle(location));
-    if (!d->bundle->load()) {
-        qWarning() << "Could not load bundle" << location;
-    }
 }
 
 KisBundleStorage::~KisBundleStorage()
@@ -143,6 +154,7 @@ bool KisBundleStorage::loadVersionedResource(KoResourceSP resource)
     }
 
     if (!foundVersionedFile) {
+        d->ensureLoaded();
         d->bundle->loadResource(resource);
     }
 
@@ -157,6 +169,7 @@ QString KisBundleStorage::resourceMd5(const QString &url)
     if (modifiedFile.exists() && modifiedFile.open(QIODevice::ReadOnly)) {
         result = KoMD5Generator::generateHash(modifiedFile.readAll());
     } else {
+        d->ensureLoaded();
         result = d->bundle->resourceMd5(url);
     }
 
@@ -165,6 +178,7 @@ QString KisBundleStorage::resourceMd5(const QString &url)
 
 QSharedPointer<KisResourceStorage::ResourceIterator> KisBundleStorage::resources(const QString &resourceType)
 {
+    d->ensureLoaded();
     QVector<VersionedResourceEntry> entries;
 
     QList<KoResourceBundleManifest::ResourceReference> references =
@@ -213,11 +227,13 @@ QSharedPointer<KisResourceStorage::ResourceIterator> KisBundleStorage::resources
 
 QSharedPointer<KisResourceStorage::TagIterator> KisBundleStorage::tags(const QString &resourceType)
 {
+    d->ensureLoaded();
     return QSharedPointer<KisResourceStorage::TagIterator>(new BundleTagIterator(d->bundle.data(), resourceType));
 }
 
 QImage KisBundleStorage::thumbnail() const
 {
+    d->ensureLoaded();
     return d->bundle->image();
 }
 
@@ -241,6 +257,7 @@ QStringList KisBundleStorage::metaDataKeys() const
 
 QVariant KisBundleStorage::metaData(const QString &key) const
 {
+    d->ensureLoaded();
     return d->bundle->metaData(key);
 }
 
@@ -283,6 +300,7 @@ bool KisBundleStorage::exportResource(const QString &url, QIODevice *device)
     }
 
     if (!foundVersionedFile) {
+        d->ensureLoaded();
         d->bundle->exportResource(resourceType, resourceFileName, device);
     }
 

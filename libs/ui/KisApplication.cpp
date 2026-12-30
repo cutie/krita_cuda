@@ -83,6 +83,11 @@
 #include "KisViewManager.h"
 #include <KisScopedPerformanceLogger.h>
 #include <KisUsageLogger.h>
+#include <QRunnable>
+#include <QThreadPool>
+#ifdef HAVE_KRITA_CUDA_CANVAS
+#include <KisCudaContext.h>
+#endif
 
 #include <dialogs/KisSessionManagerDialog.h>
 
@@ -579,6 +584,16 @@ bool KisApplication::start(const KisApplicationArguments &args)
     setSplashScreenLoadingText(i18n("Adding resource types..."));
     processEvents();
     addResourceTypes();
+
+#ifdef HAVE_KRITA_CUDA_CANVAS
+    // Pre-warm pure-CUDA runtime initialization on a background thread so the
+    // very first document open doesn't stall ~500 ms waiting on cuInit/cudaSetDevice.
+    if (cfg.readEntry<bool>("useCudaGpuCanvas", true)) {
+        QThreadPool::globalInstance()->start(QRunnable::create([]() {
+            KisCudaContext::instance();
+        }));
+    }
+#endif
 
     setSplashScreenLoadingText(i18n("Loading plugins..."));
     processEvents();

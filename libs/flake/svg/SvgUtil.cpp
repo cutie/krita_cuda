@@ -226,7 +226,9 @@ qreal SvgUtil::parseUnit(SvgGraphicsContext *gc, const KoSvgTextProperties &reso
         return 0.0;
     }
     KoSvgText::CssLengthPercentage length = parseUnitStruct(gc, unit, horiz, vert, bbox);
-    length.convertToAbsolute(resolved.metrics(), resolved.fontSize().value);
+    if (length.unit != KoSvgText::CssLengthPercentage::Absolute) {
+        length.convertToAbsolute(resolved.metrics(), resolved.fontSize().value);
+    }
 
     return length.value;
 }

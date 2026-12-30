@@ -1929,8 +1929,72 @@ QDebug operator<<(QDebug dbg, const ResourceVersion &ver)
 }
 }
 
+namespace {
+
+qint64 computeFontSystemTimestamp()
+{
+    qint64 maxTs = 0;
+    QStringList roots = QStandardPaths::standardLocations(QStandardPaths::FontsLocation);
+    roots << QStringLiteral("/var/cache/fontconfig")
+          << (QDir::homePath() + QStringLiteral("/.cache/fontconfig"))
+          << QStringLiteral("/usr/share/fonts")
+          << QStringLiteral("/usr/local/share/fonts")
+          << (QDir::homePath() + QStringLiteral("/.local/share/fonts"))
+          << (QDir::homePath() + QStringLiteral("/.fonts"));
+
+    for (const QString &root : roots) {
+        QFileInfo fi(root);
+        if (!fi.exists()) continue;
+        maxTs = qMax(maxTs, fi.lastModified().toSecsSinceEpoch());
+        if (fi.isDir()) {
+            QDir dir(root);
+            const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+            for (const QFileInfo &sub : subdirs) {
+                maxTs = qMax(maxTs, sub.lastModified().toSecsSinceEpoch());
+            }
+        }
+    }
+    return maxTs;
+}
+
+/// Returns a deterministic mtime (seconds since epoch) for storage types whose
+/// contents can be validated by timestamp alone, or 0 if full sync is required.
+qint64 fastSkipTimestampForStorage(const KisResourceStorageSP &storage)
+{
+    switch (storage->type()) {
+    case KisResourceStorage::StorageType::AdobeBrushLibrary:
+    case KisResourceStorage::StorageType::AdobeStyleLibrary: {
+        QFileInfo fi(storage->location());
+        return fi.exists() ? fi.lastModified().toSecsSinceEpoch() : 0;
+    }
+    case KisResourceStorage::StorageType::Bundle: {
+        if (QFileInfo::exists(storage->location() + QStringLiteral("_modified"))) {
+            return 0;
+        }
+        QFileInfo fi(storage->location());
+        return fi.exists() ? fi.lastModified().toSecsSinceEpoch() : 0;
+    }
+    case KisResourceStorage::StorageType::FontStorage: {
+        return computeFontSystemTimestamp();
+    }
+    default:
+        return 0;
+    }
+}
+
+} // namespace
+
 bool KisResourceCacheDb::synchronizeStorage(KisResourceStorageSP storage)
 {
+    return synchronizeStorage(storage, nullptr, false);
+}
+
+bool KisResourceCacheDb::synchronizeStorage(KisResourceStorageSP storage, bool *wasSkipped, bool forceResync)
+{
+    if (wasSkipped) {
+        *wasSkipped = false;
+    }
+
     QElapsedTimer t;
     t.start();
 
@@ -1966,7 +2030,25 @@ bool KisResourceCacheDb::synchronizeStorage(KisResourceStorageSP storage)
         return success;
     }
 
-    storage->setStorageId(q.value("id").toInt());
+    const int storageId = q.value("id").toInt();
+    const qint64 dbTimestamp = q.value("timestamp").toLongLong();
+    storage->setStorageId(storageId);
+
+    // Fast path: skip re-parsing unchanged single-file archives (.abr/.asl/.bundle)
+    // and unchanged system font directories on startup.
+    const qint64 currentTimestamp = fastSkipTimestampForStorage(storage);
+    if (!forceResync && currentTimestamp > 0 && currentTimestamp == dbTimestamp) {
+        QSqlQuery checkRes;
+        checkRes.prepare("SELECT 1 FROM resources WHERE storage_id = :storage_id LIMIT 1");
+        checkRes.bindValue(":storage_id", storageId);
+        if (checkRes.exec() && checkRes.first()) {
+            if (wasSkipped) {
+                *wasSkipped = true;
+            }
+            debugResource << "Skipping unchanged storage (" << t.elapsed() << "ms):" << storage->location();
+            return true;
+        }
+    }
 
     /// Start the transaction that will add all the resources
     QSqlDatabase::database().transaction();
@@ -2196,6 +2278,14 @@ bool KisResourceCacheDb::synchronizeStorage(KisResourceStorageSP storage)
         for (auto it = resourceIdForUpdate.begin(); it != resourceIdForUpdate.end(); ++it) {
             updateResourceTableForResourceIfNeeded(*it, resourceType, storage);
         }
+    }
+
+    if (success && currentTimestamp > 0 && currentTimestamp != dbTimestamp) {
+        QSqlQuery updateTs;
+        updateTs.prepare("UPDATE storages SET timestamp = :timestamp WHERE id = :id");
+        updateTs.bindValue(":timestamp", currentTimestamp);
+        updateTs.bindValue(":id", storageId);
+        updateTs.exec();
     }
 
     QSqlDatabase::database().commit();

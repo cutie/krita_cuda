@@ -325,22 +325,40 @@ SvgClipPathHelper* SvgParser::findClipPath(const QString &id)
 
 qreal SvgParser::parseUnit(const QString &unit, bool horiz, bool vert, const QRectF &bbox)
 {
-    return SvgUtil::parseUnit(m_context.currentGC(), m_context.resolvedProperties(), unit, horiz, vert, bbox);
+    if (unit.isEmpty()) return 0.0;
+    KoSvgText::CssLengthPercentage length = SvgUtil::parseUnitStruct(m_context.currentGC(), unit, horiz, vert, bbox);
+    if (length.unit != KoSvgText::CssLengthPercentage::Absolute) {
+        const KoSvgTextProperties resolved = m_context.resolvedProperties();
+        length.convertToAbsolute(resolved.metrics(), resolved.fontSize().value);
+    }
+    return length.value;
 }
 
 qreal SvgParser::parseUnitX(const QString &unit)
 {
-    return SvgUtil::parseUnitX(m_context.currentGC(), m_context.resolvedProperties(), unit);
+    SvgGraphicsContext *gc = m_context.currentGC();
+    if (gc->forcePercentage) {
+        return SvgUtil::fromPercentage(unit) * gc->currentBoundingBox.width();
+    }
+    return parseUnit(unit, true, false, gc->currentBoundingBox);
 }
 
 qreal SvgParser::parseUnitY(const QString &unit)
 {
-    return SvgUtil::parseUnitY(m_context.currentGC(), m_context.resolvedProperties(), unit);
+    SvgGraphicsContext *gc = m_context.currentGC();
+    if (gc->forcePercentage) {
+        return SvgUtil::fromPercentage(unit) * gc->currentBoundingBox.height();
+    }
+    return parseUnit(unit, false, true, gc->currentBoundingBox);
 }
 
 qreal SvgParser::parseUnitXY(const QString &unit)
 {
-    return SvgUtil::parseUnitXY(m_context.currentGC(), m_context.resolvedProperties(), unit);
+    SvgGraphicsContext *gc = m_context.currentGC();
+    if (gc->forcePercentage) {
+        return SvgUtil::fromPercentage(unit) * SvgUtil::parseUnitXY(gc, KoSvgTextProperties(), QStringLiteral("100%"));
+    }
+    return parseUnit(unit, true, true, gc->currentBoundingBox);
 }
 
 qreal SvgParser::parseAngular(const QString &unit)

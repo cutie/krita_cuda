@@ -1032,7 +1032,7 @@ QString KisResourceLocator::filePathForResource(KoResourceSP resource)
 
 void KisResourceLocator::updateFontStorage()
 {
-    if (!KisResourceCacheDb::synchronizeStorage(fontStorage())) {
+    if (!KisResourceCacheDb::synchronizeStorage(fontStorage(), nullptr, true)) {
         qWarning() << i18n("Could not synchronize updated font registry with the database");
     } else {
         Q_EMIT storageResynchronized(fontStorage()->location(), false);
@@ -1254,15 +1254,23 @@ bool KisResourceLocator::synchronizeDb()
 
 
     findStorages();
+    QSet<QString> skippedStorages;
     Q_FOREACH(const KisResourceStorageSP storage, d->storages) {
-        if (!KisResourceCacheDb::synchronizeStorage(storage)) {
+        bool wasSkipped = false;
+        if (!KisResourceCacheDb::synchronizeStorage(storage, &wasSkipped, false)) {
             d->errorMessages.append(i18n("Could not synchronize %1 with the database", storage->location()));
         } else {
+            if (wasSkipped) {
+                skippedStorages.insert(storage->location());
+            }
             Q_EMIT storageResynchronized(storage->location(), true);
         }
     }
 
     Q_FOREACH(const KisResourceStorageSP storage, d->storages) {
+        if (skippedStorages.contains(storage->location())) {
+            continue;
+        }
         if (!KisResourceCacheDb::addStorageTags(storage)) {
             d->errorMessages.append(i18n("Could not synchronize %1 with the database", storage->location()));
         }

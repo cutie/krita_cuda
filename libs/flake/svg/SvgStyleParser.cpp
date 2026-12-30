@@ -197,7 +197,12 @@ void SvgStyleParser::parsePA(SvgGraphicsContext *gc, const QString &command, con
             parseColor(strokecolor, params);
         }
     } else if (command == "stroke-width") {
-        gc->stroke->setLineWidth(SvgUtil::parseUnitXY(gc, d->context.resolvedProperties(), params));
+        KoSvgText::CssLengthPercentage len = SvgUtil::parseUnitStruct(gc, params, true, true, gc->currentBoundingBox);
+        if (len.unit != KoSvgText::CssLengthPercentage::Absolute) {
+            const KoSvgTextProperties resolved = d->context.resolvedProperties();
+            len.convertToAbsolute(resolved.metrics(), resolved.fontSize().value);
+        }
+        gc->stroke->setLineWidth(gc->forcePercentage ? SvgUtil::parseUnitXY(gc, KoSvgTextProperties(), params) : len.value);
     } else if (command == "stroke-linejoin") {
         if (params == "miter")
             gc->stroke->setJoinStyle(Qt::MiterJoin);
@@ -220,7 +225,12 @@ void SvgStyleParser::parsePA(SvgGraphicsContext *gc, const QString &command, con
             QString dashString = params;
             QStringList dashes = dashString.replace(',', ' ').simplified().split(' ');
             for (QStringList::Iterator it = dashes.begin(); it != dashes.end(); ++it) {
-                array.append(SvgUtil::parseUnitXY(gc, d->context.resolvedProperties(), *it));
+                KoSvgText::CssLengthPercentage len = SvgUtil::parseUnitStruct(gc, *it, true, true, gc->currentBoundingBox);
+                if (len.unit != KoSvgText::CssLengthPercentage::Absolute) {
+                    const KoSvgTextProperties resolved = d->context.resolvedProperties();
+                    len.convertToAbsolute(resolved.metrics(), resolved.fontSize().value);
+                }
+                array.append(gc->forcePercentage ? SvgUtil::parseUnitXY(gc, KoSvgTextProperties(), *it) : len.value);
             }
 
             // if the array is odd repeat it according to the standard
