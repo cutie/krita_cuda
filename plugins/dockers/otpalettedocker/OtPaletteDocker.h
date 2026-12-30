@@ -54,6 +54,7 @@ private:
     void refreshPaletteCombo();
     void refreshVariantCombo();
     void refreshSwatches();
+    void updateTargetStatus();
     void syncPaletteForActiveNode();
 
     void onNewPalette();

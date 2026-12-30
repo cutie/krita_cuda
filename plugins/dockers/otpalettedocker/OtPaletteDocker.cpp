@@ -209,7 +209,7 @@ KisImageSP OtPaletteDock::image() const
 
 KisViewManager *OtPaletteDock::viewManager() const
 {
-    return m_canvas ? m_canvas->imageView()->viewManager() : nullptr;
+    return m_canvas ? m_canvas->viewManager() : nullptr;
 }
 
 KisNodeSP OtPaletteDock::activeTargetLevel() const
@@ -240,6 +240,51 @@ int OtPaletteDock::selectedStyleId() const
     return 0;
 }
 
+void OtPaletteDock::updateTargetStatus()
+{
+    KisImageSP img = image();
+    KisNodeSP target = activeTargetLevel();
+    if (!img || !target) {
+        m_targetLabel->setText(i18n("Target: (none)"));
+        m_targetLabel->setStyleSheet(QStringLiteral("color: #9aa4b4; font-size: 11px;"));
+        m_bindBtn->setText(i18n("Bind"));
+        m_bindBtn->setStyleSheet(QString());
+        return;
+    }
+
+    auto *mgr = KisLinkedPaletteManager::instance();
+    const QString directBound = mgr->boundPaletteId(img, target->uuid().toString());
+    const QString resolvedBound = mgr->resolvePaletteIdForNode(img, target.data());
+
+    if (!resolvedBound.isEmpty()) {
+        bool palOk = false;
+        const KisLinkedPalette boundPal = mgr->paletteById(img, resolvedBound, &palOk);
+        const QString palName = palOk ? boundPal.name : resolvedBound;
+        if (directBound == resolvedBound) {
+            m_targetLabel->setText(i18n("Target: %1 · linked to \"%2\"", target->name(), palName));
+        } else {
+            m_targetLabel->setText(i18n("Target: %1 · inherited \"%2\"", target->name(), palName));
+        }
+        m_targetLabel->setStyleSheet(QStringLiteral("color: #7ee08a; font-size: 11px; font-weight: bold;"));
+    } else {
+        m_targetLabel->setText(i18n("Target: %1 (unbound)", target->name()));
+        m_targetLabel->setStyleSheet(QStringLiteral("color: #d8a657; font-size: 11px;"));
+    }
+
+    const bool isDirectlyBoundToCurrent = (!m_currentPaletteId.isEmpty() && directBound == m_currentPaletteId);
+    if (isDirectlyBoundToCurrent) {
+        m_bindBtn->setText(i18n("Unbind"));
+        m_bindBtn->setToolTip(i18n("Unbind this palette from '%1'", target->name()));
+        m_bindBtn->setStyleSheet(QStringLiteral("color: #7ee08a; font-weight: bold;"));
+    } else {
+        m_bindBtn->setText(i18n("Bind"));
+        m_bindBtn->setToolTip(m_currentPaletteId.isEmpty()
+            ? i18n("Create a new linked palette and bind it to '%1'", target->name())
+            : i18n("Bind the selected palette to '%1'", target->name()));
+        m_bindBtn->setStyleSheet(QString());
+    }
+}
+
 void OtPaletteDock::syncPaletteForActiveNode()
 {
     KisImageSP img = image();
@@ -249,11 +294,6 @@ void OtPaletteDock::syncPaletteForActiveNode()
         if (!bound.isEmpty()) {
             m_currentPaletteId = bound;
         }
-        m_targetLabel->setText(bound.isEmpty()
-            ? i18n("Target: %1 (unbound)", target->name())
-            : i18n("Target: %1 (linked)", target->name()));
-    } else {
-        m_targetLabel->setText(i18n("Target: (none)"));
     }
     refreshAll();
 }
@@ -263,6 +303,7 @@ void OtPaletteDock::refreshAll()
     refreshPaletteCombo();
     refreshVariantCombo();
     refreshSwatches();
+    updateTargetStatus();
 }
 
 void OtPaletteDock::refreshPaletteCombo()
@@ -355,9 +396,45 @@ void OtPaletteDock::onBindPalette()
 {
     KisImageSP img = image();
     KisNodeSP target = activeTargetLevel();
-    if (!img || !target || m_currentPaletteId.isEmpty()) return;
-    KisLinkedPaletteManager::instance()->bindPaletteToLevel(img, target->uuid().toString(), m_currentPaletteId);
+    if (!img || !target) {
+        if (viewManager()) {
+            viewManager()->showFloatingMessage(i18n("Select a layer, Level, or Sub-Xsheet first"), QIcon());
+        }
+        return;
+    }
+
+    // If no palette exists yet in this document, create one and bind it right away!
+    if (m_currentPaletteId.isEmpty()) {
+        onNewPalette();
+        return;
+    }
+
+    auto *mgr = KisLinkedPaletteManager::instance();
+    const QString targetUuid = target->uuid().toString();
+    const QString existingDirect = mgr->boundPaletteId(img, targetUuid);
+
+    if (existingDirect == m_currentPaletteId) {
+        // Toggle off: unbind
+        mgr->bindPaletteToLevel(img, targetUuid, QString());
+        syncPaletteForActiveNode();
+        if (viewManager()) {
+            viewManager()->showFloatingMessage(i18n("Unbound palette from '%1'", target->name()), QIcon());
+        }
+        return;
+    }
+
+    mgr->bindPaletteToLevel(img, targetUuid, m_currentPaletteId);
+    bool palOk = false;
+    const KisLinkedPalette pal = currentPalette(&palOk);
+    if (palOk && !pal.styles.isEmpty() && mgr->activePaletteId() != pal.id) {
+        mgr->setActiveSwatch(pal.id, pal.styles.first().id);
+    }
     syncPaletteForActiveNode();
+    if (viewManager()) {
+        viewManager()->showFloatingMessage(
+            i18n("Bound palette '%1' to '%2'", palOk ? pal.name : m_currentPaletteId, target->name()),
+            QIcon());
+    }
 }
 
 void OtPaletteDock::onStudioMenu()
@@ -398,6 +475,7 @@ void OtPaletteDock::onPaletteComboChanged(int idx)
     m_currentPaletteId = m_paletteCombo->itemData(idx).toString();
     refreshVariantCombo();
     refreshSwatches();
+    updateTargetStatus();
 }
 
 void OtPaletteDock::onVariantComboChanged(int idx)
