@@ -59,6 +59,7 @@
 #include "commands_new/KisDisableDirtyRequestsCommand.h"
 #include <kis_shape_layer.h>
 #include "kis_raster_keyframe_channel.h"
+#include "kis_paint_device_frames_interface.h"
 #include "kis_image_animation_interface.h"
 #include "KisAnimAutoKey.h"
 #include "krita_utils.h"
@@ -107,6 +108,61 @@ private:
     int m_time;
     KisSpriteLayer::Pose m_pose;
     QHash<QString, std::optional<qreal>> m_before;
+};
+
+/// Uploads a pasted/transformed external bitmap into a KisSpriteLayer's underlying
+/// drawing-set frame (undoable, refreshes all sibling exposures of that drawing).
+class PasteToSpriteDrawingCommand : public KUndo2Command
+{
+public:
+    PasteToSpriteDrawingCommand(KisPaintDeviceSP setDev,
+                                int setFrameId,
+                                KisPaintDeviceSP before,
+                                KisPaintDeviceSP after,
+                                KisNodeSP setNode,
+                                const QString &setUuid,
+                                int drawing,
+                                KisImageWSP img)
+        : m_setDev(setDev)
+        , m_setFrameId(setFrameId)
+        , m_before(before)
+        , m_after(after)
+        , m_setNode(setNode)
+        , m_setUuid(setUuid)
+        , m_drawing(drawing)
+        , m_img(img)
+    {}
+
+    void redo() override { apply(m_after); }
+    void undo() override { apply(m_before); }
+
+private:
+    void apply(KisPaintDeviceSP px)
+    {
+        if (!m_setDev || !m_setDev->framesInterface() || !px) return;
+        m_setDev->framesInterface()->uploadFrame(m_setFrameId, px);
+        if (m_setNode) m_setNode->setDirty();
+        if (m_img.isValid() && m_img->refCount() > 0) {
+            if (KisImageSP im = m_img.toStrongRef()) {
+                KisLayerUtils::recursiveApplyNodes(im->root(), [this](KisNodeSP n) {
+                    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                        if (sp->drawingSetUuid() == m_setUuid) {
+                            sp->refreshDrawing(m_drawing);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    KisPaintDeviceSP m_setDev;
+    int m_setFrameId;
+    KisPaintDeviceSP m_before;
+    KisPaintDeviceSP m_after;
+    KisNodeSP m_setNode;
+    QString m_setUuid;
+    int m_drawing;
+    KisImageWSP m_img;
 };
 }
 
@@ -989,18 +1045,69 @@ void InplaceTransformStrokeStrategy::transformNode(KisNodeSP node, const ToolTra
     CommandGroup commandGroup =
         levelOfDetail > 0 ? TransformLod : Transform;
 
-    if (KisSpriteLayer *sprite = animatedSprite(node)) {
-        // free transform only: the pose has no shear / perspective / warp
-        if (config.mode() != ToolTransformArgs::FREE_TRANSFORM || levelOfDetail > 0) return;
-        const int time = sprite->paintDevice()->defaultBounds()->currentTime();
-        const QRect oldRect = node->exactBounds();
-        // the tool works on what is shown (the posed sprite): compose with the pose
-        const QTransform toolTransform = KisTransformUtils::createTransformWorker(config, 0, 0).transform();
-        const QTransform composed = KisSpriteLayer::poseTransform(sprite->poseAt(time), sprite->pivot()) * toolTransform;
-        executeAndAddCommand(new SpritePoseCommand(sprite, time, KisSpriteLayer::poseFromTransform(composed, sprite->pivot())),
-                             commandGroup, KisStrokeJobData::CONCURRENT);
-        addDirtyRect(node, oldRect | node->exactBounds(), levelOfDetail);
-        return;
+    if (m_d->externalSource) {
+        if (KisSpriteLayer *sprite = dynamic_cast<KisSpriteLayer *>(node.data())) {
+            if (sprite->isSymbolGroup()) return;
+            KisNodeSP set = sprite->drawingSet();
+            KisPaintDeviceSP setDev = set ? set->paintDevice() : KisPaintDeviceSP();
+            if (set && setDev && setDev->framesInterface()) {
+                const int time = sprite->paintDevice()->defaultBounds()->currentTime();
+                const int drawing = sprite->drawingAt(time);
+                auto *setCh = dynamic_cast<KisRasterKeyframeChannel *>(
+                    set->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+                KisRasterKeyframeSP setKf = (setCh && drawing >= 0)
+                    ? setCh->keyframeAt<KisRasterKeyframe>(drawing)
+                    : KisRasterKeyframeSP();
+                if (setKf) {
+                    KisPaintDeviceSP cachedPortion;
+                    {
+                        QMutexLocker l(&m_d->devicesCacheMutex);
+                        cachedPortion = m_d->devicesCacheHash[device.data()];
+                    }
+                    KIS_SAFE_ASSERT_RECOVER_RETURN(cachedPortion);
+
+                    const int setFrameId = setKf->frameID();
+                    KisPaintDeviceSP before = new KisPaintDevice(setDev->colorSpace());
+                    before->setDefaultBounds(setDev->defaultBounds());
+                    setDev->framesInterface()->writeFrameToDevice(setFrameId, before);
+
+                    KisPaintDeviceSP after = new KisPaintDevice(*before);
+                    KisPaintDeviceSP srcPortion = cachedPortion;
+                    if (!(*srcPortion->colorSpace() == *after->colorSpace())) {
+                        srcPortion = new KisPaintDevice(*cachedPortion);
+                        srcPortion->convertTo(after->colorSpace());
+                    }
+
+                    KisProcessingVisitor::ProgressHelper helper(node);
+                    KisTransformUtils::transformAndMergeDevice(config, srcPortion, after, &helper);
+
+                    const QRect dirtyRc = before->exactBounds() | after->exactBounds() |
+                                          cachedPortion->extent() | node->projectionPlane()->tightUserVisibleBounds();
+                    executeAndAddCommand(
+                        new PasteToSpriteDrawingCommand(setDev, setFrameId, before, after,
+                                                        set, sprite->drawingSetUuid(), drawing, sprite->image()),
+                        commandGroup, KisStrokeJobData::CONCURRENT);
+                    addDirtyRect(node, dirtyRc, levelOfDetail);
+                    return;
+                }
+            }
+        }
+    }
+
+    if (!m_d->externalSource) {
+        if (KisSpriteLayer *sprite = animatedSprite(node)) {
+            // free transform only: the pose has no shear / perspective / warp
+            if (config.mode() != ToolTransformArgs::FREE_TRANSFORM || levelOfDetail > 0) return;
+            const int time = sprite->paintDevice()->defaultBounds()->currentTime();
+            const QRect oldRect = node->exactBounds();
+            // the tool works on what is shown (the posed sprite): compose with the pose
+            const QTransform toolTransform = KisTransformUtils::createTransformWorker(config, 0, 0).transform();
+            const QTransform composed = KisSpriteLayer::poseTransform(sprite->poseAt(time), sprite->pivot()) * toolTransform;
+            executeAndAddCommand(new SpritePoseCommand(sprite, time, KisSpriteLayer::poseFromTransform(composed, sprite->pivot())),
+                                 commandGroup, KisStrokeJobData::CONCURRENT);
+            addDirtyRect(node, oldRect | node->exactBounds(), levelOfDetail);
+            return;
+        }
     }
 
     if (KisExternalLayer *extLayer =
@@ -1107,7 +1214,7 @@ void InplaceTransformStrokeStrategy::transformNode(KisNodeSP node, const ToolTra
 
 void InplaceTransformStrokeStrategy::createCacheAndClearNode(KisNodeSP node)
 {
-    if (animatedSprite(node)) return;        // its drawing is never touched
+    if (animatedSprite(node) && !m_d->externalSource) return;        // its drawing is never touched
 
     KisPaintDeviceSP device;
     CommandGroup commandGroup = Clear;
