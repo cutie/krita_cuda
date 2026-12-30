@@ -73,6 +73,12 @@ public:
                                              const QString &name,
                                              const QString &folderPath = QString(),
                                              const QList<KisNodeSP> &sourceNodes = {});
+    /// OpenToonz Collapse: bundle selected scene layers into a reusable Sub-Xsheet inside __Levels__,
+    /// expose it as a single column in-place, and remove the original collapsed scene layers (undoable).
+    static KisNodeSP collapseToSubXsheet(KisImageSP image,
+                                         const QList<KisNodeSP> &sourceNodes,
+                                         const QString &name,
+                                         const QString &folderPath = QString());
     static int addDrawingToLevel(KisImageSP image, KisNodeSP levelNode, bool duplicateFromTime = false, int sourceTime = -1);
     static int removeUnusedLevels(KisImageSP image);
 

@@ -97,6 +97,7 @@ private:
 
     void onNewPaintLevel();
     void onNewSymbolLevel();
+    void onCollapseSelectedToSubXsheet();
     void onNewFolder();
     void onRemoveUnused();
     void onToggleCastViewMode();

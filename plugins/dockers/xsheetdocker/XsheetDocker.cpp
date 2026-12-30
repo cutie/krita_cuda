@@ -12,6 +12,7 @@
 #include <QDropEvent>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
@@ -748,6 +749,26 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
             });
         }
     }
+
+    menu.addSeparator();
+    menu.addAction(i18n("Collapse Selected Layers to Sub-Xsheet..."), [this, img, node]() {
+        KisViewManager *vm = m_canvas ? m_canvas->viewManager() : nullptr;
+        KisNodeList nodes = (vm && vm->nodeManager()) ? vm->nodeManager()->selectedNodes() : KisNodeList();
+        if (nodes.isEmpty()) nodes.append(node);
+        bool ok = false;
+        const QString defName = (nodes.size() == 1)
+            ? nodes.first()->name()
+            : i18n("Sub-Xsheet %1", KisLevelCast::allLevels(img).size() + 1);
+        const QString name = QInputDialog::getText(this, i18n("Collapse to Sub-Xsheet"), i18n("Sub-Xsheet name:"),
+                                                   QLineEdit::Normal, defName, &ok);
+        if (!ok || name.trimmed().isEmpty()) return;
+        if (KisNodeSP exposed = KisLevelCast::collapseToSubXsheet(img, nodes, name.trimmed())) {
+            if (vm && vm->nodeManager()) {
+                vm->nodeManager()->slotNonUiActivatedNode(exposed);
+            }
+            rebuildColumns();
+        }
+    });
 
     if (!menu.isEmpty()) {
         menu.exec(event->globalPos());

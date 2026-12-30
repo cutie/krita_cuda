@@ -230,8 +230,11 @@ LevelDock::LevelDock()
     newLvlBtn->setText(i18n("+ Level"));
     newLvlBtn->setToolTip(i18n("Create a new single-layer animation Level inside the document"));
     QToolButton *newSymBtn = new QToolButton(castPane);
-    newSymBtn->setText(i18n("+ Symbol"));
-    newSymBtn->setToolTip(i18n("Create a new multi-layer Symbol Level (Line + Color group, OpenToonz Sub-Xsheet)"));
+    newSymBtn->setText(i18n("+ Sub-Xsheet"));
+    newSymBtn->setToolTip(i18n("Create a new multi-layer Sub-Xsheet (Line + Color group)"));
+    QToolButton *collapseBtn = new QToolButton(castPane);
+    collapseBtn->setText(i18n("Collapse"));
+    collapseBtn->setToolTip(i18n("Collapse currently selected scene layers into a reusable Sub-Xsheet"));
     QToolButton *newFldBtn = new QToolButton(castPane);
     newFldBtn->setText(i18n("+ Folder"));
     newFldBtn->setToolTip(i18n("Create a virtual folder in the Scene Cast"));
@@ -243,6 +246,7 @@ LevelDock::LevelDock()
     cleanBtn->setToolTip(i18n("Remove unused Levels not referenced in the Xsheet/Timeline"));
     castBar->addWidget(newLvlBtn);
     castBar->addWidget(newSymBtn);
+    castBar->addWidget(collapseBtn);
     castBar->addWidget(newFldBtn);
     castBar->addStretch(1);
     castBar->addWidget(m_castViewBtn);
@@ -315,6 +319,7 @@ LevelDock::LevelDock()
     // Connections
     connect(newLvlBtn, &QToolButton::clicked, this, &LevelDock::onNewPaintLevel);
     connect(newSymBtn, &QToolButton::clicked, this, &LevelDock::onNewSymbolLevel);
+    connect(collapseBtn, &QToolButton::clicked, this, &LevelDock::onCollapseSelectedToSubXsheet);
     connect(newFldBtn, &QToolButton::clicked, this, &LevelDock::onNewFolder);
     connect(cleanBtn, &QToolButton::clicked, this, &LevelDock::onRemoveUnused);
     connect(m_castViewBtn, &QToolButton::clicked, this, &LevelDock::onToggleCastViewMode);
@@ -516,7 +521,7 @@ void LevelDock::refreshCast()
         it->setData(ROLE_UUID, uuid);
         it->setToolTip(i18n("%1 (%2)\n%3 drawings · %4\nClick: view in Level Strip · Double-click: edit in Level View · Drag onto Xsheet/Timeline to expose",
                             lvl->name(),
-                            isSym ? i18n("Multi-layer Symbol") : i18n("Cel Level"),
+                            isSym ? i18n("Sub-Xsheet") : i18n("Cel Level"),
                             drws.size(),
                             uses > 0 ? i18np("used in 1 column", "used in %1 columns", uses) : i18n("unused")));
         if (uses == 0) {
@@ -590,19 +595,54 @@ void LevelDock::onNewSymbolLevel()
     KisImageSP img = image();
     if (!img) return;
     bool ok = false;
-    const QString name = QInputDialog::getText(this, i18n("New Multi-Layer Symbol"), i18n("Symbol name:"),
-                                               QLineEdit::Normal, i18n("Symbol %1", KisLevelCast::allLevels(img).size() + 1), &ok);
+    const QString name = QInputDialog::getText(this, i18n("New Sub-Xsheet"), i18n("Sub-Xsheet name:"),
+                                               QLineEdit::Normal, i18n("Sub-Xsheet %1", KisLevelCast::allLevels(img).size() + 1), &ok);
     if (!ok || name.trimmed().isEmpty()) return;
 
     KisGroupLayerSP sym = KisLevelCast::createSymbolLevel(img, name.trimmed(), m_selectedFolder);
     if (!sym) return;
-    // OpenToonz-native behavior: auto-expose the new Symbol at the current frame on the Xsheet
+    // OpenToonz-native behavior: auto-expose the new Sub-Xsheet at the current frame on the Xsheet
     const int curFrame = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
     KisLevelCast::exposeLevel(img, sym, curFrame);
     m_selectedLevelUuid = sym->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {
         KisLevelViewController::instance()->enterLevelView(vm, sym, 0);
+    }
+}
+
+void LevelDock::onCollapseSelectedToSubXsheet()
+{
+    KisImageSP img = image();
+    KisViewManager *vm = viewManager();
+    if (!img || !vm || !vm->nodeManager()) return;
+
+    KisNodeList nodes = vm->nodeManager()->selectedNodes();
+    if (nodes.isEmpty() && vm->activeNode()) {
+        nodes.append(vm->activeNode());
+    }
+    KisNodeList sceneNodes;
+    for (const KisNodeSP &n : nodes) {
+        if (n && n != img->root() && !KisLevelCast::isLevelsRoot(n.data()) && !KisLevelCast::isInsideLevelsRoot(n.data())) {
+            sceneNodes.append(n);
+        }
+    }
+    if (sceneNodes.isEmpty()) return;
+
+    bool ok = false;
+    const QString defName = (sceneNodes.size() == 1)
+        ? sceneNodes.first()->name()
+        : i18n("Sub-Xsheet %1", KisLevelCast::allLevels(img).size() + 1);
+    const QString name = QInputDialog::getText(this, i18n("Collapse to Sub-Xsheet"), i18n("Sub-Xsheet name:"),
+                                               QLineEdit::Normal, defName, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+
+    if (KisNodeSP exposed = KisLevelCast::collapseToSubXsheet(img, sceneNodes, name.trimmed(), m_selectedFolder)) {
+        if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(exposed.data())) {
+            m_selectedLevelUuid = sp->drawingSetUuid();
+        }
+        vm->nodeManager()->slotNonUiActivatedNode(exposed);
+        refreshAll();
     }
 }
 
@@ -827,7 +867,8 @@ void LevelDock::onCastContextMenu(const QPoint &pos)
         menu.addSeparator();
     }
     menu.addAction(i18n("New Level..."), this, &LevelDock::onNewPaintLevel);
-    menu.addAction(i18n("New Multi-Layer Symbol..."), this, &LevelDock::onNewSymbolLevel);
+    menu.addAction(i18n("New Sub-Xsheet..."), this, &LevelDock::onNewSymbolLevel);
+    menu.addAction(i18n("Collapse Selected Layers to Sub-Xsheet..."), this, &LevelDock::onCollapseSelectedToSubXsheet);
     menu.addAction(i18n("Remove Unused Levels"), this, &LevelDock::onRemoveUnused);
     menu.exec(m_castList->mapToGlobal(pos));
 }

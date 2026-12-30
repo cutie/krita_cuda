@@ -453,6 +453,56 @@ KisGroupLayerSP KisLevelCast::createSymbolLevel(KisImageSP image,
     return sym;
 }
 
+KisNodeSP KisLevelCast::collapseToSubXsheet(KisImageSP image,
+                                            const QList<KisNodeSP> &sourceNodes,
+                                            const QString &name,
+                                            const QString &folderPath)
+{
+    if (!image || sourceNodes.isEmpty()) return KisNodeSP();
+
+    // Filter to valid scene layers (exclude root, __Levels__, anything inside __Levels__,
+    // and any node whose ancestor is already in sourceNodes to avoid duplicating children).
+    QSet<const KisNode *> rawSet;
+    for (const KisNodeSP &n : sourceNodes) {
+        if (n && n != image->root() && !isLevelsRoot(n.data()) && !isInsideLevelsRoot(n.data())) {
+            rawSet.insert(n.data());
+        }
+    }
+    QList<KisNodeSP> filtered;
+    for (const KisNodeSP &n : sourceNodes) {
+        if (!n || !rawSet.contains(n.data())) continue;
+        bool ancestorSelected = false;
+        for (KisNodeSP p = n->parent(); p; p = p->parent()) {
+            if (rawSet.contains(p.data())) {
+                ancestorSelected = true;
+                break;
+            }
+        }
+        if (!ancestorSelected) {
+            filtered.append(n);
+        }
+    }
+    if (filtered.isEmpty()) return KisNodeSP();
+
+    KisGroupLayerSP sub = createSymbolLevel(image, name, folderPath, filtered);
+    if (!sub) return KisNodeSP();
+
+    // Expose the new Sub-Xsheet right above the last selected layer, starting at its earliest drawing
+    const QList<int> drws = levelDrawings(sub);
+    const int startFrame = drws.isEmpty() ? 0 : drws.first();
+    KisNodeSP exposed = exposeLevel(image, sub, startFrame, nullptr, drws, filtered.last());
+
+    // Remove the original collapsed scene layers (undoable)
+    KUndo2Command *rmCmd = new KUndo2Command(kundo2_i18n("Collapse to Sub-Xsheet '%1'", name));
+    for (const KisNodeSP &n : filtered) {
+        new KisImageLayerRemoveCommand(image, n, true, rmCmd);
+    }
+    KisProcessingApplicator::runSingleCommandStroke(image, rmCmd,
+                                                    KisStrokeJobData::BARRIER,
+                                                    KisStrokeJobData::EXCLUSIVE);
+    return exposed;
+}
+
 int KisLevelCast::addDrawingToLevel(KisImageSP image, KisNodeSP levelNode, bool duplicateFromTime, int sourceTime)
 {
     if (!image || !levelNode) return -1;
