@@ -7,7 +7,9 @@
 #define XSHEET_DOCKER_H
 
 #include <QDockWidget>
+#include <QHash>
 #include <QLineEdit>
+#include <QPixmap>
 #include <QPointer>
 #include <QScrollArea>
 #include <QTimer>
@@ -24,6 +26,7 @@ class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
 class QPushButton;
+class QSpinBox;
 class QToolButton;
 
 /**
@@ -43,9 +46,10 @@ public:
     void setCanvas(KisCanvas2 *canvas);
     void rebuildColumns();
     void updateGeometrySize();
+    void clearThumbnailCache();
 
-    static constexpr int GUTTER_W = 46;
-    static constexpr int HEADER_H = 54;
+    static constexpr int GUTTER_W = 54;
+    static constexpr int HEADER_H = 88;
     static constexpr int COL_W = 84;
     static constexpr int ROW_H = 20;
 
@@ -55,6 +59,7 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void dragEnterEvent(QDragEnterEvent *event) override;
@@ -76,6 +81,9 @@ private:
     void commitInlineEdit();
     void cancelInlineEdit();
     void applyExtenderDrag(int targetRow, bool cycleMode);
+    QPixmap columnHeaderThumb(KisNodeSP node, int curTime);
+    void updateHoverPreview(const QPoint &localPos, const QPoint &globalPos);
+    void hideHoverPreview();
 
     QPointer<KisCanvas2> m_canvas;
     QVector<KisNodeSP> m_columns;
@@ -84,9 +92,16 @@ private:
     int m_selRowStart {-1};
     int m_selRowEnd {-1};
     bool m_scrubbingGutter {false};
+    int m_draggingRangeMarker {0}; // 0 = none, 1 = start marker, 2 = end marker
     bool m_selectingCells {false};
     bool m_draggingExtender {false};
     int m_extenderTargetRow {-1};
+
+    // Cached column header thumbnails & cell hover preview popup
+    QHash<QString, QPair<quint64, QPixmap>> m_headerThumbCache;
+    QPointer<QLabel> m_hoverPopup;
+    int m_hoverRow {-1};
+    int m_hoverCol {-1};
 
     // Drag-and-drop preview highlight
     int m_dropRow {-1};
@@ -113,6 +128,7 @@ protected:
 private:
     void scheduleRefresh();
     void refreshNow();
+    void refreshTransportBar();
     void refreshStagePanel();
     KisSpriteLayer *activeColumnSprite() const;
     int currentTime() const;
@@ -127,6 +143,11 @@ private:
     QPointer<KisCanvas2> m_canvas;
     QScrollArea *m_scroll {nullptr};
     XsheetGridWidget *m_grid {nullptr};
+    QToolButton *m_prevFrameBtn {nullptr};
+    QToolButton *m_playBtn {nullptr};
+    QToolButton *m_nextFrameBtn {nullptr};
+    QSpinBox *m_fpsSpin {nullptr};
+    QLabel *m_rangeLabel {nullptr};
     QTimer m_refreshTimer;
     bool m_dirtyWhileHidden {false};
     bool m_updatingStage {false};

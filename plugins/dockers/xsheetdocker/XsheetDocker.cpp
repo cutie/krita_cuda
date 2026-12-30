@@ -20,6 +20,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -36,6 +37,9 @@
 #include <KisSpriteLayer.h>
 #include <KisViewManager.h>
 #include <KisXsheetTimingOps.h>
+#include <kis_action.h>
+#include <kis_action_manager.h>
+#include <kis_paint_device_frames_interface.h>
 #include <kis_command_utils.h>
 #include <kis_group_layer.h>
 #include <kis_image.h>
@@ -114,7 +118,165 @@ void XsheetGridWidget::setCanvas(KisCanvas2 *canvas)
     m_selCol = -1;
     m_selRowStart = -1;
     m_selRowEnd = -1;
+    m_headerThumbCache.clear();
+    hideHoverPreview();
     rebuildColumns();
+}
+
+void XsheetGridWidget::clearThumbnailCache()
+{
+    m_headerThumbCache.clear();
+}
+
+QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
+{
+    if (!node) return QPixmap();
+    const QString key = node->uuid().toString();
+    quint64 sig = 0;
+    KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
+    if (sp) {
+        const int d = sp->drawingAt(curTime);
+        KisNodeSP set = sp->drawingSet();
+        const quint64 seq = (set && set->paintDevice()) ? quint64(set->paintDevice()->sequenceNumber()) : 0;
+        sig = (quint64(d + 10) << 32) ^ seq ^ quint64(curTime);
+    } else if (KisPaintDeviceSP dev = node->paintDevice()) {
+        sig = quint64(dev->sequenceNumber()) ^ (quint64(curTime) << 32);
+    } else {
+        sig = quint64(curTime);
+    }
+
+    auto it = m_headerThumbCache.constFind(key);
+    if (it != m_headerThumbCache.constEnd() && it.value().first == sig) {
+        return it.value().second;
+    }
+
+    QImage imgThumb;
+    constexpr int tw = COL_W - 8;
+    constexpr int th = 40;
+    if (sp) {
+        int d = sp->drawingAt(curTime);
+        if (d < 0) {
+            const QList<int> drws = sp->drawings();
+            if (!drws.isEmpty()) d = drws.first();
+        }
+        if (d >= 0) {
+            imgThumb = sp->drawingThumbnail(d, th);
+        }
+    } else {
+        imgThumb = node->createThumbnail(tw, th, Qt::KeepAspectRatio);
+    }
+
+    QPixmap pm(tw, th);
+    pm.fill(QColor(30, 32, 36));
+    if (!imgThumb.isNull()) {
+        QImage scaled = imgThumb.scaled(tw - 2, th - 2, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QPainter tp(&pm);
+        for (int y = 0; y < th; y += 8) {
+            for (int x = 0; x < tw; x += 8) {
+                if (((x / 8) + (y / 8)) & 1) tp.fillRect(x, y, 8, 8, QColor(42, 44, 48));
+            }
+        }
+        tp.drawImage((tw - scaled.width()) / 2, (th - scaled.height()) / 2, scaled);
+        tp.end();
+    }
+    m_headerThumbCache.insert(key, qMakePair(sig, pm));
+    return pm;
+}
+
+void XsheetGridWidget::hideHoverPreview()
+{
+    m_hoverRow = -1;
+    m_hoverCol = -1;
+    if (m_hoverPopup) {
+        m_hoverPopup->hide();
+    }
+}
+
+void XsheetGridWidget::updateHoverPreview(const QPoint &localPos, const QPoint &globalPos)
+{
+    const int r = rowAtY(localPos.y());
+    const int c = colAtX(localPos.x());
+    if (r < 0 || c < 0 || c >= m_columns.size()) {
+        hideHoverPreview();
+        return;
+    }
+    if (r == m_hoverRow && c == m_hoverCol && m_hoverPopup && m_hoverPopup->isVisible()) {
+        return;
+    }
+    m_hoverRow = r;
+    m_hoverCol = c;
+
+    KisImageSP img = image();
+    KisNodeSP node = m_columns[c];
+    KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
+    QImage thumb;
+    QString caption;
+
+    if (sp) {
+        const int d = sp->drawingAt(r);
+        if (d < 0) {
+            hideHoverPreview();
+            return;
+        }
+        thumb = sp->drawingThumbnail(d, 112);
+        KisNodeSP set = sp->drawingSet();
+        const QList<int> allD = set ? KisLevelCast::levelDrawings(set) : QList<int>();
+        const QString lbl = set ? KisLevelCast::drawingLabel(img, set, d, allD.indexOf(d)) : QString::number(d + 1);
+        caption = QStringLiteral("%1 · %2 (f%3)").arg(node->name(), lbl).arg(r);
+    } else if (auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+        KisRasterKeyframeSP kf = rch->activeKeyframeAt<KisRasterKeyframe>(r);
+        if (!kf || !node->paintDevice() || !node->paintDevice()->framesInterface()) {
+            hideHoverPreview();
+            return;
+        }
+        KisPaintDeviceSP tmp = new KisPaintDevice(node->paintDevice()->colorSpace());
+        node->paintDevice()->framesInterface()->writeFrameToDevice(kf->frameID(), tmp);
+        const QRect b = tmp->exactBounds();
+        if (b.isEmpty()) {
+            hideHoverPreview();
+            return;
+        }
+        const qreal k = qMin<qreal>(1.0, 112.0 / qMax(b.width(), b.height()));
+        thumb = tmp->createThumbnailUncached(qMax(1, qRound(b.width() * k)), qMax(1, qRound(b.height() * k)), b);
+        caption = QStringLiteral("%1 · #%2 (f%3)").arg(node->name()).arg(kf->frameID() + 1).arg(r);
+    } else {
+        hideHoverPreview();
+        return;
+    }
+
+    if (thumb.isNull()) {
+        hideHoverPreview();
+        return;
+    }
+
+    if (!m_hoverPopup) {
+        m_hoverPopup = new QLabel(nullptr, Qt::ToolTip | Qt::FramelessWindowHint);
+        m_hoverPopup->setAttribute(Qt::WA_ShowWithoutActivating);
+        m_hoverPopup->setStyleSheet(QStringLiteral(
+            "QLabel { background: #22252b; border: 1px solid #5a6270; border-radius: 4px; padding: 4px; }"));
+    }
+
+    QPixmap card(120, 134);
+    card.fill(QColor(34, 37, 43));
+    QPainter cp(&card);
+    for (int y = 0; y < 116; y += 8) {
+        for (int x = 0; x < 120; x += 8) {
+            if (((x / 8) + (y / 8)) & 1) cp.fillRect(x, y, 8, 8, QColor(44, 47, 54));
+        }
+    }
+    QImage scaled = thumb.scaled(112, 112, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    cp.drawImage((120 - scaled.width()) / 2, (116 - scaled.height()) / 2, scaled);
+    cp.setPen(QColor(225, 230, 240));
+    QFont f = cp.font();
+    f.setPointSize(8);
+    cp.setFont(f);
+    cp.drawText(QRect(2, 117, 116, 16), Qt::AlignCenter, cp.fontMetrics().elidedText(caption, Qt::ElideRight, 116));
+    cp.end();
+
+    m_hoverPopup->setPixmap(card);
+    m_hoverPopup->adjustSize();
+    m_hoverPopup->move(globalPos + QPoint(18, 12));
+    m_hoverPopup->show();
 }
 
 KisImageSP XsheetGridWidget::image() const
@@ -345,7 +507,10 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
         }
     }
 
-    // 2. Left Frame Gutter
+    // 2. Left Frame Gutter (with OpenToonz Play Range bar + Start/End triangle markers!)
+    const bool hasRange = clipSpan.isValid() && !clipSpan.isInfinite();
+    const int pr0 = hasRange ? clipSpan.start() : 0;
+    const int pr1 = hasRange ? clipSpan.end() : -1;
     for (int r = rStart; r <= rEnd; ++r) {
         const QRect gr(0, HEADER_H + r * ROW_H, GUTTER_W, ROW_H);
         const bool inRange = clipSpan.isValid() && clipSpan.contains(r);
@@ -353,15 +518,32 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
                   : inRange        ? QColor(52, 56, 64)
                                    : QColor(34, 36, 40);
         p.fillRect(gr, bg);
+        if (hasRange && r >= pr0 && r <= pr1) {
+            p.fillRect(QRect(2, gr.top(), 8, ROW_H), QColor(85, 175, 110, 145));
+        }
+        if (hasRange && r == pr0) {
+            QPolygon tri;
+            tri << QPoint(2, gr.top() + 2) << QPoint(12, gr.top() + 2) << QPoint(7, gr.top() + 11);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(110, 235, 140));
+            p.drawPolygon(tri);
+        }
+        if (hasRange && r == pr1) {
+            QPolygon tri;
+            tri << QPoint(2, gr.bottom() - 2) << QPoint(12, gr.bottom() - 2) << QPoint(7, gr.bottom() - 11);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(110, 235, 140));
+            p.drawPolygon(tri);
+        }
         p.setPen(QColor(68, 72, 80));
         p.drawLine(gr.left(), gr.top(), gr.right(), gr.top());
         p.drawLine(gr.right(), gr.top(), gr.right(), gr.bottom());
 
         p.setPen((r == curTime) ? Qt::black : (r % 6 == 0 ? QColor(225, 230, 240) : QColor(150, 155, 165)));
-        p.drawText(gr.adjusted(0, 0, -6, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(r));
+        p.drawText(gr.adjusted(13, 0, -5, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(r));
     }
 
-    // 3. Top Column Headers
+    // 3. Top Column Headers (Title + Live Thumbnail + Opacity Bar + [V][L][O] pills)
     p.fillRect(QRect(0, 0, GUTTER_W, HEADER_H), QColor(42, 44, 50));
     p.setPen(QColor(165, 170, 180));
     p.drawText(QRect(0, 0, GUTTER_W, HEADER_H), Qt::AlignCenter, i18n("Frm"));
@@ -381,10 +563,25 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
             p.drawRect(hr);
         }
 
-        // Column title
+        // Column title (top 18px)
         p.setPen(Qt::white);
         const QString title = fontMetrics().elidedText(node->name(), Qt::ElideRight, COL_W - 8);
-        p.drawText(hr.adjusted(4, 3, -4, -24), Qt::AlignLeft | Qt::AlignVCenter, title);
+        p.drawText(QRect(hr.left() + 4, hr.top() + 2, COL_W - 8, 16), Qt::AlignLeft | Qt::AlignVCenter, title);
+
+        // Live column thumbnail (OpenToonz ColumnArea::DrawHeader::drawThumbnail)
+        const QPixmap thumb = columnHeaderThumb(node, curTime);
+        if (!thumb.isNull()) {
+            const QRect tr(hr.left() + 4, hr.top() + 19, COL_W - 8, 40);
+            p.drawPixmap(tr.topLeft(), thumb);
+            p.setPen(QColor(24, 26, 30));
+            p.drawRect(tr);
+        }
+
+        // Thin opacity bar under thumbnail
+        const QRect opTrack(hr.left() + 4, hr.top() + 61, COL_W - 8, 4);
+        p.fillRect(opTrack, QColor(28, 30, 34));
+        const int opW = qRound(opTrack.width() * (qreal(node->opacity()) / 255.0));
+        p.fillRect(QRect(opTrack.left(), opTrack.top(), opW, opTrack.height()), QColor(120, 200, 245));
 
         // Mini toggle pills: [V] visible, [L] locked, [O] onion
         auto drawPill = [&](int idx, const QString &txt, bool on, const QColor &onCol) {
@@ -414,8 +611,9 @@ void XsheetGridWidget::selectCell(int row, int col, bool extendRange)
     KisImageSP img = image();
     if (!img) return;
 
-    // Clicking Xsheet always exits Level View back to Scene View (OpenToonz TFrameHandle behavior!)
-    if (KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
+    // Clicking Xsheet exits Level View ONLY if viewing a flat Paint Level;
+    // when stepped inside an open Sub-Xsheet, keep editing inside the Sub-Xsheet!
+    if (!activeOpenSubXsheet(img) && KisLevelViewController::instance()->isInLevelView(img) && viewManager()) {
         KisLevelViewController::instance()->exitLevelView(viewManager(), false);
     }
 
@@ -479,10 +677,20 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
         return;
     }
 
-    // 3. Left Frame Gutter scrub
+    // 3. Left Frame Gutter: Play Range start/end marker drag OR playhead scrub
     if (pos.x() < GUTTER_W && pos.y() >= HEADER_H) {
+        hideHoverPreview();
         const int r = rowAtY(pos.y());
         if (r >= 0) {
+            if (pos.x() <= 14) {
+                if (KisImageSP img = image()) {
+                    const KisTimeSpan sp = img->animationInterface()->activePlaybackRange();
+                    if (sp.isValid() && !sp.isInfinite()) {
+                        if (r == sp.start()) { m_draggingRangeMarker = 1; return; }
+                        if (r == sp.end()) { m_draggingRangeMarker = 2; return; }
+                    }
+                }
+            }
             m_scrubbingGutter = true;
             selectCell(r, -1, false);
         }
@@ -490,6 +698,7 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
     }
 
     // 4. Cell selection
+    hideHoverPreview();
     const int r = rowAtY(pos.y());
     const int c = colAtX(pos.x());
     if (r >= 0 && c >= 0 && c < m_columns.size()) {
@@ -505,6 +714,19 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
         const int r = qMax(qMax(m_selRowStart, m_selRowEnd), rowAtY(pos.y()));
         if (r != m_extenderTargetRow) {
             m_extenderTargetRow = r;
+            update();
+        }
+        return;
+    }
+    if (m_draggingRangeMarker != 0) {
+        const int r = qMax(0, rowAtY(pos.y()));
+        if (KisImageSP img = image()) {
+            const KisTimeSpan sp = img->animationInterface()->activePlaybackRange();
+            int r0 = (sp.isValid() && !sp.isInfinite()) ? sp.start() : 0;
+            int r1 = (sp.isValid() && !sp.isInfinite()) ? sp.end() : 24;
+            if (m_draggingRangeMarker == 1) r0 = qMin(r, r1);
+            else r1 = qMax(r, r0);
+            img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(r0, r1));
             update();
         }
         return;
@@ -528,11 +750,22 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
 
     const QRect ext = extenderHandleRect();
     setCursor((!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) ? Qt::SizeVerCursor : Qt::ArrowCursor);
+    updateHoverPreview(pos, event->globalPosition().toPoint());
+}
+
+void XsheetGridWidget::leaveEvent(QEvent *event)
+{
+    hideHoverPreview();
+    QWidget::leaveEvent(event);
 }
 
 void XsheetGridWidget::mouseReleaseEvent(QMouseEvent *event)
 {
     if (event->button() != Qt::LeftButton) return;
+    if (m_draggingRangeMarker != 0) {
+        m_draggingRangeMarker = 0;
+        return;
+    }
     if (m_draggingExtender) {
         m_draggingExtender = false;
         const int target = m_extenderTargetRow;
@@ -698,10 +931,35 @@ void XsheetGridWidget::cancelInlineEdit()
 
 void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
 {
+    hideHoverPreview();
     KisImageSP img = image();
     if (!img) return;
     const int r = rowAtY(event->pos().y());
     const int c = colAtX(event->pos().x());
+
+    // Right-click on the Frame Gutter: OpenToonz Play Range marker actions!
+    if (event->pos().x() < GUTTER_W && r >= 0) {
+        QMenu menu(this);
+        const KisTimeSpan cur = img->animationInterface()->activePlaybackRange();
+        const int curStart = (cur.isValid() && !cur.isInfinite()) ? cur.start() : 0;
+        const int curEnd = (cur.isValid() && !cur.isInfinite()) ? cur.end() : qMax(24, r);
+        menu.addAction(i18n("Set Playback Start Here (Frame %1)", r), [this, img, r, curEnd]() {
+            img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(r, qMax(r, curEnd)));
+            update();
+        });
+        menu.addAction(i18n("Set Playback End Here (Frame %1)", r), [this, img, r, curStart]() {
+            img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(qMin(curStart, r), r));
+            update();
+        });
+        menu.addSeparator();
+        menu.addAction(i18n("Reset Playback Range (0–24)"), [this, img]() {
+            img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(0, 24));
+            update();
+        });
+        menu.exec(event->globalPos());
+        return;
+    }
+
     if (r < 0 || c < 0 || c >= m_columns.size()) return;
 
     if (c != m_selCol || m_selRowStart < 0 || r < qMin(m_selRowStart, m_selRowEnd) || r > qMax(m_selRowStart, m_selRowEnd)) {
@@ -871,6 +1129,35 @@ XsheetDock::XsheetDock()
     QVBoxLayout *lay = new QVBoxLayout(root);
     lay->setContentsMargins(2, 2, 2, 2);
     lay->setSpacing(2);
+
+    // Compact OpenToonz Playback / Preview Transport Bar
+    QHBoxLayout *transport = new QHBoxLayout();
+    transport->setContentsMargins(2, 0, 2, 0);
+    transport->setSpacing(3);
+    m_prevFrameBtn = new QToolButton(root);
+    m_prevFrameBtn->setText(QStringLiteral("◀"));
+    m_prevFrameBtn->setToolTip(i18n("Previous Frame"));
+    m_playBtn = new QToolButton(root);
+    m_playBtn->setText(QStringLiteral("▶ / ⏸"));
+    m_playBtn->setToolTip(i18n("Play / Pause Animation Preview"));
+    m_nextFrameBtn = new QToolButton(root);
+    m_nextFrameBtn->setText(QStringLiteral("▶"));
+    m_nextFrameBtn->setToolTip(i18n("Next Frame"));
+    m_fpsSpin = new QSpinBox(root);
+    m_fpsSpin->setRange(1, 240);
+    m_fpsSpin->setValue(24);
+    m_fpsSpin->setSuffix(QStringLiteral(" fps"));
+    m_fpsSpin->setKeyboardTracking(false);
+    m_fpsSpin->setToolTip(i18n("Playback framerate (FPS)"));
+    m_rangeLabel = new QLabel(root);
+    m_rangeLabel->setStyleSheet(QStringLiteral("color: #9aa2b0; font-size: 10px;"));
+    transport->addWidget(m_prevFrameBtn);
+    transport->addWidget(m_playBtn);
+    transport->addWidget(m_nextFrameBtn);
+    transport->addWidget(m_fpsSpin);
+    transport->addStretch(1);
+    transport->addWidget(m_rangeLabel);
+    lay->addLayout(transport);
 
     m_scroll = new QScrollArea(root);
     m_scroll->setWidgetResizable(false);
@@ -1059,6 +1346,29 @@ XsheetDock::XsheetDock()
         undoable(kundo2_i18n("Clear Column Pose Keys"), [s, t](KUndo2Command *parent) { s->clearPoseKeys(t, parent); });
     });
 
+    connect(m_prevFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("previous_frame")) a->trigger();
+        }
+    });
+    connect(m_playBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("toggle_playback")) a->trigger();
+        }
+    });
+    connect(m_nextFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("next_frame")) a->trigger();
+        }
+    });
+    connect(m_fpsSpin, qOverload<int>(&QSpinBox::valueChanged), this, [this](int fps) {
+        if (KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP()) {
+            if (img->animationInterface() && img->animationInterface()->framerate() != fps) {
+                img->animationInterface()->setFramerate(fps);
+            }
+        }
+    });
+
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(80);
     connect(&m_refreshTimer, &QTimer::timeout, this, &XsheetDock::refreshNow);
@@ -1134,6 +1444,23 @@ void XsheetDock::scheduleRefresh()
     if (!m_refreshTimer.isActive()) m_refreshTimer.start();
 }
 
+void XsheetDock::refreshTransportBar()
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img || !img->animationInterface()) {
+        m_rangeLabel->clear();
+        return;
+    }
+    const QSignalBlocker b(m_fpsSpin);
+    m_fpsSpin->setValue(img->animationInterface()->framerate());
+    const KisTimeSpan sp = img->animationInterface()->activePlaybackRange();
+    if (sp.isValid() && !sp.isInfinite()) {
+        m_rangeLabel->setText(i18n("Range %1–%2", sp.start(), sp.end()));
+    } else {
+        m_rangeLabel->clear();
+    }
+}
+
 void XsheetDock::refreshNow()
 {
     if (KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP()) {
@@ -1143,6 +1470,7 @@ void XsheetDock::refreshNow()
             setWindowTitle(i18n("OpenToonz: Xsheet"));
         }
     }
+    refreshTransportBar();
     m_grid->rebuildColumns();
     if (m_stagePanel->isVisible()) {
         refreshStagePanel();
