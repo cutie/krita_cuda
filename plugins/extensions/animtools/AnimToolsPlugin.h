@@ -77,6 +77,8 @@ private:
     QPointer<QLabel> m_levelBannerLabel;
     QPointer<QPushButton> m_levelBackBtn;
     QPointer<QWidget> m_bannerCanvasWidget;
+    int m_lastBannerStyle {-1};
+    bool m_refreshingBanner {false};
 
     QSet<QUuid> m_lockedLayers;
     bool m_hasSavedClipRange = false;

@@ -825,18 +825,21 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
         }
     }
 
-    if (vm->nodeManager()) {
-        vm->nodeManager()->slotNonUiActivatedNode(targetToActivate);
-    }
-
     if (isolateGroup && targetToActivate != levelNode) {
         img->startIsolatedMode(targetToActivate, false, true);
     } else {
         img->startIsolatedMode(levelNode, true, false);
     }
 
-    img->animationInterface()->switchCurrentTimeAsync(st.currentDrawing);
+    // Emit sigLevelViewChanged(true) BEFORE activating targetToActivate so
+    // KisNodeFilterProxyModel reveals the Level/Sub-Xsheet in the Layers docker first!
     Q_EMIT sigLevelViewChanged(true, levelNode, st.currentDrawing);
+
+    if (vm->nodeManager()) {
+        vm->nodeManager()->slotNonUiActivatedNode(targetToActivate);
+    }
+
+    img->animationInterface()->switchCurrentTimeAsync(st.currentDrawing);
 }
 
 void KisLevelViewController::switchLevelDrawing(KisViewManager *vm, KisNodeSP levelNode, int drawingTime)

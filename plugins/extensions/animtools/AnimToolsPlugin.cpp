@@ -464,6 +464,9 @@ void AnimToolsPlugin::positionLevelViewBanner()
 
 void AnimToolsPlugin::refreshLevelViewBanner()
 {
+    if (m_refreshingBanner) return;
+    m_refreshingBanner = true;
+
     KisImageSP img = viewManager() ? KisImageSP(viewManager()->image()) : KisImageSP();
     KisCanvas2 *canvas = viewManager() ? viewManager()->canvasBase() : nullptr;
     QWidget *cw = canvas ? canvas->canvasWidget() : nullptr;
@@ -471,6 +474,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
 
     if (!img || !cw || !ctrl->isInLevelView(img)) {
         if (m_levelBanner) m_levelBanner->hide();
+        m_refreshingBanner = false;
         return;
     }
 
@@ -486,6 +490,8 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         lay->setContentsMargins(12, 6, 8, 6);
         lay->setSpacing(10);
         m_levelBannerLabel = new QLabel(m_levelBanner);
+        m_levelBannerLabel->setStyleSheet(QStringLiteral(
+            "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
         m_levelBackBtn = new QPushButton(i18n("Back to Scene (Shift+Esc)"), m_levelBanner);
         m_levelBackBtn->setCursor(Qt::PointingHandCursor);
         m_levelBackBtn->setStyleSheet(QStringLiteral(
@@ -495,26 +501,30 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         connect(m_levelBackBtn, &QPushButton::clicked, this, &AnimToolsPlugin::slotExitLevelView);
         lay->addWidget(m_levelBannerLabel);
         lay->addWidget(m_levelBackBtn);
+        m_lastBannerStyle = -1;
     } else if (m_levelBanner->parentWidget() != cw) {
         m_levelBanner->setParent(cw);
     }
 
     KisNodeSP lvl = ctrl->activeLevel(img);
     const bool isSub = lvl && KisLevelCast::isSymbolLevel(lvl.data());
+    const int styleKind = isSub ? 1 : 0;
     const int t = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
     const QString lbl = lvl ? KisLevelCast::drawingLabel(img, lvl, t) : QString();
 
-    m_levelBanner->setStyleSheet(isSub
-        ? QStringLiteral("QWidget { background: rgba(78, 40, 112, 232); border: 2px solid rgb(202, 138, 248); border-radius: 7px; }")
-        : QStringLiteral("QWidget { background: rgba(26, 78, 118, 232); border: 2px solid rgb(108, 198, 255); border-radius: 7px; }"));
-    m_levelBannerLabel->setStyleSheet(QStringLiteral(
-        "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
+    if (m_lastBannerStyle != styleKind) {
+        m_lastBannerStyle = styleKind;
+        m_levelBanner->setStyleSheet(isSub
+            ? QStringLiteral("QWidget { background: rgba(78, 40, 112, 232); border: 2px solid rgb(202, 138, 248); border-radius: 7px; }")
+            : QStringLiteral("QWidget { background: rgba(26, 78, 118, 232); border: 2px solid rgb(108, 198, 255); border-radius: 7px; }"));
+    }
     m_levelBannerLabel->setText(isSub
         ? i18n("SUB-XSHEET: %1  ·  %2", lvl ? lvl->name() : QString(), lbl)
         : i18n("LEVEL VIEW: %1  ·  %2", lvl ? lvl->name() : QString(), lbl));
 
     positionLevelViewBanner();
     m_levelBanner->show();
+    m_refreshingBanner = false;
 }
 
 #include "AnimToolsPlugin.moc"
