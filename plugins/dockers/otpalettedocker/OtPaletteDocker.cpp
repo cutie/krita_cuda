@@ -125,6 +125,7 @@ OtPaletteDock::OtPaletteDock()
     m_swatchList->setViewMode(QListView::IconMode);
     m_swatchList->setResizeMode(QListView::Adjust);
     m_swatchList->setMovement(QListView::Static);
+    m_swatchList->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_swatchList->setIconSize(QSize(44, 34));
     m_swatchList->setGridSize(QSize(64, 56));
     m_swatchList->setSpacing(2);
@@ -247,6 +248,10 @@ int OtPaletteDock::selectedStyleId() const
 {
     if (QListWidgetItem *it = m_swatchList->currentItem()) {
         return it->data(ROLE_STYLE_ID).toInt();
+    }
+    const QList<QListWidgetItem *> sel = m_swatchList->selectedItems();
+    if (!sel.isEmpty()) {
+        return sel.first()->data(ROLE_STYLE_ID).toInt();
     }
     return 0;
 }
@@ -733,14 +738,53 @@ void OtPaletteDock::onDeleteSelectedStyle()
     KisImageSP img = image();
     bool ok = false;
     KisLinkedPalette pal = currentPalette(&ok);
-    const int sid = selectedStyleId();
-    if (!img || !ok || sid <= 0) return;
+    if (!img || !ok) return;
 
-    const int idx = pal.indexOfStyle(sid);
-    if (idx < 0) return;
-    pal.styles.removeAt(idx);
-    KisLinkedPaletteManager::instance()->savePalette(img, pal);
+    QSet<int> toDelete;
+    int firstRow = -1;
+    const QList<QListWidgetItem *> sel = m_swatchList->selectedItems();
+    for (QListWidgetItem *it : sel) {
+        if (!it) continue;
+        const int r = m_swatchList->row(it);
+        if (firstRow < 0 || r < firstRow) firstRow = r;
+        const int sid = it->data(ROLE_STYLE_ID).toInt();
+        if (sid > 0) toDelete.insert(sid);
+    }
+    if (toDelete.isEmpty()) {
+        const int sid = selectedStyleId();
+        if (sid > 0) {
+            toDelete.insert(sid);
+            firstRow = m_swatchList->currentRow();
+        }
+    }
+    if (toDelete.isEmpty()) {
+        if (viewManager()) {
+            viewManager()->showFloatingMessage(i18n("Click a swatch first to delete it"), QIcon());
+        }
+        return;
+    }
+
+    for (int i = pal.styles.size() - 1; i >= 0; --i) {
+        if (toDelete.contains(pal.styles[i].id)) {
+            pal.styles.removeAt(i);
+        }
+    }
+    for (auto vit = pal.variants.begin(); vit != pal.variants.end(); ++vit) {
+        for (int sid : toDelete) vit.value().remove(sid);
+    }
+
+    auto *mgr = KisLinkedPaletteManager::instance();
+    if (mgr->activePaletteId() == pal.id && toDelete.contains(mgr->activeStyleId())) {
+        const int nextRow = qBound(0, firstRow, pal.styles.size() - 1);
+        const int nextSid = pal.styles.isEmpty() ? 0 : pal.styles[nextRow].id;
+        mgr->setActiveSwatch(pal.id, nextSid);
+    }
+    mgr->savePalette(img, pal);
     refreshSwatches();
+    if (m_swatchList->count() > 0 && firstRow >= 0) {
+        const int nextRow = qBound(0, firstRow, m_swatchList->count() - 1);
+        m_swatchList->setCurrentRow(nextRow);
+    }
 }
 
 void OtPaletteDock::onIndexExistingArt()
