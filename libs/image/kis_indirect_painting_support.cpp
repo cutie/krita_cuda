@@ -6,6 +6,7 @@
  */
 
 #include "kis_indirect_painting_support.h"
+#include "KisLinkedPalette.h"
 
 #include <QReadWriteLock>
 
@@ -210,9 +211,16 @@ void KisIndirectPaintingSupport::mergeToLayerImpl(KisPaintDeviceSP dst, KUndo2Co
         );
     }
 
+    const bool isEraser = (d->compositeOp == COMPOSITE_ERASE);
+    const QRect stampBounds = src ? src->exactBounds() : QRect();
+    KisNode *targetNode = dynamic_cast<KisNode *>(this);
     KritaUtils::addJobSequential(*jobs,
-        [this, sharedState, sharedWriteLock, cleanResources] () {
+        [this, targetNode, src, isEraser, stampBounds, sharedState, sharedWriteLock, cleanResources] () {
             Q_UNUSED(sharedWriteLock); // just a RAII holder object for the lock
+
+            if (targetNode && src && !stampBounds.isEmpty()) {
+                KisLinkedPaletteManager::instance()->stampLayerPixels(targetNode, src, stampBounds, isEraser);
+            }
 
             if (cleanResources) {
                 releaseResources();

@@ -42,6 +42,7 @@
 #include <kis_paint_device.h>
 #include <kis_paint_device_frames_interface.h>
 #include <kis_paint_layer.h>
+#include <KisLinkedPalette.h>
 #include <KisSpriteLayer.h>
 #include <kis_painter.h>
 #include <kis_psd_layer_style.h>
@@ -3180,7 +3181,19 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         if (parentCommand) {
             layerTrans = std::make_unique<KisTransaction>(KUndo2MagicString(), m_d->paintLayer->paintDevice());
         }
+        const bool trackPalette = !dirty.isEmpty() &&
+            KisLinkedPaletteManager::instance()->shouldTrackNode(m_d->paintLayer.data());
+        QVector<quint8> beforePalBytes;
+        if (trackPalette) {
+            const int ps = int(m_d->paintLayer->paintDevice()->colorSpace()->pixelSize());
+            beforePalBytes.resize(size_t(dirty.width()) * size_t(dirty.height()) * size_t(ps));
+            m_d->paintLayer->paintDevice()->readBytes(beforePalBytes.data(), dirty);
+        }
         m_d->activeMirror->flushToCpu(m_d->paintLayer->paintDevice(), dirty);
+        if (trackPalette) {
+            KisLinkedPaletteManager::instance()->stampChangedPixels(
+                m_d->paintLayer.data(), beforePalBytes, m_d->paintLayer->paintDevice(), dirty);
+        }
         // Release indirect target before layerTrans->endAndTake() (which kicks KisTileDataPooler)
         // so dropping temporaryTarget never contends with a freshly-woken pooler write lock.
         m_d->indirectMirror->releaseAllTiles();

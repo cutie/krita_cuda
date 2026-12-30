@@ -22,6 +22,7 @@
 #include <kis_action.h>
 #include <kis_action_manager.h>
 #include <kis_canvas2.h>
+#include <kis_group_layer.h>
 #include <kis_image.h>
 #include <kis_image_animation_interface.h>
 #include <kis_keyframe_channel.h>
@@ -436,11 +437,34 @@ void AnimToolsPlugin::slotToggleLevelView()
         ctrl->exitLevelView(viewManager(), true);
         return;
     }
-    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(viewManager()->activeNode().data())) {
+    KisNodeSP active = viewManager()->activeNode();
+    if (!active) return;
+
+    // 1. Exposed Level or Sub-Xsheet column: step straight into it
+    if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(active.data())) {
         if (KisNodeSP set = sp->drawingSet()) {
             const int curTime = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
             const int d = sp->drawingAt(curTime);
             ctrl->enterLevelView(viewManager(), set, qMax(0, d));
+            return;
+        }
+    }
+
+    // 2. Normal scene Group Layer: collapse it into a Sub-Xsheet and step inside it!
+    if (qobject_cast<KisGroupLayer *>(active.data()) &&
+        active != img->root() &&
+        !KisLevelCast::isLevelsRoot(active.data()) &&
+        !KisLevelCast::isInsideLevelsRoot(active.data())) {
+        const QString grpName = active->name().trimmed().isEmpty() ? i18n("Sub-Xsheet") : active->name();
+        if (KisNodeSP exposed = KisLevelCast::collapseToSubXsheet(img, {active}, grpName)) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(exposed.data())) {
+                if (KisNodeSP sub = sp->drawingSet()) {
+                    KisViewManager *vm = viewManager();
+                    QTimer::singleShot(0, this, [vm, sub]() {
+                        KisLevelViewController::instance()->enterLevelView(vm, sub, 0);
+                    });
+                }
+            }
         }
     }
 }

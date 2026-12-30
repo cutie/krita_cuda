@@ -1,0 +1,9 @@
+{
+    "Id": "OpenToonz Palette Docker",
+    "Type": "Service",
+    "X-KDE-Library": "kritaotpalettedocker",
+    "X-KDE-ServiceTypes": [
+        "Krita/Dock"
+    ],
+    "X-Krita-Version": "28"
+}

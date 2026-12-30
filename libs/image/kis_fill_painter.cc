@@ -7,6 +7,7 @@
  */
 
 #include "kis_fill_painter.h"
+#include "KisLinkedPalette.h"
 #include "KisGpuMergeHook.h"
 
 #include <stdlib.h>
@@ -306,12 +307,25 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
                 const QBitArray flags = channelFlags();
                 KoColor refRaw = refCol;                     // as KisScanlineFill compares it
                 refRaw.convertTo(sourceDevice->colorSpace());
+                const bool trackPalette = device() && device()->parentNode().isValid() &&
+                    device()->parentNode()->refCount() > 0 &&
+                    KisLinkedPaletteManager::instance()->shouldTrackNode(device()->parentNode().toStrongRef().data());
+                QVector<quint8> beforePalBytes;
+                if (trackPalette) {
+                    const int ps = int(device()->colorSpace()->pixelSize());
+                    beforePalBytes.resize(size_t(fillBoundsRect.width()) * size_t(fillBoundsRect.height()) * size_t(ps));
+                    device()->readBytes(beforePalBytes.data(), fillBoundsRect);
+                }
                 if (KisGpuMergeHook::tryFloodFill(sourceDevice.data(), nullptr, device().data(),
                                                   startPoint, fillBoundsRect,
                                                   m_threshold, 100 - m_opacitySpread, untilColor,
                                                   refRgba, fillRgba, opacityF(),
                                                   compositeOpId() == COMPOSITE_COPY, &fillExt,
                                                   &flags, refRaw.data(), m_sizemod, m_feather)) {
+                    if (trackPalette && !fillExt.isEmpty()) {
+                        KisLinkedPaletteManager::instance()->stampChangedPixels(
+                            device()->parentNode().toStrongRef().data(), beforePalBytes, device(), fillBoundsRect);
+                    }
                     if (!fillExt.isEmpty()) {
                         addDirtyRect(fillExt);
                     }
@@ -336,6 +350,12 @@ void KisFillPainter::fillColor(int startX, int startY, KisPaintDeviceSP sourceDe
         }
 
         genericFillEnd(filled);
+        if (m_fillSelection && device() && device()->parentNode().isValid() && device()->parentNode()->refCount() > 0) {
+            KisNodeSP pn = device()->parentNode().toStrongRef();
+            if (KisLinkedPaletteManager::instance()->shouldTrackNode(pn.data()) && !fillRc.isEmpty()) {
+                KisLinkedPaletteManager::instance()->stampMaskPixels(pn.data(), m_fillSelection->projection(), fillRc);
+            }
+        }
     }
 }
 

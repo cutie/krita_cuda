@@ -1,0 +1,982 @@
+/*
+ *  SPDX-FileCopyrightText: 2026 Krita contributors
+ *
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "KisLinkedPalette.h"
+
+#include <QByteArray>
+#include <QDataStream>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMutexLocker>
+#include <QStandardPaths>
+#include <QUuid>
+#include <algorithm>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include <KoColor.h>
+#include <KoColorSpace.h>
+#include <KoColorSpaceRegistry.h>
+#include <kundo2command.h>
+
+#include "KisSpriteLayer.h"
+#include "kis_annotation.h"
+#include "kis_group_layer.h"
+#include "kis_image.h"
+#include "kis_image_animation_interface.h"
+#include "kis_layer_utils.h"
+#include "kis_paint_device.h"
+#include "kis_paint_device_frames_interface.h"
+#include "kis_paint_layer.h"
+#include "kis_raster_keyframe_channel.h"
+#include "kis_time_span.h"
+#include "kis_transaction.h"
+
+namespace {
+
+QJsonObject readPalettesJson(KisImageSP image)
+{
+    if (!image) return QJsonObject();
+    KisAnnotationSP ann = image->annotation(KisLinkedPaletteManager::PALETTES_ANNOTATION);
+    if (!ann) return QJsonObject();
+    return QJsonDocument::fromJson(ann->annotation()).object();
+}
+
+void writePalettesJson(KisImageSP image, const QJsonObject &obj)
+{
+    if (!image) return;
+    image->addAnnotation(KisAnnotationSP(new KisAnnotation(
+        KisLinkedPaletteManager::PALETTES_ANNOTATION,
+        QStringLiteral("OpenToonz Linked Indexed Palettes"),
+        QJsonDocument(obj).toJson(QJsonDocument::Compact))));
+    image->setModifiedWithoutUndo();
+}
+
+QJsonObject paletteToJson(const KisLinkedPalette &p)
+{
+    QJsonObject obj;
+    obj.insert(QStringLiteral("id"), p.id);
+    obj.insert(QStringLiteral("name"), p.name);
+    obj.insert(QStringLiteral("activeVariant"), p.activeVariant);
+
+    QJsonArray stylesArr;
+    for (const KisLinkedStyle &s : p.styles) {
+        QJsonObject so;
+        so.insert(QStringLiteral("id"), s.id);
+        so.insert(QStringLiteral("name"), s.name);
+        so.insert(QStringLiteral("color"), s.color.name(QColor::HexArgb));
+        stylesArr.append(so);
+    }
+    obj.insert(QStringLiteral("styles"), stylesArr);
+
+    QJsonObject varsObj;
+    for (auto it = p.variants.constBegin(); it != p.variants.constEnd(); ++it) {
+        QJsonObject vo;
+        for (auto cit = it.value().constBegin(); cit != it.value().constEnd(); ++cit) {
+            vo.insert(QString::number(cit.key()), cit.value().name(QColor::HexArgb));
+        }
+        varsObj.insert(it.key(), vo);
+    }
+    obj.insert(QStringLiteral("variants"), varsObj);
+    return obj;
+}
+
+KisLinkedPalette paletteFromJson(const QJsonObject &obj)
+{
+    KisLinkedPalette p;
+    p.id = obj.value(QStringLiteral("id")).toString();
+    p.name = obj.value(QStringLiteral("name")).toString();
+    p.activeVariant = obj.value(QStringLiteral("activeVariant")).toString();
+
+    const QJsonArray stylesArr = obj.value(QStringLiteral("styles")).toArray();
+    for (const QJsonValue &v : stylesArr) {
+        const QJsonObject so = v.toObject();
+        KisLinkedStyle s;
+        s.id = so.value(QStringLiteral("id")).toInt();
+        s.name = so.value(QStringLiteral("name")).toString();
+        s.color = QColor(so.value(QStringLiteral("color")).toString());
+        if (s.id > 0 && s.color.isValid()) {
+            p.styles.append(s);
+        }
+    }
+
+    const QJsonObject varsObj = obj.value(QStringLiteral("variants")).toObject();
+    for (auto it = varsObj.constBegin(); it != varsObj.constEnd(); ++it) {
+        QMap<int, QColor> cmap;
+        const QJsonObject vo = it.value().toObject();
+        for (auto cit = vo.constBegin(); cit != vo.constEnd(); ++cit) {
+            QColor c(cit.value().toString());
+            if (c.isValid()) cmap.insert(cit.key().toInt(), c);
+        }
+        p.variants.insert(it.key(), cmap);
+    }
+    return p;
+}
+
+int currentLayerFrameId(KisPaintLayer *layer)
+{
+    if (!layer || !layer->paintDevice()) return 0;
+    if (KisPaintDeviceFramesInterface *fi = layer->paintDevice()->framesInterface()) {
+        const int fid = fi->currentFrameId();
+        return fid >= 0 ? fid : 0;
+    }
+    return 0;
+}
+
+QString indexAnnotationKey(const QString &layerUuid, int frameId)
+{
+    return QString::fromLatin1(KisLinkedPaletteManager::INDEX_ANNOTATION_PREFIX)
+        + layerUuid + QLatin1Char('/') + QString::number(frameId);
+}
+
+KisPaintDeviceSP createEmptyIndexDevice()
+{
+    return new KisPaintDevice(KoColorSpaceRegistry::instance()->alpha16());
+}
+
+void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
+                            KisPaintDeviceSP idxDev,
+                            const QHash<quint16, QColor> &styleColors)
+{
+    if (!pxDev || !idxDev || styleColors.isEmpty()) return;
+    const QRect rc = pxDev->exactBounds().intersected(idxDev->exactBounds());
+    if (rc.isEmpty()) return;
+
+    const KoColorSpace *cs = pxDev->colorSpace();
+    const int ps = int(cs->pixelSize());
+    const int w = rc.width();
+    const int h = rc.height();
+
+    QVector<quint8> pxBytes(size_t(w) * size_t(h) * size_t(ps));
+    QVector<quint16> idxBytes(size_t(w) * size_t(h));
+    pxDev->readBytes(pxBytes.data(), rc);
+    idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rc);
+
+    // Pre-convert each target style color into the destination colorspace (full opaque)
+    QHash<quint16, QVector<quint8>> convertedColors;
+    for (auto it = styleColors.constBegin(); it != styleColors.constEnd(); ++it) {
+        KoColor kc(it.value(), cs);
+        QVector<quint8> raw(ps);
+        std::memcpy(raw.data(), kc.data(), size_t(ps));
+        convertedColors.insert(it.key(), raw);
+    }
+
+    const bool isRgb8 = (cs->colorModelId().id() == QLatin1String("RGBA") &&
+                         cs->colorDepthId().id() == QLatin1String("U8") && ps == 4);
+
+    struct RowBand { int y0, y1; };
+    const int stripH = qMax(16, (h + 15) / 16);
+    QVector<RowBand> bands;
+    for (int y = 0; y < h; y += stripH) bands.append({y, qMin(h, y + stripH)});
+
+    auto runBand = [&](const RowBand &b) {
+        for (int y = b.y0; y < b.y1; ++y) {
+            const quint16 *idxRow = idxBytes.constData() + size_t(y) * size_t(w);
+            quint8 *pxRow = pxBytes.data() + size_t(y) * size_t(w) * size_t(ps);
+            for (int x = 0; x < w; ++x) {
+                const quint16 sid = idxRow[x];
+                if (sid == 0) continue;
+                auto cit = convertedColors.constFind(sid);
+                if (cit == convertedColors.constEnd()) continue;
+
+                quint8 *dst = pxRow + size_t(x) * size_t(ps);
+                if (isRgb8) {
+                    const quint8 alpha = dst[3];
+                    if (alpha == 0) continue;
+                    const quint8 *src = cit.value().constData();
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    // Preserve exact anti-aliased alpha!
+                    dst[3] = alpha;
+                } else {
+                    const qreal alpha = cs->opacityF(dst);
+                    if (alpha <= 0.0) continue;
+                    std::memcpy(dst, cit.value().constData(), size_t(ps));
+                    cs->setOpacity(dst, alpha, 1);
+                }
+            }
+        }
+    };
+
+    const int threads = qBound(1, int(std::thread::hardware_concurrency()), bands.size());
+    if (threads > 1 && bands.size() > 1) {
+        std::vector<std::thread> pool;
+        const int perThread = (bands.size() + threads - 1) / threads;
+        auto runSlice = [&](int from, int to) {
+            for (int k = from; k < to; ++k) runBand(bands[k]);
+        };
+        for (int t = 1; t < threads; ++t) {
+            const int from = t * perThread;
+            if (from < bands.size()) {
+                pool.emplace_back(runSlice, from, qMin(bands.size(), from + perThread));
+            }
+        }
+        runSlice(0, qMin(bands.size(), perThread));
+        for (std::thread &th : pool) th.join();
+    } else {
+        for (const RowBand &b : bands) runBand(b);
+    }
+
+    pxDev->writeBytes(pxBytes.constData(), rc);
+}
+
+} // namespace
+
+// =========================================================================
+// KisLinkedPalette
+// =========================================================================
+
+QColor KisLinkedPalette::effectiveColor(int styleId) const
+{
+    if (!activeVariant.isEmpty()) {
+        auto vit = variants.constFind(activeVariant);
+        if (vit != variants.constEnd()) {
+            auto cit = vit.value().constFind(styleId);
+            if (cit != vit.value().constEnd() && cit.value().isValid()) {
+                return cit.value();
+            }
+        }
+    }
+    for (const KisLinkedStyle &s : styles) {
+        if (s.id == styleId) return s.color;
+    }
+    return QColor();
+}
+
+void KisLinkedPalette::setEffectiveColor(int styleId, const QColor &color)
+{
+    if (!color.isValid()) return;
+    if (!activeVariant.isEmpty()) {
+        variants[activeVariant].insert(styleId, color);
+        return;
+    }
+    for (KisLinkedStyle &s : styles) {
+        if (s.id == styleId) {
+            s.color = color;
+            return;
+        }
+    }
+}
+
+int KisLinkedPalette::nextStyleId() const
+{
+    int maxId = 0;
+    for (const KisLinkedStyle &s : styles) maxId = qMax(maxId, s.id);
+    return maxId + 1;
+}
+
+int KisLinkedPalette::indexOfStyle(int styleId) const
+{
+    for (int i = 0; i < styles.size(); ++i) {
+        if (styles[i].id == styleId) return i;
+    }
+    return -1;
+}
+
+// =========================================================================
+// KisLinkedPaletteManager
+// =========================================================================
+
+KisLinkedPaletteManager *KisLinkedPaletteManager::instance()
+{
+    static KisLinkedPaletteManager s_instance;
+    return &s_instance;
+}
+
+KisLinkedPaletteManager::KisLinkedPaletteManager(QObject *parent)
+    : QObject(parent)
+{
+}
+
+QVector<KisLinkedPalette> KisLinkedPaletteManager::palettes(KisImageSP image) const
+{
+    QVector<KisLinkedPalette> out;
+    if (!image) return out;
+    const QJsonArray arr = readPalettesJson(image).value(QStringLiteral("palettes")).toArray();
+    for (const QJsonValue &v : arr) {
+        KisLinkedPalette p = paletteFromJson(v.toObject());
+        if (!p.id.isEmpty()) out.append(p);
+    }
+    return out;
+}
+
+KisLinkedPalette KisLinkedPaletteManager::paletteById(KisImageSP image, const QString &paletteId, bool *found) const
+{
+    if (found) *found = false;
+    if (!image || paletteId.isEmpty()) return KisLinkedPalette();
+    for (const KisLinkedPalette &p : palettes(image)) {
+        if (p.id == paletteId) {
+            if (found) *found = true;
+            return p;
+        }
+    }
+    return KisLinkedPalette();
+}
+
+KisLinkedPalette KisLinkedPaletteManager::createDefaultPalette(KisImageSP image, const QString &name)
+{
+    KisLinkedPalette p;
+    p.id = QUuid::createUuid().toString();
+    p.name = name.isEmpty() ? QStringLiteral("Character Palette") : name;
+    p.styles = {
+        {1, QStringLiteral("Line"),     QColor(28, 26, 34)},
+        {2, QStringLiteral("Skin"),     QColor(246, 206, 182)},
+        {3, QStringLiteral("Skin Shd"), QColor(214, 158, 134)},
+        {4, QStringLiteral("Hair"),     QColor(72, 54, 92)},
+        {5, QStringLiteral("Primary"),  QColor(92, 156, 218)},
+        {6, QStringLiteral("Accent"),   QColor(232, 102, 112)},
+        {7, QStringLiteral("White"),    QColor(248, 248, 250)},
+    };
+    if (image) {
+        savePalette(image, p);
+    }
+    return p;
+}
+
+void KisLinkedPaletteManager::savePalette(KisImageSP image, const KisLinkedPalette &palette)
+{
+    if (!image || palette.id.isEmpty()) return;
+    QJsonObject root = readPalettesJson(image);
+    QJsonArray arr = root.value(QStringLiteral("palettes")).toArray();
+    QJsonArray updated;
+    bool replaced = false;
+    for (const QJsonValue &v : arr) {
+        if (v.toObject().value(QStringLiteral("id")).toString() == palette.id) {
+            updated.append(paletteToJson(palette));
+            replaced = true;
+        } else {
+            updated.append(v);
+        }
+    }
+    if (!replaced) updated.append(paletteToJson(palette));
+    root.insert(QStringLiteral("palettes"), updated);
+    if (!root.contains(QStringLiteral("bindings"))) {
+        root.insert(QStringLiteral("bindings"), QJsonObject());
+    }
+    writePalettesJson(image, root);
+    Q_EMIT sigPalettesChanged(image.data());
+}
+
+void KisLinkedPaletteManager::removePalette(KisImageSP image, const QString &paletteId)
+{
+    if (!image || paletteId.isEmpty()) return;
+    QJsonObject root = readPalettesJson(image);
+    QJsonArray arr = root.value(QStringLiteral("palettes")).toArray();
+    QJsonArray updated;
+    for (const QJsonValue &v : arr) {
+        if (v.toObject().value(QStringLiteral("id")).toString() != paletteId) {
+            updated.append(v);
+        }
+    }
+    root.insert(QStringLiteral("palettes"), updated);
+
+    QJsonObject bindings = root.value(QStringLiteral("bindings")).toObject();
+    QJsonObject cleanedBindings;
+    for (auto it = bindings.constBegin(); it != bindings.constEnd(); ++it) {
+        if (it.value().toString() != paletteId) cleanedBindings.insert(it.key(), it.value());
+    }
+    root.insert(QStringLiteral("bindings"), cleanedBindings);
+    writePalettesJson(image, root);
+    Q_EMIT sigPalettesChanged(image.data());
+}
+
+QString KisLinkedPaletteManager::boundPaletteId(KisImageSP image, const QString &levelUuid) const
+{
+    if (!image || levelUuid.isEmpty()) return QString();
+    return readPalettesJson(image).value(QStringLiteral("bindings")).toObject().value(levelUuid).toString();
+}
+
+void KisLinkedPaletteManager::bindPaletteToLevel(KisImageSP image, const QString &levelUuid, const QString &paletteId)
+{
+    if (!image || levelUuid.isEmpty()) return;
+    QJsonObject root = readPalettesJson(image);
+    QJsonObject bindings = root.value(QStringLiteral("bindings")).toObject();
+    if (paletteId.isEmpty()) bindings.remove(levelUuid);
+    else bindings.insert(levelUuid, paletteId);
+    root.insert(QStringLiteral("bindings"), bindings);
+    writePalettesJson(image, root);
+    Q_EMIT sigPalettesChanged(image.data());
+}
+
+QString KisLinkedPaletteManager::resolvePaletteIdForNode(KisImageSP image, const KisNode *node) const
+{
+    if (!image || !node) return QString();
+    const QJsonObject bindings = readPalettesJson(image).value(QStringLiteral("bindings")).toObject();
+    if (bindings.isEmpty()) return QString();
+
+    // 1. Direct binding on node
+    const QString direct = bindings.value(node->uuid().toString()).toString();
+    if (!direct.isEmpty()) return direct;
+
+    // 2. If node is a KisSpriteLayer, check its drawingSet
+    if (const auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
+        if (KisNodeSP set = sp->drawingSet()) {
+            const QString setBind = bindings.value(set->uuid().toString()).toString();
+            if (!setBind.isEmpty()) return setBind;
+        }
+    }
+
+    // 3. Check ancestor Sub-Xsheet / group binding
+    for (KisNodeSP p = node->parent(); p; p = p->parent()) {
+        const QString pBind = bindings.value(p->uuid().toString()).toString();
+        if (!pBind.isEmpty()) return pBind;
+    }
+    return QString();
+}
+
+void KisLinkedPaletteManager::setActiveSwatch(const QString &paletteId, int styleId)
+{
+    {
+        QMutexLocker l(&m_mutex);
+        m_activePaletteId = paletteId;
+        m_activeStyleId = qMax(0, styleId);
+    }
+    Q_EMIT sigActiveSwatchChanged(paletteId, qMax(0, styleId));
+}
+
+QString KisLinkedPaletteManager::activePaletteId() const
+{
+    QMutexLocker l(&m_mutex);
+    return m_activePaletteId;
+}
+
+int KisLinkedPaletteManager::activeStyleId() const
+{
+    QMutexLocker l(&m_mutex);
+    return m_activeStyleId;
+}
+
+KisPaintDeviceSP KisLinkedPaletteManager::loadIndexDeviceIfPresent(KisImageSP image, KisNode *layer, int frameId)
+{
+    if (!image || !layer) return KisPaintDeviceSP();
+    const QString uuid = layer->uuid().toString();
+    {
+        QMutexLocker l(&m_mutex);
+        auto it = m_indexBuffers.constFind(uuid);
+        if (it != m_indexBuffers.constEnd()) {
+            auto fit = it.value().constFind(frameId);
+            if (fit != it.value().constEnd() && fit.value()) {
+                return fit.value();
+            }
+        }
+    }
+
+    // Try loading persisted index buffer from document annotation
+    const QString annKey = indexAnnotationKey(uuid, frameId);
+    KisAnnotationSP ann = image->annotation(annKey);
+    if (!ann || ann->annotation().isEmpty()) return KisPaintDeviceSP();
+
+    const QByteArray raw = qUncompress(ann->annotation());
+    if (raw.isEmpty()) return KisPaintDeviceSP();
+
+    QDataStream ds(raw);
+    qint32 x = 0, y = 0, w = 0, h = 0;
+    ds >> x >> y >> w >> h;
+    if (w <= 0 || h <= 0) return KisPaintDeviceSP();
+
+    const qint64 byteCount = qint64(w) * qint64(h) * 2;
+    QByteArray pixels(int(byteCount), Qt::Uninitialized);
+    if (ds.readRawData(pixels.data(), int(byteCount)) != int(byteCount)) return KisPaintDeviceSP();
+
+    KisPaintDeviceSP idxDev = createEmptyIndexDevice();
+    idxDev->writeBytes(reinterpret_cast<const quint8 *>(pixels.constData()), QRect(x, y, w, h));
+
+    QMutexLocker l(&m_mutex);
+    m_indexBuffers[uuid].insert(frameId, idxDev);
+    return idxDev;
+}
+
+KisPaintDeviceSP KisLinkedPaletteManager::ensureIndexDevice(KisImageSP image, KisNode *layer, int frameId)
+{
+    if (KisPaintDeviceSP existing = loadIndexDeviceIfPresent(image, layer, frameId)) {
+        return existing;
+    }
+    if (!layer) return KisPaintDeviceSP();
+    KisPaintDeviceSP idxDev = createEmptyIndexDevice();
+    QMutexLocker l(&m_mutex);
+    m_indexBuffers[layer->uuid().toString()].insert(frameId, idxDev);
+    return idxDev;
+}
+
+void KisLinkedPaletteManager::persistIndexDevice(KisImageSP image, KisNode *layer, int frameId, KisPaintDeviceSP idxDev)
+{
+    if (!image || !layer || !idxDev) return;
+    const QString annKey = indexAnnotationKey(layer->uuid().toString(), frameId);
+    const QRect rc = idxDev->exactBounds();
+    if (rc.isEmpty()) {
+        image->removeAnnotation(annKey);
+        return;
+    }
+
+    QByteArray raw;
+    {
+        QDataStream ds(&raw, QIODevice::WriteOnly);
+        ds << qint32(rc.x()) << qint32(rc.y()) << qint32(rc.width()) << qint32(rc.height());
+        const qint64 byteCount = qint64(rc.width()) * qint64(rc.height()) * 2;
+        QByteArray pixels(int(byteCount), Qt::Uninitialized);
+        idxDev->readBytes(reinterpret_cast<quint8 *>(pixels.data()), rc);
+        ds.writeRawData(pixels.constData(), int(byteCount));
+    }
+    const QByteArray compressed = qCompress(raw, 4);
+    image->addAnnotation(KisAnnotationSP(new KisAnnotation(
+        annKey, QStringLiteral("OpenToonz Style-ID index"), compressed)));
+}
+
+bool KisLinkedPaletteManager::shouldTrackNode(KisNode *node) const
+{
+    if (!node) return false;
+    int sid = 0;
+    QString palId;
+    {
+        QMutexLocker l(&m_mutex);
+        sid = m_activeStyleId;
+        palId = m_activePaletteId;
+    }
+    if (sid <= 0 || palId.isEmpty()) return false;
+    KisImageWSP imgW = node->image();
+    if (!imgW.isValid() || imgW->refCount() <= 0) return false;
+    KisImageSP img = imgW.toStrongRef();
+    if (!img) return false;
+    return resolvePaletteIdForNode(img, node) == palId;
+}
+
+void KisLinkedPaletteManager::stampChangedPixels(KisNode *node,
+                                                 const QVector<quint8> &beforeBytes,
+                                                 KisPaintDeviceSP afterDev,
+                                                 const QRect &rect)
+{
+    if (!node || !afterDev || rect.isEmpty()) return;
+    int sid = 0;
+    QString palId;
+    {
+        QMutexLocker l(&m_mutex);
+        sid = m_activeStyleId;
+        palId = m_activePaletteId;
+    }
+    if (sid <= 0 || palId.isEmpty()) return;
+
+    KisImageWSP imgW = node->image();
+    if (!imgW.isValid() || imgW->refCount() <= 0) return;
+    KisImageSP img = imgW.toStrongRef();
+    if (!img) return;
+
+    KisPaintLayer *targetLayer = qobject_cast<KisPaintLayer *>(node);
+    if (!targetLayer || qobject_cast<KisSpriteLayer *>(node)) return;
+    if (resolvePaletteIdForNode(img, targetLayer) != palId) return;
+
+    const KoColorSpace *cs = afterDev->colorSpace();
+    const int ps = int(cs->pixelSize());
+    const int w = rect.width();
+    const int h = rect.height();
+    const size_t expectedBytes = size_t(w) * size_t(h) * size_t(ps);
+    if (size_t(beforeBytes.size()) != expectedBytes) return;
+
+    QVector<quint8> afterBytes(expectedBytes);
+    afterDev->readBytes(afterBytes.data(), rect);
+
+    const int frameId = currentLayerFrameId(targetLayer);
+    KisPaintDeviceSP idxDev = ensureIndexDevice(img, targetLayer, frameId);
+    if (!idxDev) return;
+
+    QVector<quint16> idxBytes(size_t(w) * size_t(h));
+    idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rect);
+
+    const quint16 stampVal = quint16(qBound(1, sid, 65535));
+    bool any = false;
+    for (int i = 0; i < w * h; ++i) {
+        const quint8 *bPx = beforeBytes.constData() + size_t(i) * size_t(ps);
+        const quint8 *aPx = afterBytes.constData() + size_t(i) * size_t(ps);
+        if (std::memcmp(bPx, aPx, size_t(ps)) != 0) {
+            idxBytes[i] = (cs->opacityU8(aPx) > 0) ? stampVal : 0;
+            any = true;
+        }
+    }
+    if (any) {
+        idxDev->writeBytes(reinterpret_cast<const quint8 *>(idxBytes.constData()), rect);
+        persistIndexDevice(img, targetLayer, frameId, idxDev);
+    }
+}
+
+void KisLinkedPaletteManager::stampLayerPixels(KisNode *node, KisPaintDeviceSP srcOrResult, const QRect &rect, bool isEraser)
+{
+    if (!node || !srcOrResult || rect.isEmpty()) return;
+    int sid = 0;
+    QString palId;
+    {
+        QMutexLocker l(&m_mutex);
+        sid = m_activeStyleId;
+        palId = m_activePaletteId;
+    }
+    if (sid <= 0 && !isEraser) return;
+
+    KisImageWSP imgW = node->image();
+    if (!imgW.isValid() || imgW->refCount() <= 0) return;
+    KisImageSP img = imgW.toStrongRef();
+    if (!img) return;
+
+    // Resolve target paint layer (if painting on a KisSpriteLayer, stamp its underlying drawingSet!)
+    KisPaintLayer *targetLayer = nullptr;
+    int frameId = 0;
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(node)) {
+        if (sp->isSymbolGroup()) return;
+        KisNodeSP set = sp->drawingSet();
+        targetLayer = qobject_cast<KisPaintLayer *>(set.data());
+        if (!targetLayer) return;
+        const int curTime = img->animationInterface() ? img->animationInterface()->currentTime() : 0;
+        const int drawing = sp->drawingAt(curTime);
+        auto *setCh = dynamic_cast<KisRasterKeyframeChannel *>(targetLayer->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+        KisRasterKeyframeSP setKf = (setCh && drawing >= 0) ? setCh->keyframeAt<KisRasterKeyframe>(drawing) : KisRasterKeyframeSP();
+        frameId = setKf ? setKf->frameID() : currentLayerFrameId(targetLayer);
+    } else {
+        targetLayer = qobject_cast<KisPaintLayer *>(node);
+        if (!targetLayer) return;
+        frameId = currentLayerFrameId(targetLayer);
+    }
+
+    const QString boundPal = resolvePaletteIdForNode(img, targetLayer);
+    if (boundPal.isEmpty() || (!isEraser && boundPal != palId)) return;
+
+    KisPaintDeviceSP idxDev = isEraser
+        ? loadIndexDeviceIfPresent(img, targetLayer, frameId)
+        : ensureIndexDevice(img, targetLayer, frameId);
+    if (!idxDev) return;
+
+    const QRect rc = rect;
+    const KoColorSpace *cs = srcOrResult->colorSpace();
+    const int ps = int(cs->pixelSize());
+    const int w = rc.width();
+    const int h = rc.height();
+
+    QVector<quint8> srcBytes(size_t(w) * size_t(h) * size_t(ps));
+    QVector<quint16> idxBytes(size_t(w) * size_t(h));
+    srcOrResult->readBytes(srcBytes.data(), rc);
+    idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rc);
+
+    const quint16 stampVal = isEraser ? 0 : quint16(qBound(1, sid, 65535));
+    for (int i = 0; i < w * h; ++i) {
+        const quint8 op = cs->opacityU8(srcBytes.constData() + size_t(i) * size_t(ps));
+        if (op > 0) {
+            idxBytes[i] = stampVal;
+        }
+    }
+    idxDev->writeBytes(reinterpret_cast<const quint8 *>(idxBytes.constData()), rc);
+    persistIndexDevice(img, targetLayer, frameId, idxDev);
+}
+
+void KisLinkedPaletteManager::stampMaskPixels(KisNode *node, KisPaintDeviceSP mask, const QRect &rect)
+{
+    if (!node || !mask || rect.isEmpty()) return;
+    int sid = 0;
+    QString palId;
+    {
+        QMutexLocker l(&m_mutex);
+        sid = m_activeStyleId;
+        palId = m_activePaletteId;
+    }
+    if (sid <= 0 || palId.isEmpty()) return;
+
+    KisImageWSP imgW = node->image();
+    if (!imgW.isValid() || imgW->refCount() <= 0) return;
+    KisImageSP img = imgW.toStrongRef();
+    if (!img) return;
+
+    KisPaintLayer *targetLayer = qobject_cast<KisPaintLayer *>(node);
+    if (!targetLayer) return;
+    if (resolvePaletteIdForNode(img, targetLayer) != palId) return;
+
+    const int frameId = currentLayerFrameId(targetLayer);
+    KisPaintDeviceSP idxDev = ensureIndexDevice(img, targetLayer, frameId);
+    if (!idxDev) return;
+
+    const int w = rect.width();
+    const int h = rect.height();
+    QVector<quint8> maskBytes(size_t(w) * size_t(h));
+    QVector<quint16> idxBytes(size_t(w) * size_t(h));
+    mask->readBytes(maskBytes.data(), rect);
+    idxDev->readBytes(reinterpret_cast<quint8 *>(idxBytes.data()), rect);
+
+    const quint16 stampVal = quint16(qBound(1, sid, 65535));
+    for (int i = 0; i < w * h; ++i) {
+        if (maskBytes[i] > 0) idxBytes[i] = stampVal;
+    }
+    idxDev->writeBytes(reinterpret_cast<const quint8 *>(idxBytes.constData()), rect);
+    persistIndexDevice(img, targetLayer, frameId, idxDev);
+}
+
+int KisLinkedPaletteManager::indexExistingLevelFromPalette(KisImageSP image,
+                                                           KisNodeSP levelNode,
+                                                           const KisLinkedPalette &palette,
+                                                           int tolerance)
+{
+    if (!image || !levelNode || palette.styles.isEmpty()) return 0;
+
+    // Collect effective RGB for every style in the palette
+    struct RefStyle { quint16 id; int r, g, b; };
+    QVector<RefStyle> refs;
+    for (const KisLinkedStyle &s : palette.styles) {
+        const QColor c = palette.effectiveColor(s.id);
+        if (c.isValid()) refs.append({quint16(s.id), c.red(), c.green(), c.blue()});
+    }
+    if (refs.isEmpty()) return 0;
+
+    const int maxDistSq = tolerance * tolerance * 3;
+    int indexedFrames = 0;
+
+    auto indexPaintLayer = [&](KisNodeSP n) {
+        KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n.data());
+        if (!pl || qobject_cast<KisSpriteLayer *>(n.data()) || !pl->paintDevice()) return;
+
+        KisPaintDeviceSP dev = pl->paintDevice();
+        const KoColorSpace *cs = dev->colorSpace();
+        const int ps = int(cs->pixelSize());
+
+        auto indexOneDevice = [&](KisPaintDeviceSP frameDev, int frameId) {
+            const QRect rc = frameDev->exactBounds();
+            if (rc.isEmpty()) return;
+            const int w = rc.width();
+            const int h = rc.height();
+            QVector<quint8> pxBytes(size_t(w) * size_t(h) * size_t(ps));
+            frameDev->readBytes(pxBytes.data(), rc);
+
+            KisPaintDeviceSP idxDev = ensureIndexDevice(image, pl, frameId);
+            QVector<quint16> idxBytes(size_t(w) * size_t(h), 0);
+
+            for (int i = 0; i < w * h; ++i) {
+                const quint8 *px = pxBytes.constData() + size_t(i) * size_t(ps);
+                if (cs->opacityU8(px) == 0) continue;
+                QColor c;
+                cs->toQColor(px, &c);
+                quint16 bestId = 0;
+                int bestDist = maxDistSq + 1;
+                for (const RefStyle &ref : refs) {
+                    const int dr = c.red() - ref.r;
+                    const int dg = c.green() - ref.g;
+                    const int db = c.blue() - ref.b;
+                    const int dist = dr * dr + dg * dg + db * db;
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        bestId = ref.id;
+                    }
+                }
+                if (bestId > 0) idxBytes[i] = bestId;
+            }
+            idxDev->writeBytes(reinterpret_cast<const quint8 *>(idxBytes.constData()), rc);
+            persistIndexDevice(image, pl, frameId, idxDev);
+            ++indexedFrames;
+        };
+
+        if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(pl->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+            QSet<int> doneIds;
+            for (int t : ch->allKeyframeTimes()) {
+                KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
+                if (!kf || doneIds.contains(kf->frameID())) continue;
+                doneIds.insert(kf->frameID());
+                KisPaintDeviceSP tmp = new KisPaintDevice(cs);
+                dev->framesInterface()->writeFrameToDevice(kf->frameID(), tmp);
+                indexOneDevice(tmp, kf->frameID());
+            }
+        } else {
+            indexOneDevice(dev, 0);
+        }
+    };
+
+    if (qobject_cast<KisGroupLayer *>(levelNode.data())) {
+        KisLayerUtils::recursiveApplyNodes(levelNode, indexPaintLayer);
+    } else {
+        indexPaintLayer(levelNode);
+    }
+    return indexedFrames;
+}
+
+void KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
+                                                KisPaintLayer *layer,
+                                                const KisLinkedPalette &palette,
+                                                int styleIdFilter,
+                                                KUndo2Command *undoParent)
+{
+    if (!image || !layer || !layer->paintDevice()) return;
+    QHash<quint16, QColor> styleColors;
+    for (const KisLinkedStyle &s : palette.styles) {
+        if (styleIdFilter > 0 && s.id != styleIdFilter) continue;
+        const QColor c = palette.effectiveColor(s.id);
+        if (c.isValid()) styleColors.insert(quint16(s.id), c);
+    }
+    if (styleColors.isEmpty()) return;
+
+    KisPaintDeviceSP dev = layer->paintDevice();
+    bool anyChanged = false;
+
+    if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(layer->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+        if (!dev->framesInterface()) return;
+        QSet<int> doneIds;
+        for (int t : ch->allKeyframeTimes()) {
+            KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
+            if (!kf || doneIds.contains(kf->frameID())) continue;
+            doneIds.insert(kf->frameID());
+
+            const int fid = kf->frameID();
+            KisPaintDeviceSP idxDev = loadIndexDeviceIfPresent(image, layer, fid);
+            if (!idxDev || idxDev->exactBounds().isEmpty()) continue;
+
+            KisPaintDeviceSP before = new KisPaintDevice(dev->colorSpace());
+            before->setDefaultBounds(dev->defaultBounds());
+            dev->framesInterface()->writeFrameToDevice(fid, before);
+
+            KisPaintDeviceSP after = new KisPaintDevice(*before);
+            recolorDeviceWithIndex(after, idxDev, styleColors);
+            dev->framesInterface()->uploadFrame(fid, after);
+            anyChanged = true;
+
+            if (undoParent) {
+                struct RecolorFrameCmd : public KUndo2Command {
+                    KisPaintDeviceSP d;
+                    int frameId;
+                    KisPaintDeviceSP b, a;
+                    KisNodeWSP layerW;
+                    bool first {true};
+                    RecolorFrameCmd(KisPaintDeviceSP dev_, int fid_, KisPaintDeviceSP before_, KisPaintDeviceSP after_,
+                                    KisNodeWSP lw, KUndo2Command *parent)
+                        : KUndo2Command(parent), d(dev_), frameId(fid_), b(before_), a(after_), layerW(lw) {}
+                    void redo() override {
+                        if (first) { first = false; return; }
+                        if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, a);
+                        if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
+                    }
+                    void undo() override {
+                        if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, b);
+                        if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
+                    }
+                };
+                new RecolorFrameCmd(dev, fid, before, after, KisNodeWSP(layer), undoParent);
+            }
+        }
+    } else {
+        KisPaintDeviceSP idxDev = loadIndexDeviceIfPresent(image, layer, 0);
+        if (idxDev && !idxDev->exactBounds().isEmpty()) {
+            KisTransaction txn(dev);
+            recolorDeviceWithIndex(dev, idxDev, styleColors);
+            KUndo2Command *c = txn.endAndTake();
+            if (undoParent && c) {
+                struct WrapTxn : public KUndo2Command {
+                    std::unique_ptr<KUndo2Command> inner;
+                    KisNodeWSP lw;
+                    bool first {true};
+                    WrapTxn(KUndo2Command *i, KisNodeWSP l, KUndo2Command *p) : KUndo2Command(p), inner(i), lw(l) {}
+                    void redo() override {
+                        if (first) { first = false; return; }
+                        inner->redo();
+                        if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
+                    }
+                    void undo() override {
+                        inner->undo();
+                        if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
+                    }
+                };
+                new WrapTxn(c, KisNodeWSP(layer), undoParent);
+            } else {
+                delete c;
+            }
+            anyChanged = true;
+        }
+    }
+
+    if (anyChanged) {
+        layer->setDirty();
+        if (image->animationInterface()) {
+            image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), image->bounds());
+        }
+    }
+}
+
+void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
+                                                  const KisLinkedPalette &palette,
+                                                  int styleIdFilter,
+                                                  KisNodeSP specificLevel,
+                                                  KUndo2Command *undoParent)
+{
+    if (!image || palette.id.isEmpty()) return;
+
+    QSet<QString> touchedLevelUuids;
+    auto processNode = [&](KisNodeSP n) {
+        if (!n) return;
+        if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n.data())) {
+            if (qobject_cast<KisSpriteLayer *>(n.data())) return;
+            if (specificLevel || resolvePaletteIdForNode(image, pl) == palette.id) {
+                recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent);
+                touchedLevelUuids.insert(pl->uuid().toString());
+                for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
+                    touchedLevelUuids.insert(p->uuid().toString());
+                }
+            }
+        }
+    };
+
+    if (specificLevel) {
+        if (qobject_cast<KisGroupLayer *>(specificLevel.data())) {
+            KisLayerUtils::recursiveApplyNodes(specificLevel, processNode);
+        } else {
+            processNode(specificLevel);
+        }
+    } else {
+        KisLayerUtils::recursiveApplyNodes(image->root(), processNode);
+    }
+
+    // Refresh any exposed KisSpriteLayer columns referencing the recolored Level/Sub-Xsheet!
+    if (!touchedLevelUuids.isEmpty()) {
+        KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
+                    sp->resyncAll();
+                }
+            }
+        });
+    }
+}
+
+// =========================================================================
+// Studio Palettes (~/.local/share/krita/opentoonz_palettes/*.json)
+// =========================================================================
+
+QString KisLinkedPaletteManager::studioPalettesDir()
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/krita/opentoonz_palettes");
+    QDir().mkpath(dir);
+    return dir;
+}
+
+QVector<KisLinkedPalette> KisLinkedPaletteManager::loadStudioPalettes()
+{
+    QVector<KisLinkedPalette> out;
+    QDir dir(studioPalettesDir());
+    const QStringList files = dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    for (const QString &fn : files) {
+        QFile f(dir.filePath(fn));
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        KisLinkedPalette p = paletteFromJson(QJsonDocument::fromJson(f.readAll()).object());
+        if (!p.id.isEmpty()) out.append(p);
+    }
+    return out;
+}
+
+bool KisLinkedPaletteManager::saveStudioPalette(const KisLinkedPalette &palette)
+{
+    if (palette.id.isEmpty() || palette.name.isEmpty()) return false;
+    QString safeName = palette.name;
+    for (QChar &ch : safeName) {
+        if (!ch.isLetterOrNumber() && ch != QLatin1Char('_') && ch != QLatin1Char('-')) {
+            ch = QLatin1Char('_');
+        }
+    }
+    QFile f(studioPalettesDir() + QLatin1Char('/') + safeName + QStringLiteral(".json"));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(QJsonDocument(paletteToJson(palette)).toJson(QJsonDocument::Indented));
+    return true;
+}

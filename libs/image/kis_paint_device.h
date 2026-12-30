@@ -372,6 +372,7 @@ public:
 
 
 protected:
+    friend class KisFillPainter;
     friend class KisPaintDeviceTest;
     friend class DataReaderThread;
 
