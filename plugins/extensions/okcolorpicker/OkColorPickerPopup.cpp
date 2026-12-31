@@ -774,7 +774,12 @@ void OkColorPickerPopup::applyNow()
     if (m_paletteShop.active && m_paletteShop.image) {
         m_paletteShop.pendingColor = qc;
         m_paletteShop.livePalette.setEffectiveColor(m_paletteShop.styleId, qc);
-        // Fast live preview: only active frame in-place, skip setFGColor storm during drag!
+        // Never pile up recolor ticks behind an in-flight merge (keeps UI wheel 100% responsive!).
+        if (!m_paletteShop.image->isIdle(true)) {
+            m_applyPending = true;
+            if (!m_applyTimer.isActive()) m_applyTimer.start();
+            return;
+        }
         KisLinkedPaletteManager::instance()->applyPaletteRecolor(
             m_paletteShop.image, m_paletteShop.livePalette, m_paletteShop.styleId,
             KisNodeSP(), nullptr, true);

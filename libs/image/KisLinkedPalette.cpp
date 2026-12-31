@@ -1211,9 +1211,13 @@ QRect KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
     }
 
     if (!dirtyRect.isEmpty()) {
-        layer->setDirty(dirtyRect);
-        if (!currentFrameOnly && image->animationInterface()) {
-            image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
+        // During live drag, defer setDirty() to applyPaletteRecolor() so we coalesce
+        // into a single projection update instead of queueing 14+ overlapping merges!
+        if (!currentFrameOnly) {
+            layer->setDirty(dirtyRect);
+            if (image->animationInterface()) {
+                image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
+            }
         }
     }
     return dirtyRect;
@@ -1314,28 +1318,39 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     // Refresh exposed KisSpriteLayer columns referencing the recolored Level/Sub-Xsheet!
     // NEVER call sp->exactBounds() during live drag — on deeply nested Sub-Xsheets it
     // recursively walks every child's exactBounds() and burns ~840ms per tick!
-    if (!touchedLevelUuids.isEmpty() && (!currentFrameOnly || !image->isolationRootNode())) {
+    // Coalesce live-drag dirty updates: emit ONE projection update instead of 19!
+    if (currentFrameOnly) {
         QElapsedTimer tSp;
         if (prof) tSp.start();
         const QRect useDirty = totalDirtyRect.isEmpty() ? image->bounds() : totalDirtyRect;
-        KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
-            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
-                if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
-                    if (currentFrameOnly) {
-                        if (sp->visible(false)) {
-                            sp->setDirty(useDirty);
-                            ++spritesDirtied;
-                        }
-                    } else {
-                        sp->resyncAll();
+        if (image->isolationRootNode()) {
+            // Inside Level View / Sub-Xsheet: dirty the isolated root ONCE.
+            image->isolationRootNode()->setDirty(useDirty);
+            spritesDirtied = 1;
+        } else if (!touchedLevelUuids.isEmpty()) {
+            // In Scene View: dirty only visible top-level KisSpriteLayer(s) under rootLayer.
+            for (KisNodeSP c = image->rootLayer()->firstChild(); c; c = c->nextSibling()) {
+                if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(c.data())) {
+                    if (sp->visible(false) && touchedLevelUuids.contains(sp->drawingSetUuid())) {
+                        sp->setDirty(useDirty);
                         ++spritesDirtied;
                     }
                 }
             }
-        });
-        if (!currentFrameOnly) {
-            image->refreshGraphAsync();
         }
+        if (prof) spriteTotalMs = tSp.nsecsElapsed() * 1e-6;
+    } else if (!touchedLevelUuids.isEmpty()) {
+        QElapsedTimer tSp;
+        if (prof) tSp.start();
+        KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
+                    sp->resyncAll();
+                    ++spritesDirtied;
+                }
+            }
+        });
+        image->refreshGraphAsync();
         if (prof) spriteTotalMs = tSp.nsecsElapsed() * 1e-6;
     }
 
