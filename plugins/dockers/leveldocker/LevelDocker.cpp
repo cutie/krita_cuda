@@ -717,11 +717,7 @@ void LevelDock::onCastItemDoubleClicked(QListWidgetItem *item)
     if (!item) return;
     m_selectedLevelUuid = item->data(ROLE_UUID).toString();
     refreshStrip();
-    KisNodeSP lvl = selectedLevel();
-    if (lvl && viewManager()) {
-        const QList<int> drws = KisLevelCast::levelDrawings(lvl);
-        KisLevelViewController::instance()->enterLevelView(viewManager(), lvl, drws.isEmpty() ? 0 : drws.first());
-    }
+    onExposeSelectedLevel();
 }
 
 void LevelDock::onStripItemClicked(QListWidgetItem *item)
@@ -865,7 +861,12 @@ void LevelDock::onCastContextMenu(const QPoint &pos)
         m_selectedLevelUuid = it->data(ROLE_UUID).toString();
         KisNodeSP lvl = selectedLevel();
         if (lvl) {
-            menu.addAction(i18n("Edit in Level View"), [this, it]() { onCastItemDoubleClicked(it); });
+            menu.addAction(i18n("Edit in Level View"), [this, lvl]() {
+                if (viewManager()) {
+                    const QList<int> drws = KisLevelCast::levelDrawings(lvl);
+                    KisLevelViewController::instance()->enterLevelView(viewManager(), lvl, drws.isEmpty() ? 0 : drws.first());
+                }
+            });
             menu.addAction(i18n("Expose in Xsheet / Timeline"), this, &LevelDock::onExposeSelectedLevel);
             menu.addSeparator();
             menu.addAction(i18n("Rename Level..."), [this, lvl]() mutable {
