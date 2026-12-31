@@ -1151,8 +1151,9 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
     glActiveTexture(GL_TEXTURE0);
     d->onionSkinShader->setUniformValue(d->onionTexLoc, 0);
 
-    auto drawGhost = [&](Private::OnionTexEntry *e, const QColor &tint, float tf, float op, const QTransform &stXf) {
-        if (!e || !e->tex || e->bounds.isEmpty() || op <= 0.001f) return;
+    auto drawGhost = [&](const QSharedPointer<QOpenGLTexture> &tex, const QRect &bounds,
+                         const QColor &tint, float tf, float op, const QTransform &stXf) {
+        if (!tex || bounds.isEmpty() || op <= 0.001f) return;
         const QTransform combined = stXf.isIdentity() ? imgToWidget : (stXf * imgToWidget);
         QMatrix4x4 modelMatrix(combined);
         modelMatrix.optimize();
@@ -1162,7 +1163,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         d->onionSkinShader->setUniformValue(d->onionTintFactorLoc, tf);
         d->onionSkinShader->setUniformValue(d->onionOpacityLoc, op);
 
-        const QRectF modelRect(e->bounds);
+        const QRectF modelRect(bounds);
         if (KisOpenGL::supportsVAO()) {
             KisPaintingTweaks::rectToVertices(d->vertices, modelRect);
             QOpenGLBuffer *vertexBuf = d->checkersVertexBuffer.getNextBuffer();
@@ -1184,9 +1185,9 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
             d->onionSkinShader->enableAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE);
             d->onionSkinShader->setAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE, d->texCoords);
         }
-        e->tex->bind();
+        tex->bind();
         glDrawArrays(GL_TRIANGLES, 0, 6);
-        e->tex->release();
+        tex->release();
     };
 
     for (KisPaintLayer *pl : onionLayers) {
@@ -1240,16 +1241,21 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         if (stEnabled && flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
             if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::PrevGhost) {
                 tBack = nextKeyTime(ch, tBack, true);
-                drawGhost(resolveGhost(tBack), bckColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(0));
+                if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
+                    drawGhost(e->tex, e->bounds, bckColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(0));
+                }
             } else {
                 tFwd = nextKeyTime(ch, tFwd, false);
-                drawGhost(resolveGhost(tFwd), fwdColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(1));
+                if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
+                    drawGhost(e->tex, e->bounds, fwdColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(1));
+                }
             }
             continue;
         }
 
-        // Draw furthest skins first so nearest ghosts sit on top
-        struct GhostDraw { Private::OnionTexEntry *e; QColor tint; float tf; float op; QTransform xf; };
+        // Draw furthest skins first so nearest ghosts sit on top.
+        // Snapshot tex + bounds by value so subsequent onionTexCache.append() reallocations cannot dangle.
+        struct GhostDraw { QSharedPointer<QOpenGLTexture> tex; QRect bounds; QColor tint; float tf; float op; QTransform xf; };
         QVector<GhostDraw> draws;
         for (int offset = 1; offset <= numSkins; ++offset) {
             if (tBack >= 0) {
@@ -1257,8 +1263,10 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                 if (tBack >= 0) {
                     const float op = float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
-                        const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform();
-                        draws.append({resolveGhost(tBack), bckColor, tintFactor, op, xf});
+                        if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
+                            const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform();
+                            draws.append({e->tex, e->bounds, bckColor, tintFactor, op, xf});
+                        }
                     }
                 }
             }
@@ -1267,15 +1275,17 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                 if (tFwd >= 0) {
                     const float op = float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
-                        const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform();
-                        draws.append({resolveGhost(tFwd), fwdColor, tintFactor, op, xf});
+                        if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
+                            const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform();
+                            draws.append({e->tex, e->bounds, fwdColor, tintFactor, op, xf});
+                        }
                     }
                 }
             }
         }
         for (int i = draws.size() - 1; i >= 0; --i) {
             const auto &g = draws[i];
-            drawGhost(g.e, g.tint, g.tf, g.op, g.xf);
+            drawGhost(g.tex, g.bounds, g.tint, g.tf, g.op, g.xf);
         }
     }
 
