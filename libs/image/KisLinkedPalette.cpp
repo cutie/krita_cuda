@@ -182,21 +182,23 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
 
         struct Run { int y, x0, x1; };
         struct SpanCacheEntry {
-            const KisPaintDevice *idxPtr {nullptr};
             int idxSeq {-1};
             quint16 encoded {0};
             QRect bounds;
             std::vector<Run> runs;
         };
-        thread_local SpanCacheEntry s_spanCache;
+        // Per-device cache! Previously a single slot thrashed across all 14+ layers
+        // on every drag tick, causing ~460ms/tick of full idxDev->readBytes() rescans!
+        thread_local QHash<const KisPaintDevice *, SpanCacheEntry> s_spanCacheMap;
+        if (s_spanCacheMap.size() > 128) s_spanCacheMap.clear();
+        SpanCacheEntry &cache = s_spanCacheMap[idxDev.data()];
 
         const int curSeq = idxDev->sequenceNumber();
-        if (s_spanCache.idxPtr != idxDev.data() || s_spanCache.idxSeq != curSeq || s_spanCache.encoded != targetEncoded) {
-            s_spanCache.idxPtr = idxDev.data();
-            s_spanCache.idxSeq = curSeq;
-            s_spanCache.encoded = targetEncoded;
-            s_spanCache.runs.clear();
-            s_spanCache.bounds = QRect();
+        if (cache.idxSeq != curSeq || cache.encoded != targetEncoded) {
+            cache.idxSeq = curSeq;
+            cache.encoded = targetEncoded;
+            cache.runs.clear();
+            cache.bounds = QRect();
 
             const QRect idxRc = idxDev->exactBounds();
             if (!idxRc.isEmpty()) {
@@ -220,7 +222,7 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
                         const int runStart = lx;
                         ++lx;
                         while (lx < iw && row[lx] == targetEncoded) ++lx;
-                        s_spanCache.runs.push_back({gy, idxRc.x() + runStart, idxRc.x() + lx - 1});
+                        cache.runs.push_back({gy, idxRc.x() + runStart, idxRc.x() + lx - 1});
                         if (runStart < minX) minX = runStart;
                         if (lx - 1 > maxX) maxX = lx - 1;
                         if (ly < minY) minY = ly;
@@ -228,17 +230,17 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
                     }
                 }
                 if (maxX >= 0) {
-                    s_spanCache.bounds = QRect(idxRc.x() + minX, idxRc.y() + minY, maxX - minX + 1, maxY - minY + 1);
+                    cache.bounds = QRect(idxRc.x() + minX, idxRc.y() + minY, maxX - minX + 1, maxY - minY + 1);
                 }
             }
         }
 
-        if (s_spanCache.runs.empty()) return;
-        if (outTouchedRect) *outTouchedRect = s_spanCache.bounds;
+        if (cache.runs.empty()) return;
+        if (outTouchedRect) *outTouchedRect = cache.bounds;
 
         // Write ONLY the matching horizontal spans straight into Krita's live tiles!
         KisRandomAccessorSP acc = pxDev->createRandomAccessorNG();
-        for (const Run &run : s_spanCache.runs) {
+        for (const Run &run : cache.runs) {
             int x = run.x0;
             while (x <= run.x1) {
                 acc->moveTo(x, run.y);
