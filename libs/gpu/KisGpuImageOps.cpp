@@ -1064,7 +1064,13 @@ bool KisGpuImageOps::applyColorFilter(KisPaintDeviceSP device,
 
     const KisGpuPixelFormat fmt = kisGpuFormatFromColorSpace(device->colorSpace());
     const int cudaFmt = toCudaFmt(fmt);
-    if (cudaFmt < 0 || cudaFmt == KisCuda::FmtAlpha8Op) return false;
+    if (cudaFmt < 0) return false;
+    if (cudaFmt == KisCuda::FmtAlpha8Op &&
+        filterId != QLatin1String("invert") &&
+        filterId != QLatin1String("threshold") &&
+        filterId != QLatin1String("posterize")) {
+        return false;
+    }
 
     // 1D Per-Channel LUT path for Levels (per-channel mode) and Color Adjustment Curves (perchannel)
     if ((filterId == QLatin1String("levels") || filterId == QLatin1String("perchannel")) && config) {

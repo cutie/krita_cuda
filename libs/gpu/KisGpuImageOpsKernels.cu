@@ -2179,6 +2179,24 @@ void launchPackFromPremulFloat4(const float4 *d_srcPremul,
     }
 }
 
+__global__ void alpha8ColorFilterKernel(uint8_t *__restrict__ pixels,
+                                        int count,
+                                        GpuColorFilterParams p)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float v = float(pixels[i]) * (1.0f / 255.0f);
+    if (p.op == ColorFilterInvert) {
+        v = 1.0f - v;
+    } else if (p.op == ColorFilterThreshold) {
+        v = (v >= p.p0) ? 1.0f : 0.0f;
+    } else if (p.op == ColorFilterPosterize) {
+        const float steps = fmaxf(2.0f, p.p0);
+        v = floorf(v * (steps - 1.0f) + 0.5f) / (steps - 1.0f);
+    }
+    pixels[i] = static_cast<uint8_t>(__float2uint_rn(clamp01f(v) * 255.0f));
+}
+
 void launchColorFilter(uint8_t *d_pixels,
                        int count,
                        const GpuColorFilterParams &params,
@@ -2188,10 +2206,11 @@ void launchColorFilter(uint8_t *d_pixels,
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     switch (params.colorFmt) {
-    case FmtBGRA8:   colorFilterKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
-    case FmtBGRA16:  colorFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
-    case FmtRGBA16F: colorFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
-    case FmtRGBA32F: colorFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtBGRA8:    colorFilterKernel<FmtBGRA8><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtBGRA16:   colorFilterKernel<FmtBGRA16><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtRGBA16F:  colorFilterKernel<FmtRGBA16F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtRGBA32F:  colorFilterKernel<FmtRGBA32F><<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
+    case FmtAlpha8Op: alpha8ColorFilterKernel<<<blocks, threads, 0, stream>>>(d_pixels, count, params); break;
     default: break;
     }
 }

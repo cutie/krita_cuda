@@ -467,7 +467,7 @@ KRITAGPU_EXPORT bool kritaGmicCudaErodeDilateRect2D(float *data,
     const bool doX = (sx > 1 && width > 1);
     const bool doY = (sy > 1 && height > 1);
     if (!doX && !doY) return true;
-    if ((doX && sx > 129) || (doY && sy > 129)) return false;
+    if ((doX && sx > 513) || (doY && sy > 513)) return false;
 
     const size_t planeSz = size_t(width) * size_t(height);
     const size_t total = planeSz * size_t(spectrum);
@@ -1181,7 +1181,7 @@ KRITAGPU_EXPORT bool kritaGmicCudaResize2D(const float *src,
     if (!src || !dst || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || spectrum <= 0) {
         return false;
     }
-    if (interpolation < 1 || interpolation > 3) return false;
+    if ((interpolation < 1 || interpolation > 3) && interpolation != 5) return false;
     if (srcW == dstW && srcH == dstH) return false;
 
     const size_t srcTotal = size_t(srcW) * size_t(srcH) * size_t(spectrum);

@@ -1799,6 +1799,29 @@ __global__ void resizeAxisYKernel(const float *__restrict__ src, int w, int srcH
                 c = size_t(dstH);
             }
         }
+    } else if (mode == 5 && srcH > 1) {
+        // Catmull-Rom cubic interpolation matching CImg::cubic_atY with clamped boundaries
+        const double fy = (!bc && dstH > 1)
+                              ? (double(srcH - 1) / double(dstH - 1))
+                              : (double(srcH) / double(dstH));
+        auto sampleClamped = [&](int iy) -> double {
+            if (iy < 0) iy = 0;
+            if (iy >= srcH) iy = srcH - 1;
+            return double(inCol[size_t(iy) * stride]);
+        };
+        for (int y = 0; y < dstH; ++y) {
+            const double sy = double(y) * fy;
+            const int i1 = int(floor(sy));
+            const double t = sy - double(i1);
+            const double p0 = sampleClamped(i1 - 1);
+            const double p1 = sampleClamped(i1);
+            const double p2 = sampleClamped(i1 + 1);
+            const double p3 = sampleClamped(i1 + 2);
+            const double v = p1 + 0.5 * t * ((p2 - p0)
+                               + t * ((2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3)
+                               + t * (3.0 * (p1 - p2) + p3 - p0)));
+            outCol[size_t(y) * stride] = float(v);
+        }
     } else if (mode == 3 && dstH > srcH && srcH > 1) {
         const double fy = (!bc && dstH > srcH)
                               ? (double(srcH - 1) / double(dstH - 1))
