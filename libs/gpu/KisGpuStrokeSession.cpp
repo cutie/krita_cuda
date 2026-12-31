@@ -2335,10 +2335,6 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
                     // by (layer, projSeq, stylePtr, bounds) so subsequent strokes pay 0.00ms!
                     if (imgRes) {
                         const KisPaintDeviceSP srcProj = layer->projection();
-                        const QRect styleBounds = sp->changeRect(srcProj ? srcProj->exactBounds() : QRect(),
-                                                                 KisNode::N_FILTHY) & image->bounds();
-                        if (styleBounds.isEmpty()) return nullptr;
-
                         struct CachedStyledLayer {
                             int projSeq {-1};
                             const void *stylePtr {nullptr};
@@ -2351,9 +2347,13 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
                         auto it = s_styledCache.find(layer);
                         KisPaintDeviceSP flatDev;
                         if (it != s_styledCache.end() && it->projSeq == projSeq &&
-                            it->stylePtr == stylePtr && it->bounds == styleBounds && it->flatDev) {
+                            it->stylePtr == stylePtr && it->flatDev) {
+                            // Fast cache hit: ZERO exactBounds() / changeRect() scans!
                             flatDev = it->flatDev;
                         } else {
+                            const QRect styleBounds = sp->changeRect(srcProj ? srcProj->exactBounds() : QRect(),
+                                                                     KisNode::N_FILTHY) & image->bounds();
+                            if (styleBounds.isEmpty()) return nullptr;
                             flatDev = new KisPaintDevice(image->colorSpace());
                             KisPainter spPainter(flatDev);
                             sp->apply(&spPainter, styleBounds);
