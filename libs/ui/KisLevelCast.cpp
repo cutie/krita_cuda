@@ -17,6 +17,7 @@
 #include <klocalizedstring.h>
 #include <kundo2command.h>
 
+#include <KisGpuMergeHook.h>
 #include <KisSpriteLayer.h>
 #include <KisViewManager.h>
 #include <commands/kis_image_layer_add_command.h>
@@ -835,6 +836,8 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
         }
     }
 
+    KisGpuMergeHook::flushImageBarrier(img.data(), true);
+
     if (isolateGroup && targetToActivate != levelNode) {
         img->startIsolatedMode(targetToActivate, false, true);
     } else {
@@ -863,6 +866,27 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
     KisImageSP img = vm->image();
     auto it = m_states.find(img.data());
     if (it == m_states.end() || !it->active) return;
+
+    QSet<QString> exitedUuids;
+    if (KisNodeSP exitedLvl = (it->levelNode.isValid() && it->levelNode->refCount() > 0)
+            ? it->levelNode.toStrongRef() : KisNodeSP()) {
+        for (KisNodeSP n = exitedLvl; n; n = n->parent()) {
+            if (KisLevelCast::isLevelsRoot(n.data()) || n == img->root()) break;
+            exitedUuids.insert(n->uuid().toString());
+        }
+    }
+    auto resyncExitedSprites = [&img, &exitedUuids]() {
+        if (exitedUuids.isEmpty() || !img->root()) return;
+        KisLayerUtils::recursiveApplyNodes(img->root(), [&exitedUuids](KisNodeSP n) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
+                if (exitedUuids.contains(sp->drawingSetUuid())) {
+                    sp->resyncAll();
+                }
+            }
+        });
+    };
+
+    KisGpuMergeHook::flushImageBarrier(img.data(), true);
 
     // Pop nested Sub-Xsheet / Level parent stack first (step out one level at a time!)
     while (!it->parentStack.isEmpty()) {
@@ -896,6 +920,8 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
             img->startIsolatedMode(parentLvl, true, false);
         }
 
+        resyncExitedSprites();
+
         Q_EMIT sigLevelViewChanged(true, parentLvl, it->currentDrawing);
         if (vm->nodeManager()) {
             vm->nodeManager()->slotNonUiActivatedNode(targetToActivate);
@@ -915,6 +941,7 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
     if (img->isolationRootNode()) {
         img->stopIsolatedMode();
     }
+    resyncExitedSprites();
     // Emit sigLevelViewChanged(false) BEFORE activating restoreNode so
     // KisNodeFilterProxyModel restores the full scene tree first!
     Q_EMIT sigLevelViewChanged(false, KisNodeSP(), -1);
