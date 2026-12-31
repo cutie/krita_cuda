@@ -148,6 +148,7 @@ public:
         int lastSpriteRev{-1};
     };
     QHash<const void *, OnionLayerState> onionLayerStates;
+    bool hadOnionSkinsLastFrame{false};
 
     // Stores data for drawing tool outlines
     QOpenGLVertexArrayObject outlineVAO;
@@ -1075,6 +1076,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
     };
     const int rootTime = img->animationInterface()->currentUITime();
     collect(scopeRoot.data(), rootTime, QTransform());
+    d->hadOnionSkinsLastFrame = !onionTargets.isEmpty();
     if (onionTargets.isEmpty()) {
         return;
     }
@@ -1713,7 +1715,8 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
 
     QRect alignedUpdateRect = updateRect;
 
-    if (!updateRect.isEmpty()) {
+    const bool useScissor = !updateRect.isEmpty() && !d->hadOnionSkinsLastFrame;
+    if (useScissor) {
         const QRect deviceUpdateRect = widgetToSurface(updateRect).toAlignedRect();
         alignedUpdateRect = surfaceToWidget(deviceUpdateRect).toAlignedRect();
 
@@ -1731,7 +1734,7 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
         drawGrid(alignedUpdateRect);
     }
 
-    if (!updateRect.isEmpty()) {
+    if (useScissor) {
         glDisable(GL_SCISSOR_TEST);
     }
 
