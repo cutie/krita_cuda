@@ -28,7 +28,9 @@
 
 #include <KoDockFactoryBase.h>
 #include <KoDockRegistry.h>
+#include <kconfiggroup.h>
 #include <klocalizedstring.h>
+#include <ksharedconfig.h>
 #include <kpluginfactory.h>
 #include <kundo2command.h>
 
@@ -1708,6 +1710,18 @@ XsheetDock::XsheetDock()
     QToolButton *step4Btn = makeChip(QStringLiteral("4s"), i18n("Retime selected span (or active column) on 4s"));
     QToolButton *revSpanBtn = makeChip(i18n("Rev"), i18n("Reverse selected span (or active column)"));
     QToolButton *onionBtn = makeChip(i18n("Onion"), i18n("Toggle onion skins on active layer"));
+    auto *stepModeCombo = new QComboBox(root);
+    stepModeCombo->addItems({i18n("Normal"), i18n("Block"), i18n("Single"), i18n("Key")});
+    stepModeCombo->setToolTip(i18n("Frame-stepping mode for Space-hold scrub & A/D keys (replaces legacy gumdrops_anim ruler)"));
+    {
+        KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
+        const int curMode = std::clamp(grp.readEntry(QStringLiteral("gumdrops_anim_default_mode"), 0), 0, 3);
+        stepModeCombo->setCurrentIndex(curMode);
+    }
+    connect(stepModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [](int idx) {
+        KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
+        grp.writeEntry(QStringLiteral("gumdrops_anim_default_mode"), QString::number(std::clamp(idx, 0, 3)));
+    });
     chipBar->addWidget(addFrameBtn);
     chipBar->addWidget(dupFrameBtn);
     chipBar->addSpacing(4);
@@ -1716,6 +1730,8 @@ XsheetDock::XsheetDock()
     chipBar->addWidget(step3Btn);
     chipBar->addWidget(step4Btn);
     chipBar->addWidget(revSpanBtn);
+    chipBar->addSpacing(4);
+    chipBar->addWidget(stepModeCombo);
     chipBar->addStretch(1);
     chipBar->addWidget(onionBtn);
     lay->addLayout(chipBar);

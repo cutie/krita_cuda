@@ -118,7 +118,8 @@ QString AnimScrubber::scrubModeName() const
 
 void AnimScrubber::cycleScrubMode(int delta)
 {
-    const int next = (int(m_mode) + delta + 4) % 4;
+    const int cur = std::clamp(readAnimSetting(QStringLiteral("default_mode"), QStringLiteral("0")).toInt(), 0, 3);
+    const int next = (cur + delta + 4) % 4;
     m_mode = static_cast<AnimScrubMode>(next);
     writeAnimSetting(QStringLiteral("default_mode"), QString::number(next));
     Q_EMIT scrubModeChanged(m_mode);
@@ -225,6 +226,9 @@ void AnimScrubber::seekToFrame(int frame)
 void AnimScrubber::stepFrame(int delta)
 {
     if (!m_vm || !m_vm->image() || !m_vm->image()->animationInterface() || delta == 0) return;
+    // Always stay synced with Xsheet Docker's stepping-mode selector
+    m_mode = static_cast<AnimScrubMode>(
+        std::clamp(readAnimSetting(QStringLiteral("default_mode"), QStringLiteral("0")).toInt(), 0, 3));
     KisImageAnimationInterface *anim = m_vm->image()->animationInterface();
     const int cur = anim->currentUITime();
     int start = 0, end = 0;

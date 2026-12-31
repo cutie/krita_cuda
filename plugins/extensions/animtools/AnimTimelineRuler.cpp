@@ -90,7 +90,7 @@ AnimTimelineRuler::AnimTimelineRuler(KisViewManager *vm, AnimScrubber *scrubber,
     setCursor(Qt::ArrowCursor);
 
     KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
-    m_enabled = (grp.readEntry(QStringLiteral("gumdrops_anim_timeline_ruler_enabled"), QStringLiteral("1")) == QLatin1String("1"));
+    m_enabled = (grp.readEntry(QStringLiteral("gumdrops_anim_timeline_ruler_enabled"), QStringLiteral("0")) == QLatin1String("1"));
     const int w = std::clamp(grp.readEntry(QStringLiteral("gumdrops_anim_ruler_width"), 700), 420, 1400);
     const int h = std::clamp(grp.readEntry(QStringLiteral("gumdrops_anim_ruler_height"), 100), 84, 240);
     resize(w, h);
