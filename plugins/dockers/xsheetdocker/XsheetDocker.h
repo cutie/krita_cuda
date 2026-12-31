@@ -23,6 +23,7 @@
 
 class KisViewManager;
 class KisSpriteLayer;
+class KisTimeSpan;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
@@ -48,6 +49,8 @@ public:
     void rebuildColumns();
     void updateGeometrySize();
     void clearThumbnailCache();
+    void invalidateGridCache();
+    void updatePlayhead();
 
     static constexpr int GUTTER_W = 54;
     static constexpr int HEADER_H = 88;
@@ -75,7 +78,12 @@ private:
     int rowAtY(int y) const;
     int colAtX(int x) const;
     QRect cellRect(int row, int col) const;
+    QRect rowRect(int row) const;
     QRect extenderHandleRect() const;
+    void renderStaticGrid(QPainter &p, const QRect &clip, KisImageSP img, int rows, const KisTimeSpan &clipSpan);
+    void renderPlayheadRow(QPainter &p, int row, const QRect &clip);
+    void renderHeader(QPainter &p, const QRect &clip, int curTime);
+    QString cachedDrawingLabel(KisImageSP img, KisNodeSP set, int drawingId) const;
 
     void selectCell(int row, int col, bool extendRange);
     void beginInlineEdit(int row, int col);
@@ -103,6 +111,15 @@ private:
     // Cached column header thumbnails & debounced cell hover preview popup
     QHash<QString, QPair<quint64, QPixmap>> m_headerThumbCache;
     QHash<QString, QPixmap> m_hoverThumbCache;
+    mutable QHash<QString, QList<int>> m_levelDrawingsCache;
+    mutable QHash<QString, QString> m_drawingLabelCache;
+
+    // Static backing pixmap cache for zero-cost playhead movement during playback
+    QPixmap m_gridCache;
+    QRect m_gridCacheRect;
+    qreal m_gridCacheDpr {1.0};
+    bool m_gridCacheDirty {true};
+    int m_lastPlayheadRow {-1};
     QPointer<QLabel> m_hoverPopup;
     QTimer m_hoverTimer;
     int m_pendingHoverRow {-1};

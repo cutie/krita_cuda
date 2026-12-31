@@ -176,6 +176,49 @@ void XsheetGridWidget::clearThumbnailCache()
 {
     m_headerThumbCache.clear();
     m_hoverThumbCache.clear();
+    m_levelDrawingsCache.clear();
+    m_drawingLabelCache.clear();
+    invalidateGridCache();
+}
+
+void XsheetGridWidget::invalidateGridCache()
+{
+    m_gridCacheDirty = true;
+}
+
+QRect XsheetGridWidget::rowRect(int row) const
+{
+    if (row < 0) return QRect();
+    return QRect(0, HEADER_H + row * ROW_H, width(), ROW_H);
+}
+
+void XsheetGridWidget::updatePlayhead()
+{
+    const int cur = activeDisplayTime(m_canvas);
+    if (cur == m_lastPlayheadRow) return;
+    const int oldRow = m_lastPlayheadRow;
+    m_lastPlayheadRow = cur;
+    if (oldRow >= 0) update(rowRect(oldRow));
+    if (cur >= 0) update(rowRect(cur));
+}
+
+QString XsheetGridWidget::cachedDrawingLabel(KisImageSP img, KisNodeSP set, int drawingId) const
+{
+    if (!set) return QString::number(drawingId + 1);
+    const QString setUuid = set->uuid().toString();
+    const QString key = setUuid + QLatin1Char(':') + QString::number(drawingId);
+    auto it = m_drawingLabelCache.constFind(key);
+    if (it != m_drawingLabelCache.constEnd()) {
+        return it.value();
+    }
+    auto dit = m_levelDrawingsCache.constFind(setUuid);
+    if (dit == m_levelDrawingsCache.constEnd()) {
+        dit = m_levelDrawingsCache.insert(setUuid, KisLevelCast::levelDrawings(set));
+    }
+    const int ord = dit.value().indexOf(drawingId);
+    const QString lbl = KisLevelCast::drawingLabel(img, set, drawingId, ord);
+    m_drawingLabelCache.insert(key, lbl);
+    return lbl;
 }
 
 QPixmap XsheetGridWidget::columnHeaderThumb(KisNodeSP node, int curTime)
@@ -395,6 +438,9 @@ void XsheetGridWidget::rebuildColumns()
         if (*it < 0 || *it >= m_columns.size()) it = m_selCols.erase(it);
         else ++it;
     }
+    m_levelDrawingsCache.clear();
+    m_drawingLabelCache.clear();
+    invalidateGridCache();
     updateGeometrySize();
     update();
 }
@@ -451,18 +497,12 @@ QRect XsheetGridWidget::extenderHandleRect() const
     return QRect(r.right() - 16, r.bottom() - 5, 16, 10);
 }
 
-void XsheetGridWidget::paintEvent(QPaintEvent *event)
+void XsheetGridWidget::renderStaticGrid(QPainter &p, const QRect &clip, KisImageSP img, int rows, const KisTimeSpan &clipSpan)
 {
-    QPainter p(this);
-    const QRect clip = event->rect();
     p.fillRect(clip, QColor(36, 38, 42));
 
-    KisImageSP img = image();
-    const int curTime = activeDisplayTime(m_canvas);
-    const int rows = totalRows();
     const int rStart = qMax(0, (clip.top() - HEADER_H) / ROW_H - 1);
     const int rEnd = qMin(rows - 1, (clip.bottom() - HEADER_H) / ROW_H + 1);
-    const KisTimeSpan clipSpan = img ? img->animationInterface()->activePlaybackRange() : KisTimeSpan();
 
     // 1. Draw Columns (Cells)
     for (int col = 0; col < m_columns.size(); ++col) {
@@ -490,10 +530,7 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
                 } else if (d >= 0) {
                     hasExposure = true;
                     if (isKeyStart || r == 0) {
-                        KisNodeSP set = sp->drawingSet();
-                        const QList<int> allD = set ? KisLevelCast::levelDrawings(set) : QList<int>();
-                        const int ord = allD.indexOf(d);
-                        label = set ? KisLevelCast::drawingLabel(img, set, d, ord) : QString::number(d + 1);
+                        label = cachedDrawingLabel(img, sp->drawingSet(), d);
                     }
                 }
             } else if (rch) {
@@ -515,11 +552,6 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
                 p.fillRect(cr, QColor(42, 44, 48));
             } else {
                 p.fillRect(cr, (r % 2 == 0) ? QColor(34, 36, 40) : QColor(38, 40, 44));
-            }
-
-            // Current playhead row tint
-            if (r == curTime) {
-                p.fillRect(cr, QColor(220, 165, 55, 55));
             }
 
             // Selection highlight
@@ -607,10 +639,7 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
     for (int r = rStart; r <= rEnd; ++r) {
         const QRect gr(0, HEADER_H + r * ROW_H, GUTTER_W, ROW_H);
         const bool inRange = clipSpan.isValid() && clipSpan.contains(r);
-        QColor bg = (r == curTime) ? QColor(205, 140, 35)
-                  : inRange        ? QColor(52, 56, 64)
-                                   : QColor(34, 36, 40);
-        p.fillRect(gr, bg);
+        p.fillRect(gr, inRange ? QColor(52, 56, 64) : QColor(34, 36, 40));
         if (hasRange && r >= pr0 && r <= pr1) {
             p.fillRect(QRect(2, gr.top(), 8, ROW_H), QColor(85, 175, 110, 145));
         }
@@ -633,10 +662,39 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
         p.drawLine(gr.left(), gr.top(), gr.right(), gr.top());
         p.drawLine(gr.right(), gr.top(), gr.right(), gr.bottom());
 
-        p.setPen((r == curTime) ? Qt::black : (r % 6 == 0 ? QColor(225, 230, 240) : QColor(150, 155, 165)));
+        p.setPen(r % 6 == 0 ? QColor(225, 230, 240) : QColor(150, 155, 165));
         p.drawText(gr.adjusted(13, 0, -5, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(r));
     }
+}
 
+void XsheetGridWidget::renderPlayheadRow(QPainter &p, int row, const QRect &clip)
+{
+    if (row < 0) return;
+    const QRect rr = rowRect(row).intersected(clip);
+    if (rr.isEmpty()) return;
+
+    // Translucent playhead tint across cells
+    const int colsRight = GUTTER_W + m_columns.size() * COL_W;
+    const QRect cellBand = QRect(GUTTER_W, HEADER_H + row * ROW_H, colsRight - GUTTER_W, ROW_H).intersected(clip);
+    if (!cellBand.isEmpty()) {
+        p.fillRect(cellBand, QColor(220, 165, 55, 55));
+    }
+
+    // Solid amber gutter marker for current frame
+    const QRect gr(0, HEADER_H + row * ROW_H, GUTTER_W, ROW_H);
+    if (gr.intersects(clip)) {
+        p.fillRect(gr, QColor(205, 140, 35));
+        p.setPen(QColor(68, 72, 80));
+        p.drawLine(gr.left(), gr.top(), gr.right(), gr.top());
+        p.drawLine(gr.right(), gr.top(), gr.right(), gr.bottom());
+        p.setPen(Qt::black);
+        p.drawText(gr.adjusted(13, 0, -5, 0), Qt::AlignVCenter | Qt::AlignRight, QString::number(row));
+    }
+}
+
+void XsheetGridWidget::renderHeader(QPainter &p, const QRect &clip, int curTime)
+{
+    Q_UNUSED(clip);
     // 3. Top Column Headers (Title + Live Thumbnail + Opacity Bar + [V][L][O] pills)
     p.fillRect(QRect(0, 0, GUTTER_W, HEADER_H), QColor(42, 44, 50));
     p.setPen(QColor(165, 170, 180));
@@ -700,6 +758,61 @@ void XsheetGridWidget::paintEvent(QPaintEvent *event)
     }
 }
 
+void XsheetGridWidget::paintEvent(QPaintEvent *event)
+{
+    QPainter p(this);
+    const QRect clip = event->rect();
+
+    KisImageSP img = image();
+    const int curTime = activeDisplayTime(m_canvas);
+    m_lastPlayheadRow = curTime;
+
+    // Blit cached static grid for body rows (below HEADER_H) so playback moves only paint 2 thin strips!
+    const QRect bodyClip = clip.intersected(QRect(0, HEADER_H, width(), qMax(0, height() - HEADER_H)));
+    if (!bodyClip.isEmpty()) {
+        const qreal dpr = devicePixelRatioF();
+        const QRect wantRect = visibleRegion().boundingRect().intersected(QRect(0, HEADER_H, width(), qMax(0, height() - HEADER_H)));
+        const bool needRebuild = m_gridCacheDirty
+            || m_gridCache.isNull()
+            || !qFuzzyCompare(m_gridCacheDpr, dpr)
+            || !m_gridCacheRect.contains(bodyClip);
+
+        if (needRebuild && !wantRect.isEmpty()) {
+            const int rows = totalRows();
+            const KisTimeSpan clipSpan = img ? img->animationInterface()->activePlaybackRange() : KisTimeSpan();
+            m_gridCacheRect = wantRect;
+            m_gridCacheDpr = dpr;
+            m_gridCache = QPixmap(qRound(wantRect.width() * dpr), qRound(wantRect.height() * dpr));
+            m_gridCache.setDevicePixelRatio(dpr);
+            m_gridCache.fill(QColor(36, 38, 42));
+            QPainter cp(&m_gridCache);
+            cp.setFont(font());
+            cp.translate(-wantRect.topLeft());
+            renderStaticGrid(cp, wantRect, img, rows, clipSpan);
+            cp.end();
+            m_gridCacheDirty = false;
+        }
+
+        if (!m_gridCache.isNull() && m_gridCacheRect.intersects(bodyClip)) {
+            const QRect src = bodyClip.translated(-m_gridCacheRect.topLeft());
+            p.drawPixmap(bodyClip.topLeft(), m_gridCache,
+                         QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr));
+        } else {
+            const int rows = totalRows();
+            const KisTimeSpan clipSpan = img ? img->animationInterface()->activePlaybackRange() : KisTimeSpan();
+            renderStaticGrid(p, bodyClip, img, rows, clipSpan);
+        }
+
+        // Composite ONLY the active playhead highlight row on top
+        renderPlayheadRow(p, curTime, bodyClip);
+    }
+
+    // Never redraw column headers or thumbnails when only frame rows were invalidated!
+    if (clip.top() < HEADER_H) {
+        renderHeader(p, clip, curTime);
+    }
+}
+
 void XsheetGridWidget::selectCell(int row, int col, bool extendRange)
 {
     if (row < 0) return;
@@ -727,6 +840,7 @@ void XsheetGridWidget::selectCell(int row, int col, bool extendRange)
         }
     }
     img->animationInterface()->switchCurrentTimeAsync(row);
+    invalidateGridCache();
     update();
 }
 
@@ -744,6 +858,7 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
     if (!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) {
         m_draggingExtender = true;
         m_extenderTargetRow = qMax(m_selRowStart, m_selRowEnd);
+        invalidateGridCache();
         update();
         return;
     }
@@ -786,6 +901,7 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
                     }
                 }
             }
+            invalidateGridCache();
             update();
         }
         return;
@@ -828,6 +944,7 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
         const int r = qMax(qMax(m_selRowStart, m_selRowEnd), rowAtY(pos.y()));
         if (r != m_extenderTargetRow) {
             m_extenderTargetRow = r;
+            invalidateGridCache();
             update();
         }
         return;
@@ -841,6 +958,7 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
             if (m_draggingRangeMarker == 1) r0 = qMin(r, r1);
             else r1 = qMax(r, r0);
             img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(r0, r1));
+            invalidateGridCache();
             update();
         }
         return;
@@ -849,7 +967,7 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
         const int r = qMax(0, rowAtY(pos.y()));
         if (KisImageSP img = image()) {
             img->animationInterface()->switchCurrentTimeAsync(r);
-            update();
+            updatePlayhead();
         }
         return;
     }
@@ -857,6 +975,7 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
         const int r = qMax(0, rowAtY(pos.y()));
         if (r != m_selRowEnd) {
             m_selRowEnd = r;
+            invalidateGridCache();
             update();
         }
         return;
@@ -885,6 +1004,7 @@ void XsheetGridWidget::mouseReleaseEvent(QMouseEvent *event)
         const int target = m_extenderTargetRow;
         m_extenderTargetRow = -1;
         applyExtenderDrag(target, event->modifiers() & Qt::ControlModifier);
+        invalidateGridCache();
         update();
         return;
     }
@@ -928,6 +1048,9 @@ void XsheetGridWidget::applyExtenderDrag(int targetRow, bool cycleMode)
                                                         KisStrokeJobData::EXCLUSIVE);
     }
     m_selRowEnd = targetRow;
+    m_levelDrawingsCache.clear();
+    m_drawingLabelCache.clear();
+    invalidateGridCache();
     updateGeometrySize();
     update();
 }
@@ -1059,15 +1182,18 @@ void XsheetGridWidget::contextMenuEvent(QContextMenuEvent *event)
         const int curEnd = (cur.isValid() && !cur.isInfinite()) ? cur.end() : qMax(24, r);
         menu.addAction(i18n("Set Playback Start Here (Frame %1)", r), [this, img, r, curEnd]() {
             img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(r, qMax(r, curEnd)));
+            invalidateGridCache();
             update();
         });
         menu.addAction(i18n("Set Playback End Here (Frame %1)", r), [this, img, r, curStart]() {
             img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(qMin(curStart, r), r));
+            invalidateGridCache();
             update();
         });
         menu.addSeparator();
         menu.addAction(i18n("Reset Playback Range (0–24)"), [this, img]() {
             img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(0, 24));
+            invalidateGridCache();
             update();
         });
         menu.exec(event->globalPos());
@@ -1207,6 +1333,7 @@ void XsheetGridWidget::dragMoveEvent(QDragMoveEvent *event)
         m_dropRow = qMax(0, rowAtY(pos.y()));
         m_dropCol = qBound(0, colAtX(pos.x()), m_columns.size());
         event->acceptProposedAction();
+        invalidateGridCache();
         update();
         return;
     }
@@ -1217,6 +1344,7 @@ void XsheetGridWidget::dragLeaveEvent(QDragLeaveEvent *event)
 {
     m_dropRow = -1;
     m_dropCol = -1;
+    invalidateGridCache();
     update();
     QWidget::dragLeaveEvent(event);
 }
@@ -1250,6 +1378,7 @@ void XsheetGridWidget::dropEvent(QDropEvent *event)
             }
         }
         event->ignore();
+        invalidateGridCache();
         update();
         return;
     }
@@ -1537,6 +1666,7 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
             if (vm->nodeManager()) {
                 connect(vm->nodeManager(), &KisNodeManager::sigNodeActivated,
                         this, [this](KisNodeSP) {
+                            m_grid->invalidateGridCache();
                             m_grid->update();
                             if (m_stagePanel->isVisible()) refreshStagePanel();
                         });
@@ -1545,11 +1675,11 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
         if (KisCanvasAnimationState *st = m_canvas->animationState()) {
             connect(st, &KisCanvasAnimationState::sigFrameChanged,
                     this, [this]() {
-                        m_grid->update();
+                        m_grid->updatePlayhead();
                     });
             connect(st, &KisCanvasAnimationState::sigPlaybackStateChanged,
                     this, [this](PlaybackState) {
-                        m_grid->update();
+                        m_grid->updatePlayhead();
                     });
         }
         if (KisImageSP img = m_canvas->image()) {
@@ -1559,7 +1689,7 @@ void XsheetDock::setCanvas(KoCanvasBase *canvas)
             if (img->animationInterface()) {
                 connect(img->animationInterface(), &KisImageAnimationInterface::sigUiTimeChanged,
                         this, [this](int) {
-                            m_grid->update();
+                            m_grid->updatePlayhead();
                             if (m_stagePanel->isVisible()) refreshStagePanel();
                         });
             }
