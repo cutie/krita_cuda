@@ -33,6 +33,7 @@
 #include <kis_paint_device.h>
 #include <kis_paint_device_frames_interface.h>
 #include <kis_paint_layer.h>
+#include <kis_painter.h>
 #include <kis_processing_applicator.h>
 #include <kis_raster_keyframe_channel.h>
 
@@ -802,19 +803,91 @@ QImage KisLevelViewController::parentSnapshot(KisImageSP image) const
     return (it != m_states.constEnd() && it->active) ? it->parentSnapshot : QImage();
 }
 
-static QImage captureParentSnapshot(KisImageSP img)
+static bool isExcludedForSnapshot(const KisNode *n, const KisNode *excludeLevel, const QString &excludeUuid)
 {
-    if (!img || !img->projection()) return QImage();
-    const QRect b = img->bounds();
-    if (b.isEmpty()) return QImage();
+    if (!n) return false;
+    if (excludeLevel && n == excludeLevel) return true;
+    if (!excludeUuid.isEmpty()) {
+        if (const KisSpriteLayer *sp = qobject_cast<const KisSpriteLayer *>(n)) {
+            if (sp->drawingSetUuid() == excludeUuid) return true;
+        }
+    }
+    return false;
+}
+
+static bool containsExcludedForSnapshot(const KisNode *root, const KisNode *excludeLevel, const QString &excludeUuid)
+{
+    if (!root) return false;
+    for (KisNodeSP c = root->firstChild(); c; c = c->nextSibling()) {
+        if (!c->visible(false)) continue;
+        if (isExcludedForSnapshot(c.data(), excludeLevel, excludeUuid)) return true;
+        if (containsExcludedForSnapshot(c.data(), excludeLevel, excludeUuid)) return true;
+    }
+    return false;
+}
+
+static void compositeExcluding(KisPainter &dst,
+                               const KisNode *group,
+                               const KisNode *excludeLevel,
+                               const QString &excludeUuid,
+                               const QRect &bounds)
+{
+    if (!group) return;
+    for (KisNodeSP c = group->firstChild(); c; c = c->nextSibling()) {
+        if (!c->visible(false)) continue;
+        if (KisLevelCast::isLevelsRoot(c.data())) continue;
+        if (isExcludedForSnapshot(c.data(), excludeLevel, excludeUuid)) continue;
+
+        if (const KisGroupLayer *sub = qobject_cast<const KisGroupLayer *>(c.data())) {
+            if (containsExcludedForSnapshot(sub, excludeLevel, excludeUuid)) {
+                KisPaintDeviceSP subDev = new KisPaintDevice(dst.device()->colorSpace());
+                KisPainter subPainter(subDev);
+                compositeExcluding(subPainter, sub, excludeLevel, excludeUuid, bounds);
+                subPainter.end();
+                dst.setCompositeOpId(sub->compositeOpId());
+                dst.setOpacityU8(sub->opacity());
+                dst.bitBlt(bounds.topLeft(), subDev, bounds);
+                continue;
+            }
+        }
+
+        if (KisPaintDeviceSP proj = c->projection()) {
+            dst.setCompositeOpId(c->compositeOpId());
+            dst.setOpacityU8(c->opacity());
+            dst.bitBlt(bounds.topLeft(), proj, bounds);
+        }
+    }
+}
+
+static QImage snapshotDevice(KisPaintDeviceSP dev, const QRect &b)
+{
+    if (!dev || b.isEmpty()) return QImage();
     // Cap snapshot at 1600px on longest side so capture & overlay repaint stay instantaneous
     const int maxDim = qMax(b.width(), b.height());
     if (maxDim > 1600) {
         const qreal k = 1600.0 / qreal(maxDim);
-        return img->projection()->createThumbnailUncached(qMax(1, qRound(b.width() * k)),
-                                                          qMax(1, qRound(b.height() * k)), b);
+        return dev->createThumbnailUncached(qMax(1, qRound(b.width() * k)),
+                                            qMax(1, qRound(b.height() * k)), b);
     }
-    return img->projection()->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height());
+    return dev->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height());
+}
+
+static QImage captureParentSnapshot(KisImageSP img, KisNodeSP excludeLevel)
+{
+    if (!img || !img->projection()) return QImage();
+    const QRect b = img->bounds();
+    if (b.isEmpty()) return QImage();
+
+    KisNodeSP scopeRoot = img->isolationRootNode() ? img->isolationRootNode() : KisNodeSP(img->rootLayer());
+    const QString excludeUuid = excludeLevel ? excludeLevel->uuid().toString() : QString();
+    if (scopeRoot && excludeLevel && containsExcludedForSnapshot(scopeRoot.data(), excludeLevel.data(), excludeUuid)) {
+        KisPaintDeviceSP temp = new KisPaintDevice(img->colorSpace());
+        KisPainter gc(temp);
+        compositeExcluding(gc, scopeRoot.data(), excludeLevel.data(), excludeUuid, b);
+        gc.end();
+        return snapshotDevice(temp, b);
+    }
+    return snapshotDevice(img->projection(), b);
 }
 
 void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelNode, int drawingTime)
@@ -824,7 +897,7 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
     State &st = m_states[img.data()];
 
     const bool switchingLevel = (!st.active || !img->isolationRootNode() || st.levelNode.toStrongRef() != levelNode);
-    const QImage snap = switchingLevel ? captureParentSnapshot(img) : QImage();
+    const QImage snap = switchingLevel ? captureParentSnapshot(img, levelNode) : QImage();
 
     if (!st.active || !img->isolationRootNode()) {
         st.savedSceneTime = img->animationInterface()->currentUITime();
