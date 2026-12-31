@@ -2329,8 +2329,24 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
             QVector<KisLayerStyleProjectionPlane::FlatPlane> styleBefore, styleAfter;
             if (layer->layerStyle() && layer->layerStyle()->isEnabled()) {
                 auto *sp = dynamic_cast<KisLayerStyleProjectionPlane *>(layer->projectionPlane().data());
-                if (!sp || !sp->flattenSimple(&styleBefore, &styleAfter)) {
-                    return "layer_style_complex";      // overlay / knockout: CPU only
+                if (!sp) return "layer_style_complex";
+                if (!sp->flattenSimple(&styleBefore, &styleAfter)) {
+                    // Complex sibling layer style (overlay / knockout): render it ONCE into a flat
+                    // cache device so strokes on sibling layers stay 100% on CUDA!
+                    if (imgRes) {
+                        const QRect styleBounds = sp->changeRect(layer->projection() ? layer->projection()->exactBounds() : QRect(),
+                                                                 KisNode::N_FILTHY) & image->bounds();
+                        if (styleBounds.isEmpty()) return nullptr;
+                        KisPaintDeviceSP flatDev = new KisPaintDevice(image->colorSpace());
+                        KisPainter spPainter(flatDev);
+                        sp->apply(&spPainter, styleBounds);
+                        spPainter.end();
+                        if (const char *err = addDevice(flatDev, COMPOSITE_OVER, 1.0f,
+                                                        layer->projectionLeaf()->channelFlags(), out)) {
+                            return err;
+                        }
+                    }
+                    return nullptr;
                 }
             }
             for (const auto &pl : styleBefore) {
