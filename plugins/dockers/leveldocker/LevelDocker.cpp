@@ -617,9 +617,7 @@ void LevelDock::onNewSymbolLevel()
 
     KisGroupLayerSP sym = KisLevelCast::createSymbolLevel(img, name.trimmed(), m_selectedFolder);
     if (!sym) return;
-    // OpenToonz-native behavior: auto-expose the new Sub-Xsheet at the current frame on the Xsheet
-    const int curFrame = img->animationInterface() ? img->animationInterface()->currentUITime() : 0;
-    KisLevelCast::exposeLevel(img, sym, curFrame);
+    // Keep new Sub-Xsheet in the Scene Cast without auto-exposing it onto the canvas
     m_selectedLevelUuid = sym->uuid().toString();
     refreshAll();
     if (KisViewManager *vm = viewManager()) {

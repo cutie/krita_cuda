@@ -132,12 +132,18 @@ private:
     explicit KisLevelViewController(QObject *parent = nullptr);
     ~KisLevelViewController() override = default;
 
+    struct Frame {
+        KisNodeWSP levelNode;
+        int savedTime = 0;
+        KisNodeWSP savedNode;
+    };
     struct State {
         bool active = false;
         int savedSceneTime = 0;
         KisNodeWSP savedSceneNode;
         KisNodeWSP levelNode;
         int currentDrawing = 0;
+        QVector<Frame> parentStack;
     };
     QHash<const KisImage *, State> m_states;
 };

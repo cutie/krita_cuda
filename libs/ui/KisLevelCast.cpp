@@ -803,7 +803,17 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
     if (!st.active || !img->isolationRootNode()) {
         st.savedSceneTime = img->animationInterface()->currentUITime();
         st.savedSceneNode = vm->activeNode();
+        st.parentStack.clear();
         st.active = true;
+    } else {
+        KisNodeSP curLvl = st.levelNode.toStrongRef();
+        if (curLvl && curLvl != levelNode) {
+            Frame f;
+            f.levelNode = curLvl;
+            f.savedTime = img->animationInterface()->currentUITime();
+            f.savedNode = vm->activeNode();
+            st.parentStack.append(f);
+        }
     }
     st.levelNode = levelNode;
     st.currentDrawing = qMax(0, drawingTime);
@@ -854,10 +864,53 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
     auto it = m_states.find(img.data());
     if (it == m_states.end() || !it->active) return;
 
+    // Pop nested Sub-Xsheet / Level parent stack first (step out one level at a time!)
+    while (!it->parentStack.isEmpty()) {
+        Frame parentFrame = it->parentStack.takeLast();
+        KisNodeSP parentLvl = (parentFrame.levelNode.isValid() && parentFrame.levelNode->refCount() > 0)
+            ? parentFrame.levelNode.toStrongRef() : KisNodeSP();
+        if (!parentLvl || !parentLvl->graphListener()) {
+            continue;
+        }
+        it->levelNode = parentLvl;
+        it->currentDrawing = qMax(0, parentFrame.savedTime);
+
+        KisNodeSP targetToActivate = (parentFrame.savedNode.isValid() && parentFrame.savedNode->refCount() > 0)
+            ? parentFrame.savedNode.toStrongRef() : KisNodeSP();
+        if (!targetToActivate || !targetToActivate->graphListener()) {
+            targetToActivate = parentLvl;
+            if (KisGroupLayer *grp = qobject_cast<KisGroupLayer *>(parentLvl.data())) {
+                for (KisNodeSP c = grp->lastChild(); c; c = c->prevSibling()) {
+                    if (qobject_cast<KisPaintLayer *>(c.data())) {
+                        targetToActivate = c;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool isolateGroup = qobject_cast<KisGroupLayer *>(parentLvl.data()) != nullptr;
+        if (isolateGroup && targetToActivate != parentLvl) {
+            img->startIsolatedMode(targetToActivate, false, true);
+        } else {
+            img->startIsolatedMode(parentLvl, true, false);
+        }
+
+        Q_EMIT sigLevelViewChanged(true, parentLvl, it->currentDrawing);
+        if (vm->nodeManager()) {
+            vm->nodeManager()->slotNonUiActivatedNode(targetToActivate);
+        }
+        if (restoreSceneTime) {
+            img->animationInterface()->switchCurrentTimeAsync(it->currentDrawing);
+        }
+        return;
+    }
+
     const int restoreTime = it->savedSceneTime;
     KisNodeSP restoreNode = it->savedSceneNode.toStrongRef();
     it->active = false;
     it->levelNode = KisNodeWSP();
+    it->parentStack.clear();
 
     if (img->isolationRootNode()) {
         img->stopIsolatedMode();
