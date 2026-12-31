@@ -801,18 +801,22 @@ bool KisGpuImageOps::transformDeviceProjective(KisPaintDeviceSP srcDevice,
         const size_t tileBitmapBytes = size_t(tileCols) * size_t(tileRows);
 
         void *d_dst = pool->ensureRaw(dstBytes);
-        uint8_t *h_dst = pool->ensureHost(dstBytes);
+        uint8_t *h_dst = pool->ensureHost(dstBytes + tileBitmapBytes);
         uint8_t *d_activeTiles = reinterpret_cast<uint8_t *>(GpuScratchPool::ensure(pool->wH, pool->capWH, tileBitmapBytes));
         if (!d_dst || !h_dst || !d_activeTiles) return false;
 
+        uint8_t *h_activeTiles = h_dst + dstBytes;
         KisCuda::launchProjectiveTransform(srcTex, reinterpret_cast<uint8_t *>(d_dst), p, st, d_activeTiles, tileCols);
-        std::vector<uint8_t> h_activeTiles(tileBitmapBytes);
         cudaMemcpyAsync(h_dst, d_dst, dstBytes, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(h_activeTiles.data(), d_activeTiles, tileBitmapBytes, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(h_activeTiles, d_activeTiles, tileBitmapBytes, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
 
-        dstDevice->clear();
-        sparseParallelWriteBytes(dstDevice, h_dst, dstBounds, dstBounds, h_activeTiles.data(), tileCols, bpp);
+        if (dstDevice != srcDevice && !dstDevice->exactBounds().isEmpty()) {
+            dstDevice->clear();
+        } else if (dstDevice == srcDevice) {
+            dstDevice->clear();
+        }
+        sparseParallelWriteBytes(dstDevice, h_dst, dstBounds, dstBounds, h_activeTiles, tileCols, bpp);
     }
 
     if (prof) {

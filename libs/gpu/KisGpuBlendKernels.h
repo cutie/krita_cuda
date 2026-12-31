@@ -96,9 +96,9 @@ __host__ __device__ inline bool isNonSeparableBlend(int mode)
 constexpr uint8_t CHANNEL_MASK_ALL = 0x0Fu;
 constexpr uint8_t CHANNEL_MASK_RGB_ONLY = 0x07u;
 
-constexpr int MAX_ABOVE_LAYERS = 8;
+constexpr int MAX_ABOVE_LAYERS = 16;
 // Isolated (non-pass-through) ancestor groups composited as nested levels
-constexpr int MAX_GROUP_DEPTH = 4;
+constexpr int MAX_GROUP_DEPTH = 8;
 
 enum GpuDabKind : int {
     DabNone = 0,

@@ -2044,6 +2044,98 @@ bool kisGpuGmicLaunchBlurMedian2D(const float *dSrc, float *dDst,
     return cudaGetLastError() == cudaSuccess;
 }
 
+__global__ void rgbHslKernel(float *__restrict__ pR, float *__restrict__ pG, float *__restrict__ pB,
+                             size_t count, bool toHsl)
+{
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= count) return;
+    if (toHsl) {
+        const float r = pR[i] / 255.0f;
+        const float g = pG[i] / 255.0f;
+        const float b = pB[i] / 255.0f;
+        const float mx = fmaxf(r, fmaxf(g, b));
+        const float mn = fminf(r, fminf(g, b));
+        const float d = mx - mn;
+        const float l = 0.5f * (mx + mn);
+        float h = 0.0f, s = 0.0f;
+        if (d > 1e-6f) {
+            s = (l > 0.5f) ? (d / (2.0f - mx - mn)) : (d / (mx + mn));
+            if (mx == r) h = (g - b) / d + (g < b ? 6.0f : 0.0f);
+            else if (mx == g) h = (b - r) / d + 2.0f;
+            else h = (r - g) / d + 4.0f;
+            h *= 60.0f;
+        }
+        pR[i] = h; pG[i] = s; pB[i] = l;
+    } else {
+        const float h = pR[i];
+        const float s = fminf(1.0f, fmaxf(0.0f, pG[i]));
+        const float l = fminf(1.0f, fmaxf(0.0f, pB[i]));
+        const float c = (1.0f - fabsf(2.0f * l - 1.0f)) * s;
+        const float hp = fmodf(fmodf(h, 360.0f) + 360.0f, 360.0f) / 60.0f;
+        const float x = c * (1.0f - fabsf(fmodf(hp, 2.0f) - 1.0f));
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        if (hp < 1.0f)      { r = c; g = x; }
+        else if (hp < 2.0f) { r = x; g = c; }
+        else if (hp < 3.0f) { g = c; b = x; }
+        else if (hp < 4.0f) { g = x; b = c; }
+        else if (hp < 5.0f) { r = x; b = c; }
+        else                { r = c; b = x; }
+        const float m = l - 0.5f * c;
+        pR[i] = (r + m) * 255.0f;
+        pG[i] = (g + m) * 255.0f;
+        pB[i] = (b + m) * 255.0f;
+    }
+}
+
+__global__ void rgbHsiKernel(float *__restrict__ pR, float *__restrict__ pG, float *__restrict__ pB,
+                             size_t count, bool toHsi)
+{
+    const size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    if (i >= count) return;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    constexpr float kPiOver3 = 1.04719755119659774615f;
+    if (toHsi) {
+        const float r = pR[i];
+        const float g = pG[i];
+        const float b = pB[i];
+        const float sum = r + g + b;
+        const float intensity = sum / 765.0f;
+        const float mn = fminf(r, fminf(g, b));
+        const float s = (sum > 1e-6f) ? (1.0f - 3.0f * mn / sum) : 0.0f;
+        const float num = 0.5f * ((r - g) + (r - b));
+        const float den = sqrtf((r - g) * (r - g) + (r - b) * (g - b)) + 1e-12f;
+        float theta = acosf(fminf(1.0f, fmaxf(-1.0f, num / den)));
+        if (b > g) theta = kTwoPi - theta;
+        pR[i] = theta * (180.0f / 3.14159265358979323846f);
+        pG[i] = s;
+        pB[i] = intensity;
+    } else {
+        const float hDeg = fmodf(fmodf(pR[i], 360.0f) + 360.0f, 360.0f);
+        const float s = fminf(1.0f, fmaxf(0.0f, pG[i]));
+        const float iv = fminf(1.0f, fmaxf(0.0f, pB[i]));
+        const float h = hDeg * (3.14159265358979323846f / 180.0f);
+        float r = 0.0f, g = 0.0f, b = 0.0f;
+        if (h < 2.0f * kPiOver3) {
+            b = iv * (1.0f - s);
+            r = iv * (1.0f + s * cosf(h) / (cosf(kPiOver3 - h) + 1e-12f));
+            g = 3.0f * iv - (r + b);
+        } else if (h < 4.0f * kPiOver3) {
+            const float h2 = h - 2.0f * kPiOver3;
+            r = iv * (1.0f - s);
+            g = iv * (1.0f + s * cosf(h2) / (cosf(kPiOver3 - h2) + 1e-12f));
+            b = 3.0f * iv - (r + g);
+        } else {
+            const float h2 = h - 4.0f * kPiOver3;
+            g = iv * (1.0f - s);
+            b = iv * (1.0f + s * cosf(h2) / (cosf(kPiOver3 - h2) + 1e-12f));
+            r = 3.0f * iv - (g + b);
+        }
+        pR[i] = r * 255.0f;
+        pG[i] = g * 255.0f;
+        pB[i] = b * 255.0f;
+    }
+}
+
 bool kisGpuGmicLaunchColorSpaceSlice(float *dP1, float *dP2, float *dP3,
                                      size_t count, int op, bool useD65,
                                      cudaStream_t stream)
@@ -2057,6 +2149,10 @@ bool kisGpuGmicLaunchColorSpaceSlice(float *dP1, float *dP2, float *dP3,
         rgbLabKernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(dP1, dP2, dP3, count, op == 4, useD65);
     } else if (op == 6 || op == 7) {
         rgbYCbCrKernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(dP1, dP2, dP3, count, op == 6);
+    } else if (op == 8 || op == 9) {
+        rgbHslKernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(dP1, dP2, dP3, count, op == 8);
+    } else if (op == 10 || op == 11) {
+        rgbHsiKernel<<<(count + kBlock - 1) / kBlock, kBlock, 0, stream>>>(dP1, dP2, dP3, count, op == 10);
     } else {
         return false;
     }
