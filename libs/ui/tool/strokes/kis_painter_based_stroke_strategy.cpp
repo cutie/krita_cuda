@@ -24,6 +24,7 @@
 #include "KisAnimAutoKey.h"
 
 #include "kis_layer_utils.h"
+#include "KisSpriteLayer.h"
 #include "kis_paintop_registry.h"
 #include "kis_paintop_preset.h"
 #include "kis_paintop_settings.h"
@@ -623,6 +624,12 @@ void KisPainterBasedStrokeStrategy::collectLinkedLayers()
     for (KisNodeSP root : m_resources->selectedNodes()) {
         // a selected group stands for the paint layers inside it
         KisLayerUtils::recursiveApplyNodes(root, [&](KisNodeSP node) {
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
+                if (sp->isSymbolGroup()) {
+                    node = sp->masterPaintLayer();
+                    if (!node) return;
+                }
+            }
             if (node == current || seen.contains(node) || !qobject_cast<KisPaintLayer *>(node.data())) return;
             if (!node->isEditable() || !node->paintDevice()) return;
             seen << node;
