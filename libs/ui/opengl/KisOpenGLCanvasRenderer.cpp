@@ -142,6 +142,11 @@ public:
     };
     QVector<OnionTexEntry> onionTexCache;
     quint64 onionUseCounter{0};
+    struct OnionLayerState {
+        int lastSeq{-1};
+        int lastActiveFrameKey{-1};
+    };
+    QHash<const void *, OnionLayerState> onionLayerStates;
 
     // Stores data for drawing tool outlines
     QOpenGLVertexArrayObject outlineVAO;
@@ -1191,19 +1196,38 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         if (!ch || ch->keyframeCount() <= 1) continue;
 
         const float layerOp = float(pl->opacity()) / 255.0f;
+        const int curActiveTime = ch->activeKeyframeTime(curTime);
+        const int curLayerSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
+        const int curActiveFrameKey = sp ? curActiveTime : [&]() {
+            KisRasterKeyframeSP ckf = ch->keyframeAt<KisRasterKeyframe>(curActiveTime);
+            return ckf ? ckf->frameID() : -1;
+        }();
+        // Per-frame invalidation: if the layer's sequenceNumber changed while on
+        // curActiveFrameKey, mark ONLY that frame's cached ghost texture stale so
+        // untouched ghost frames stay hot in VRAM!
+        Private::OnionLayerState &lst = d->onionLayerStates[pl];
+        if (lst.lastSeq != -1 && lst.lastSeq != curLayerSeq) {
+            const int dirtyFrameKey = (lst.lastActiveFrameKey >= 0) ? lst.lastActiveFrameKey : curActiveFrameKey;
+            for (auto &e : d->onionTexCache) {
+                if (e.key.node == pl && (dirtyFrameKey < 0 || e.key.frameKey == dirtyFrameKey)) {
+                    e.devSeq = -1;
+                }
+            }
+        }
+        lst.lastSeq = curLayerSeq;
+        lst.lastActiveFrameKey = curActiveFrameKey;
+
         auto resolveGhost = [&](int ghostTime) -> Private::OnionTexEntry * {
             if (ghostTime < 0) return nullptr;
             if (sp) {
-                const int devSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
-                return getOrUpload(sp, ghostTime, devSeq, QRect(), [sp, ghostTime]() {
+                return getOrUpload(sp, ghostTime, 1, QRect(), [sp, ghostTime]() {
                     return sp->resolveDeviceAtTime(ghostTime);
                 });
             }
             KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(ghostTime);
             if (!kf) return nullptr;
             const int fid = kf->frameID();
-            const int devSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
-            return getOrUpload(pl, fid, devSeq, QRect(), [kf, pl]() {
+            return getOrUpload(pl, fid, 1, QRect(), [kf, pl]() {
                 KisPaintDeviceSP tmp = new KisPaintDevice(pl->paintDevice()->colorSpace());
                 kf->writeFrameToDevice(tmp);
                 return tmp;

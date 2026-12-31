@@ -1821,10 +1821,23 @@ void KisSpriteLayer::resyncAll()
 {
     resolvePending();
     m_poseRevision.fetchAndAddOrdered(1);
-    setDirty();
-    if (KisImageSP img = safeStrongRef(image())) {
-        img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
+    KisImageSP img = safeStrongRef(image());
+    if (!img) {
+        setDirty();
+        notifyDependentSprites(-1);
+        return;
     }
+    const int evalTime = paintDevice() ? paintDevice()->defaultBounds()->currentTime() : 0;
+    const QRect curBounds = amortizedProjectionBoundsAtTime(evalTime);
+    QRect dirtyRect = (m_lastPosedBounds | curBounds) & img->bounds();
+    if (!curBounds.isEmpty()) {
+        m_lastPosedBounds = curBounds;
+    }
+    if (dirtyRect.isEmpty()) {
+        dirtyRect = img->bounds();
+    }
+    setDirty(dirtyRect);
+    img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
     notifyDependentSprites(-1);
 }
 
@@ -1858,7 +1871,11 @@ void KisSpriteLayer::invalidateTimes(const QList<int> &times)
     KisImageSP img = safeStrongRef(image());
     if (!img) return;
     for (int t : times) {
-        img->animationInterface()->invalidateFrames(KisTimeSpan::calculateNodeIdenticalFrames(this, t), img->bounds());
+        QRect dirtyRect = (m_lastPosedBounds | amortizedProjectionBoundsAtTime(t)) & img->bounds();
+        if (dirtyRect.isEmpty()) {
+            dirtyRect = img->bounds();
+        }
+        img->animationInterface()->invalidateFrames(KisTimeSpan::calculateNodeIdenticalFrames(this, t), dirtyRect);
     }
 }
 

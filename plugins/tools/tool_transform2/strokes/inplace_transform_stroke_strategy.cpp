@@ -1101,13 +1101,17 @@ void InplaceTransformStrokeStrategy::transformNode(KisNodeSP node, const ToolTra
             // free transform only: the pose has no shear / perspective / warp
             if (config.mode() != ToolTransformArgs::FREE_TRANSFORM || levelOfDetail > 0) return;
             const int time = sprite->paintDevice()->defaultBounds()->currentTime();
-            const QRect oldRect = node->exactBounds();
+            const QRect oldRect = sprite->amortizedProjectionBoundsAtTime(time);
             // the tool works on what is shown (the posed sprite): compose with the pose
             const QTransform toolTransform = KisTransformUtils::createTransformWorker(config, 0, 0).transform();
             const QTransform composed = KisSpriteLayer::poseTransform(sprite->poseAt(time), sprite->pivot()) * toolTransform;
             executeAndAddCommand(new SpritePoseCommand(sprite, time, KisSpriteLayer::poseFromTransform(composed, sprite->pivot())),
                                  commandGroup, KisStrokeJobData::CONCURRENT);
-            addDirtyRect(node, oldRect | node->exactBounds(), levelOfDetail);
+            const QRect newRect = sprite->amortizedProjectionBoundsAtTime(time);
+            const QRect dirty = oldRect | newRect;
+            if (!dirty.isEmpty()) {
+                addDirtyRect(node, dirty, levelOfDetail);
+            }
             return;
         }
     }
