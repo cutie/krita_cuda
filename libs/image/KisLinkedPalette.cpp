@@ -8,6 +8,7 @@
 #include <QByteArray>
 #include <QDataStream>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -1175,6 +1176,31 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
 {
     if (!image || palette.id.isEmpty()) return;
 
+    const bool prof = qEnvironmentVariableIsSet("KRITA_GPU_PROFILE");
+    QElapsedTimer tRecolor;
+    if (prof) tRecolor.start();
+    int layersChecked = 0;
+    int layersRecolored = 0;
+
+    // Parse bindings JSON ONCE (previously parsed QJsonDocument::fromJson() for every layer!).
+    const QJsonObject bindingsObj = readPalettesJson(image).value(QStringLiteral("bindings")).toObject();
+    auto resolveFast = [&bindingsObj](const KisNode *node) -> QString {
+        if (!node || bindingsObj.isEmpty()) return QString();
+        const QString direct = bindingsObj.value(node->uuid().toString()).toString();
+        if (!direct.isEmpty()) return direct;
+        if (const auto *sp = qobject_cast<const KisSpriteLayer *>(node)) {
+            if (KisNodeSP set = sp->drawingSet()) {
+                const QString setBind = bindingsObj.value(set->uuid().toString()).toString();
+                if (!setBind.isEmpty()) return setBind;
+            }
+        }
+        for (KisNodeSP p = node->parent(); p; p = p->parent()) {
+            const QString pBind = bindingsObj.value(p->uuid().toString()).toString();
+            if (!pBind.isEmpty()) return pBind;
+        }
+        return QString();
+    };
+
     QSet<QString> touchedLevelUuids;
     QSet<QString> recoloredLayerUuids;
     auto recolorConcreteLayer = [&](KisPaintLayer *pl) {
@@ -1182,6 +1208,7 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         const QString uid = pl->uuid().toString();
         if (recoloredLayerUuids.contains(uid)) return;
         recoloredLayerUuids.insert(uid);
+        ++layersRecolored;
         recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent, currentFrameOnly);
         touchedLevelUuids.insert(uid);
         for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
@@ -1193,13 +1220,15 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         QVector<KisPaintLayer *> layers;
         QSet<QString> visited;
         collectTargetPaintLayers(specificLevel, layers, visited, true);
+        layersChecked = layers.size();
         for (KisPaintLayer *pl : layers) recolorConcreteLayer(pl);
     } else {
         KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
             if (!n) return;
             if (qobject_cast<KisSpriteLayer *>(n.data())) return;
             if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n.data())) {
-                if (resolvePaletteIdForNode(image, pl) == palette.id) {
+                ++layersChecked;
+                if (resolveFast(pl) == palette.id) {
                     recolorConcreteLayer(pl);
                 }
             }
@@ -1223,6 +1252,20 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         });
         if (!currentFrameOnly) {
             image->refreshGraphAsync();
+        }
+    }
+
+    if (prof) {
+        static const QString s_logPath = qEnvironmentVariable("KRITA_GPU_PROFILE_LOG", QStringLiteral("/tmp/krita_gpu_profile.log"));
+        QFile f(s_logPath);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            f.write(QStringLiteral("[PALETTE_RECOLOR] curOnly=%1 sid=%2 checked=%3 recolored=%4 ms=%5\n")
+                        .arg(currentFrameOnly ? 1 : 0)
+                        .arg(styleIdFilter)
+                        .arg(layersChecked)
+                        .arg(layersRecolored)
+                        .arg(tRecolor.nsecsElapsed() * 1e-6, 0, 'f', 2)
+                        .toUtf8());
         }
     }
 }
