@@ -28,6 +28,11 @@ public:
     ~KisOnionSkinCompositor() override;
     static KisOnionSkinCompositor *instance();
 
+    /// True when the OpenGL canvas renderer draws onion-skin ghosts directly
+    /// from cached VRAM textures, bypassing CPU projection compositing.
+    static bool gpuOverlayEnabled();
+    static void setGpuOverlayEnabled(bool enabled);
+
     void composite(const KisPaintDeviceSP sourceDevice, KisPaintDeviceSP targetDevice, const QRect &rect);
 
     QRect calculateFullExtent(const KisPaintDeviceSP device);

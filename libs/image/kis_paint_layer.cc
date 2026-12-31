@@ -159,7 +159,8 @@ void KisPaintLayer::copyOriginalToProjection(const KisPaintDeviceSP original,
         gc.bitBlt(rect.topLeft(), temporaryTarget(), rect);
     }
 
-    if (m_d->contentChannel &&
+    if (!KisOnionSkinCompositor::gpuOverlayEnabled() &&
+            m_d->contentChannel &&
             m_d->contentChannel->keyframeCount() > 1 &&
             onionSkinEnabled() &&
             m_d->onionSkinVisibleOverride &&
@@ -254,7 +255,7 @@ QRect KisPaintLayer::extent() const
 {
     KisPaintDeviceSP t = temporaryTarget();
     QRect rect = t ? t->extent() : QRect();
-    if (onionSkinEnabled() && m_d->onionSkinVisibleOverride) rect |= KisOnionSkinCompositor::instance()->calculateExtent(m_d->paintDevice);
+    if (!KisOnionSkinCompositor::gpuOverlayEnabled() && onionSkinEnabled() && m_d->onionSkinVisibleOverride) rect |= KisOnionSkinCompositor::instance()->calculateExtent(m_d->paintDevice);
     return rect | KisLayer::extent();
 }
 
@@ -262,7 +263,7 @@ QRect KisPaintLayer::exactBounds() const
 {
     KisPaintDeviceSP t = temporaryTarget();
     QRect rect = t ? t->extent() : QRect();
-    if (onionSkinEnabled() && m_d->onionSkinVisibleOverride) rect |= KisOnionSkinCompositor::instance()->calculateExtent(m_d->paintDevice);
+    if (!KisOnionSkinCompositor::gpuOverlayEnabled() && onionSkinEnabled() && m_d->onionSkinVisibleOverride) rect |= KisOnionSkinCompositor::instance()->calculateExtent(m_d->paintDevice);
     return rect | KisLayer::exactBounds();
 }
 

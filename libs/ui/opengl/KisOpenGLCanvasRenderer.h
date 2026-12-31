@@ -108,6 +108,7 @@ private:
     void drawImageTiles(int firstCol, int lastCol, int firstRow, int lastRow, qreal scaleX, qreal scaleY, const QPoint &wrapAroundOffset);
     void drawCheckers(const QRect &updateRect);
     void drawRefBg(const QRect &updateRect);
+    void drawOnionSkins(const QRect &updateRect);
     void drawGrid(const QRect &updateRect);
 
     QRectF widgetToSurface(const QRectF &rc);

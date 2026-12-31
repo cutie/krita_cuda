@@ -8,6 +8,7 @@
 
 #include <QMutex>
 #include <QMutexLocker>
+#include <atomic>
 
 #include "kis_paint_device.h"
 #include "kis_painter.h"
@@ -21,6 +22,17 @@
 #include "kis_perspectivetransform_worker.h"
 
 Q_GLOBAL_STATIC(KisOnionSkinCompositor, s_instance)
+static std::atomic<bool> s_gpuOverlayEnabled{false};
+
+bool KisOnionSkinCompositor::gpuOverlayEnabled()
+{
+    return s_gpuOverlayEnabled.load(std::memory_order_acquire);
+}
+
+void KisOnionSkinCompositor::setGpuOverlayEnabled(bool enabled)
+{
+    s_gpuOverlayEnabled.store(enabled, std::memory_order_release);
+}
 
 struct KisOnionSkinCompositor::Private
 {

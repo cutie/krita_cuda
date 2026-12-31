@@ -1468,7 +1468,8 @@ KisPaintDeviceSP KisSpriteLayer::original() const
 
 KisPaintDeviceSP KisSpriteLayer::cachedOnionSkinProjection() const
 {
-    if (!onionSkinEnabled() || !decorationsVisible() || !paintDevice() ||
+    if (KisOnionSkinCompositor::gpuOverlayEnabled() ||
+        !onionSkinEnabled() || !decorationsVisible() || !paintDevice() ||
         paintDevice()->defaultBounds()->externalFrameActive()) {
         return nullptr;
     }

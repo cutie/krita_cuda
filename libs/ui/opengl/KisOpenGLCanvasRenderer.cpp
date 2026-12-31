@@ -43,7 +43,14 @@
 #include <KisOptimizedBrushOutline.h>
 #include <KisDisplayConfig.h>
 #include "kis_image.h"
+#include "kis_group_layer.h"
+#include "kis_image_animation_interface.h"
+#include "kis_image_config.h"
+#include "kis_onion_skin_compositor.h"
 #include "kis_paint_device.h"
+#include "kis_paint_layer.h"
+#include "kis_raster_keyframe_channel.h"
+#include "KisSpriteLayer.h"
 
 #include <atomic>
 #ifdef HAVE_KRITA_CUDA_CANVAS
@@ -113,6 +120,28 @@ public:
 
     QScopedPointer<QOpenGLTexture> refBgTexture;
     qint64 refBgCacheKey{0};
+
+    QScopedPointer<QOpenGLShaderProgram> onionSkinShader;
+    int onionMvpLoc{-1};
+    int onionTexLoc{-1};
+    int onionTintColorLoc{-1};
+    int onionTintFactorLoc{-1};
+    int onionOpacityLoc{-1};
+
+    struct OnionTexKey {
+        const void *node{nullptr};
+        int frameKey{-1};
+        bool operator==(const OnionTexKey &o) const { return node == o.node && frameKey == o.frameKey; }
+    };
+    struct OnionTexEntry {
+        OnionTexKey key;
+        int devSeq{-1};
+        QRect bounds;
+        QSharedPointer<QOpenGLTexture> tex;
+        quint64 lastUse{0};
+    };
+    QVector<OnionTexEntry> onionTexCache;
+    quint64 onionUseCounter{0};
 
     // Stores data for drawing tool outlines
     QOpenGLVertexArrayObject outlineVAO;
@@ -365,6 +394,67 @@ void KisOpenGLCanvasRenderer::initializeShaders()
         } else {
             delete prog;
             d->snapOutlineShader.reset();
+        }
+    }
+
+    // Inline GPU onion-skin shader (tint + opacity + premultiply on GPU)
+    {
+        auto prog = new QOpenGLShaderProgram();
+        const bool isGL3 = KisOpenGL::hasOpenGL3();
+        const char *vsrc = isGL3
+            ? "#version 330 core\n"
+              "in vec3 a_vertexPosition;\n"
+              "in vec2 a_texturePosition;\n"
+              "uniform mat4 u_modelViewProjection;\n"
+              "out vec2 v_uv;\n"
+              "void main() { v_uv = a_texturePosition; gl_Position = u_modelViewProjection * vec4(a_vertexPosition, 1.0); }\n"
+            : "#version 120\n"
+              "attribute vec3 a_vertexPosition;\n"
+              "attribute vec2 a_texturePosition;\n"
+              "uniform mat4 u_modelViewProjection;\n"
+              "varying vec2 v_uv;\n"
+              "void main() { v_uv = a_texturePosition; gl_Position = u_modelViewProjection * vec4(a_vertexPosition, 1.0); }\n";
+        const char *fsrc = isGL3
+            ? "#version 330 core\n"
+              "uniform sampler2D u_tex;\n"
+              "uniform vec3 u_tintColor;\n"
+              "uniform float u_tintFactor;\n"
+              "uniform float u_opacity;\n"
+              "in vec2 v_uv;\n"
+              "out vec4 fragColor;\n"
+              "void main() {\n"
+              "    vec4 c = texture(u_tex, v_uv);\n"
+              "    vec3 rgb = mix(c.rgb, u_tintColor, u_tintFactor);\n"
+              "    float a = c.a * u_opacity;\n"
+              "    fragColor = vec4(rgb * a, a);\n"
+              "}\n"
+            : "#version 120\n"
+              "uniform sampler2D u_tex;\n"
+              "uniform vec3 u_tintColor;\n"
+              "uniform float u_tintFactor;\n"
+              "uniform float u_opacity;\n"
+              "varying vec2 v_uv;\n"
+              "void main() {\n"
+              "    vec4 c = texture2D(u_tex, v_uv);\n"
+              "    vec3 rgb = mix(c.rgb, u_tintColor, u_tintFactor);\n"
+              "    float a = c.a * u_opacity;\n"
+              "    gl_FragColor = vec4(rgb * a, a);\n"
+              "}\n";
+        prog->bindAttributeLocation("a_vertexPosition", PROGRAM_VERTEX_ATTRIBUTE);
+        prog->bindAttributeLocation("a_texturePosition", PROGRAM_TEXCOORD_ATTRIBUTE);
+        if (prog->addShaderFromSourceCode(QOpenGLShader::Vertex, vsrc) &&
+            prog->addShaderFromSourceCode(QOpenGLShader::Fragment, fsrc) &&
+            prog->link()) {
+            d->onionMvpLoc = prog->uniformLocation("u_modelViewProjection");
+            d->onionTexLoc = prog->uniformLocation("u_tex");
+            d->onionTintColorLoc = prog->uniformLocation("u_tintColor");
+            d->onionTintFactorLoc = prog->uniformLocation("u_tintFactor");
+            d->onionOpacityLoc = prog->uniformLocation("u_opacity");
+            d->onionSkinShader.reset(prog);
+            KisOnionSkinCompositor::setGpuOverlayEnabled(true);
+        } else {
+            delete prog;
+            d->onionSkinShader.reset();
         }
     }
 
@@ -925,6 +1015,252 @@ void KisOpenGLCanvasRenderer::drawRefBg(const QRect &updateRect)
     glDisable(GL_BLEND);
 }
 
+void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
+{
+    Q_UNUSED(updateRect);
+    if (!d->onionSkinShader || !canvas() || !canvas()->image()) {
+        return;
+    }
+    KisImageSP img = canvas()->image();
+    if (!img->animationInterface()) {
+        return;
+    }
+
+    KisNodeSP scopeRoot = img->isolationRootNode() ? img->isolationRootNode() : KisNodeSP(img->rootLayer());
+    if (!scopeRoot) {
+        return;
+    }
+
+    QVector<KisPaintLayer *> onionLayers;
+    std::function<void(KisNode *)> collect = [&](KisNode *n) {
+        if (!n || !n->visible(false)) return;
+        if (n != scopeRoot.data() && KisLevelCast::isLevelsRoot(n)) return;
+        if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n)) {
+            if (pl->onionSkinEnabled() && pl->decorationsVisible()) {
+                onionLayers.append(pl);
+            }
+            return;
+        }
+        for (KisNodeSP c = n->firstChild(); c; c = c->nextSibling()) {
+            collect(c.data());
+        }
+    };
+    collect(scopeRoot.data());
+    if (onionLayers.isEmpty()) {
+        return;
+    }
+
+    KisOnionSkinCompositor *comp = KisOnionSkinCompositor::instance();
+    KisImageConfig cfg(true);
+    const int numSkins = cfg.numberOfOnionSkins();
+    const float tintFactor = float(cfg.onionSkinTintFactor()) / 255.0f;
+    const QColor bckColor = cfg.onionSkinTintColorBackward();
+    const QColor fwdColor = cfg.onionSkinTintColorForward();
+    const qreal mainScale = int(cfg.onionSkinState(0)) * cfg.onionSkinOpacity(0) / 255.0;
+    const QSet<int> labelFilter = comp->colorLabelFilter();
+    const bool stEnabled = comp->shiftTraceEnabled();
+    const auto flipMode = comp->shiftTraceFlipMode();
+    const int curTime = img->animationInterface()->currentUITime();
+
+    auto nextKeyTime = [&](KisKeyframeChannel *ch, int t, bool backwards) -> int {
+        while (ch->keyframeAt(t)) {
+            t = backwards ? ch->previousKeyframeTime(t) : ch->nextKeyframeTime(t);
+            KisKeyframeSP kf = ch->keyframeAt(t);
+            if (!kf) return -1;
+            if (labelFilter.isEmpty() || labelFilter.contains(kf->colorLabel())) {
+                return t;
+            }
+        }
+        return -1;
+    };
+
+    auto getOrUpload = [&](const void *nodePtr, int frameKey, int devSeq, const QRect &knownBounds,
+                           std::function<KisPaintDeviceSP()> getDev) -> Private::OnionTexEntry * {
+        ++d->onionUseCounter;
+        for (auto &e : d->onionTexCache) {
+            if (e.key.node == nodePtr && e.key.frameKey == frameKey) {
+                if (e.devSeq == devSeq && e.tex) {
+                    e.lastUse = d->onionUseCounter;
+                    return &e;
+                }
+                // Stale content: re-upload in place
+                KisPaintDeviceSP dev = getDev();
+                if (!dev) { e.tex.reset(); return nullptr; }
+                QRect b = knownBounds.isEmpty() ? dev->exactBounds() : knownBounds;
+                if (b.isEmpty()) { e.tex.reset(); e.bounds = QRect(); e.devSeq = devSeq; e.lastUse = d->onionUseCounter; return nullptr; }
+                QImage imgRgba = dev->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height()).convertToFormat(QImage::Format_RGBA8888);
+                auto tex = QSharedPointer<QOpenGLTexture>::create(imgRgba, QOpenGLTexture::DontGenerateMipMaps);
+                tex->setMinificationFilter(QOpenGLTexture::Linear);
+                tex->setMagnificationFilter(QOpenGLTexture::Linear);
+                tex->setWrapMode(QOpenGLTexture::ClampToEdge);
+                e.tex = tex;
+                e.bounds = b;
+                e.devSeq = devSeq;
+                e.lastUse = d->onionUseCounter;
+                return &e;
+            }
+        }
+        // Cache miss: upload tight exactBounds() once
+        KisPaintDeviceSP dev = getDev();
+        if (!dev) return nullptr;
+        QRect b = knownBounds.isEmpty() ? dev->exactBounds() : knownBounds;
+        if (b.isEmpty()) return nullptr;
+        QImage imgRgba = dev->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height()).convertToFormat(QImage::Format_RGBA8888);
+        auto tex = QSharedPointer<QOpenGLTexture>::create(imgRgba, QOpenGLTexture::DontGenerateMipMaps);
+        tex->setMinificationFilter(QOpenGLTexture::Linear);
+        tex->setMagnificationFilter(QOpenGLTexture::Linear);
+        tex->setWrapMode(QOpenGLTexture::ClampToEdge);
+
+        Private::OnionTexEntry entry;
+        entry.key = {nodePtr, frameKey};
+        entry.devSeq = devSeq;
+        entry.bounds = b;
+        entry.tex = tex;
+        entry.lastUse = d->onionUseCounter;
+        if (d->onionTexCache.size() >= 64) {
+            int lruIdx = 0;
+            for (int i = 1; i < d->onionTexCache.size(); ++i) {
+                if (d->onionTexCache[i].lastUse < d->onionTexCache[lruIdx].lastUse) {
+                    lruIdx = i;
+                }
+            }
+            d->onionTexCache[lruIdx] = entry;
+            return &d->onionTexCache[lruIdx];
+        }
+        d->onionTexCache.append(entry);
+        return &d->onionTexCache.last();
+    };
+
+    const QSizeF &widgetSize = d->pixelAlignedWidgetSize;
+    QMatrix4x4 projectionMatrix;
+    projectionMatrix.setToIdentity();
+    projectionMatrix.ortho(0, widgetSize.width(), widgetSize.height(), 0, NEAR_VAL, FAR_VAL);
+    const QTransform imgToWidget = coordinatesConverter()->imageToWidgetTransform();
+    const QRectF textureRect(0.0, 0.0, 1.0, 1.0);
+
+    if (!d->onionSkinShader->bind()) {
+        return;
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    d->onionSkinShader->setUniformValue(d->onionTexLoc, 0);
+
+    auto drawGhost = [&](Private::OnionTexEntry *e, const QColor &tint, float tf, float op, const QTransform &stXf) {
+        if (!e || !e->tex || e->bounds.isEmpty() || op <= 0.001f) return;
+        const QTransform combined = stXf.isIdentity() ? imgToWidget : (stXf * imgToWidget);
+        QMatrix4x4 modelMatrix(combined);
+        modelMatrix.optimize();
+        modelMatrix = projectionMatrix * modelMatrix;
+        d->onionSkinShader->setUniformValue(d->onionMvpLoc, modelMatrix);
+        d->onionSkinShader->setUniformValue(d->onionTintColorLoc, QVector3D(tint.redF(), tint.greenF(), tint.blueF()));
+        d->onionSkinShader->setUniformValue(d->onionTintFactorLoc, tf);
+        d->onionSkinShader->setUniformValue(d->onionOpacityLoc, op);
+
+        const QRectF modelRect(e->bounds);
+        if (KisOpenGL::supportsVAO()) {
+            KisPaintingTweaks::rectToVertices(d->vertices, modelRect);
+            QOpenGLBuffer *vertexBuf = d->checkersVertexBuffer.getNextBuffer();
+            vertexBuf->bind();
+            vertexBuf->write(0, d->vertices, 3 * 6 * sizeof(float));
+            glVertexAttribPointer(PROGRAM_VERTEX_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+            KisPaintingTweaks::rectToTexCoords(d->texCoords, textureRect);
+            QOpenGLBuffer *vertexTextureBuf = d->checkersTextureVertexBuffer.getNextBuffer();
+            vertexTextureBuf->bind();
+            vertexTextureBuf->write(0, d->texCoords, 2 * 6 * sizeof(float));
+            glVertexAttribPointer(PROGRAM_TEXCOORD_ATTRIBUTE, 2, GL_FLOAT, GL_FALSE, 0, 0);
+        } else {
+            KisPaintingTweaks::rectToVertices(d->vertices, modelRect);
+            d->onionSkinShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
+            d->onionSkinShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->vertices);
+
+            KisPaintingTweaks::rectToTexCoords(d->texCoords, textureRect);
+            d->onionSkinShader->enableAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE);
+            d->onionSkinShader->setAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE, d->texCoords);
+        }
+        e->tex->bind();
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        e->tex->release();
+    };
+
+    for (KisPaintLayer *pl : onionLayers) {
+        KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl);
+        KisRasterKeyframeChannel *ch = dynamic_cast<KisRasterKeyframeChannel *>(
+            pl->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+        if (!ch || ch->keyframeCount() <= 1) continue;
+
+        const float layerOp = float(pl->opacity()) / 255.0f;
+        auto resolveGhost = [&](int ghostTime) -> Private::OnionTexEntry * {
+            if (ghostTime < 0) return nullptr;
+            if (sp) {
+                const int devSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
+                return getOrUpload(sp, ghostTime, devSeq, QRect(), [sp, ghostTime]() {
+                    return sp->resolveDeviceAtTime(ghostTime);
+                });
+            }
+            KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(ghostTime);
+            if (!kf) return nullptr;
+            const int fid = kf->frameID();
+            const int devSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
+            return getOrUpload(pl, fid, devSeq, QRect(), [kf, pl]() {
+                KisPaintDeviceSP tmp = new KisPaintDevice(pl->paintDevice()->colorSpace());
+                kf->writeFrameToDevice(tmp);
+                return tmp;
+            });
+        };
+
+        int tBack = ch->activeKeyframeTime(curTime);
+        int tFwd = tBack;
+
+        if (stEnabled && flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
+            if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::PrevGhost) {
+                tBack = nextKeyTime(ch, tBack, true);
+                drawGhost(resolveGhost(tBack), bckColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(0));
+            } else {
+                tFwd = nextKeyTime(ch, tFwd, false);
+                drawGhost(resolveGhost(tFwd), fwdColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(1));
+            }
+            continue;
+        }
+
+        // Draw furthest skins first so nearest ghosts sit on top
+        struct GhostDraw { Private::OnionTexEntry *e; QColor tint; float tf; float op; QTransform xf; };
+        QVector<GhostDraw> draws;
+        for (int offset = 1; offset <= numSkins; ++offset) {
+            if (tBack >= 0) {
+                tBack = nextKeyTime(ch, tBack, true);
+                if (tBack >= 0) {
+                    const float op = float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp;
+                    if (op > 0.001f) {
+                        const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform();
+                        draws.append({resolveGhost(tBack), bckColor, tintFactor, op, xf});
+                    }
+                }
+            }
+            if (tFwd >= 0) {
+                tFwd = nextKeyTime(ch, tFwd, false);
+                if (tFwd >= 0) {
+                    const float op = float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp;
+                    if (op > 0.001f) {
+                        const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform();
+                        draws.append({resolveGhost(tFwd), fwdColor, tintFactor, op, xf});
+                    }
+                }
+            }
+        }
+        for (int i = draws.size() - 1; i >= 0; --i) {
+            const auto &g = draws[i];
+            drawGhost(g.e, g.tint, g.tf, g.op, g.xf);
+        }
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    d->onionSkinShader->release();
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDisable(GL_BLEND);
+}
+
 void KisOpenGLCanvasRenderer::drawGrid(const QRect &updateRect)
 {
     if (!d->solidColorShader->bind()) {
@@ -1295,6 +1631,7 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
     drawBackground(alignedUpdateRect);
     drawCheckers(alignedUpdateRect);
     drawRefBg(alignedUpdateRect);
+    drawOnionSkins(alignedUpdateRect);
     drawImage(alignedUpdateRect);
 
     if ((coordinatesConverter()->effectivePhysicalZoom() > d->pixelGridDrawingThreshold - 0.00001) && d->pixelGridEnabled) {
