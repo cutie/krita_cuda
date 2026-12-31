@@ -202,6 +202,32 @@ void XsheetGridWidget::updatePlayhead()
     if (cur >= 0) update(rowRect(cur));
 }
 
+bool XsheetGridWidget::selectedRowSpan(int &startRow, int &endRow, KisNodeSP &node) const
+{
+    node.clear();
+    if (m_selCol >= 0 && m_selCol < m_columns.size()) {
+        node = m_columns[m_selCol];
+    } else if (viewManager() && viewManager()->activeNode()) {
+        node = viewManager()->activeNode();
+    }
+    if (!node) return false;
+
+    if (m_selRowStart >= 0 && m_selRowEnd >= 0 && m_selRowStart != m_selRowEnd) {
+        startRow = qMin(m_selRowStart, m_selRowEnd);
+        endRow = qMax(m_selRowStart, m_selRowEnd);
+        return true;
+    }
+    if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+        const QSet<int> times = ch->allKeyframeTimes();
+        if (!times.isEmpty()) {
+            startRow = *std::min_element(times.begin(), times.end());
+            endRow = *std::max_element(times.begin(), times.end());
+            return endRow >= startRow;
+        }
+    }
+    return false;
+}
+
 QString XsheetGridWidget::cachedDrawingLabel(KisImageSP img, KisNodeSP set, int drawingId) const
 {
     if (!set) return QString::number(drawingId + 1);
@@ -1411,19 +1437,33 @@ XsheetDock::XsheetDock()
     lay->setContentsMargins(2, 2, 2, 2);
     lay->setSpacing(2);
 
-    // Compact OpenToonz Playback / Preview Transport Bar
+    // Compact OpenToonz Playback / Preview Transport Bar (replaces gumdrops_anim transport)
     QHBoxLayout *transport = new QHBoxLayout();
     transport->setContentsMargins(2, 0, 2, 0);
-    transport->setSpacing(3);
+    transport->setSpacing(2);
     m_prevFrameBtn = new QToolButton(root);
     m_prevFrameBtn->setText(QStringLiteral("◀"));
     m_prevFrameBtn->setToolTip(i18n("Previous Frame"));
+    m_revPlayBtn = new QToolButton(root);
+    m_revPlayBtn->setText(QStringLiteral("◀◀"));
+    m_revPlayBtn->setCheckable(true);
+    m_revPlayBtn->setToolTip(i18n("Play Reverse over the play range"));
     m_playBtn = new QToolButton(root);
     m_playBtn->setText(QStringLiteral("▶ / ⏸"));
     m_playBtn->setToolTip(i18n("Play / Pause Animation Preview"));
+    m_pingPongBtn = new QToolButton(root);
+    m_pingPongBtn->setText(QStringLiteral("⇄"));
+    m_pingPongBtn->setCheckable(true);
+    m_pingPongBtn->setToolTip(i18n("Ping-Pong Play (bounce back & forth over the play range)"));
     m_nextFrameBtn = new QToolButton(root);
     m_nextFrameBtn->setText(QStringLiteral("▶"));
     m_nextFrameBtn->setToolTip(i18n("Next Frame"));
+    m_pinStartBtn = new QToolButton(root);
+    m_pinStartBtn->setText(QStringLiteral("["));
+    m_pinStartBtn->setToolTip(i18n("Pin Play Range Start to current frame"));
+    m_pinEndBtn = new QToolButton(root);
+    m_pinEndBtn->setText(QStringLiteral("]"));
+    m_pinEndBtn->setToolTip(i18n("Pin Play Range End to current frame"));
     m_fpsSpin = new QSpinBox(root);
     m_fpsSpin->setRange(1, 240);
     m_fpsSpin->setValue(24);
@@ -1433,12 +1473,46 @@ XsheetDock::XsheetDock()
     m_rangeLabel = new QLabel(root);
     m_rangeLabel->setStyleSheet(QStringLiteral("color: #9aa2b0; font-size: 10px;"));
     transport->addWidget(m_prevFrameBtn);
+    transport->addWidget(m_revPlayBtn);
     transport->addWidget(m_playBtn);
+    transport->addWidget(m_pingPongBtn);
     transport->addWidget(m_nextFrameBtn);
+    transport->addWidget(m_pinStartBtn);
+    transport->addWidget(m_pinEndBtn);
     transport->addWidget(m_fpsSpin);
     transport->addStretch(1);
     transport->addWidget(m_rangeLabel);
     lay->addLayout(transport);
+
+    // Compact Retime / Frame / Onion Chip Bar (absorbs gumdrops_anim chips into Xsheet)
+    QHBoxLayout *chipBar = new QHBoxLayout();
+    chipBar->setContentsMargins(2, 0, 2, 0);
+    chipBar->setSpacing(2);
+    auto makeChip = [&](const QString &label, const QString &tip) {
+        auto *b = new QToolButton(root);
+        b->setText(label);
+        b->setToolTip(tip);
+        return b;
+    };
+    QToolButton *addFrameBtn = makeChip(i18n("+F"), i18n("Add blank frame at current frame"));
+    QToolButton *dupFrameBtn = makeChip(i18n("Dup"), i18n("Duplicate frame at current frame"));
+    QToolButton *step1Btn = makeChip(QStringLiteral("1s"), i18n("Retime selected span (or active column) on 1s"));
+    QToolButton *step2Btn = makeChip(QStringLiteral("2s"), i18n("Retime selected span (or active column) on 2s"));
+    QToolButton *step3Btn = makeChip(QStringLiteral("3s"), i18n("Retime selected span (or active column) on 3s"));
+    QToolButton *step4Btn = makeChip(QStringLiteral("4s"), i18n("Retime selected span (or active column) on 4s"));
+    QToolButton *revSpanBtn = makeChip(i18n("Rev"), i18n("Reverse selected span (or active column)"));
+    QToolButton *onionBtn = makeChip(i18n("Onion"), i18n("Toggle onion skins on active layer"));
+    chipBar->addWidget(addFrameBtn);
+    chipBar->addWidget(dupFrameBtn);
+    chipBar->addSpacing(4);
+    chipBar->addWidget(step1Btn);
+    chipBar->addWidget(step2Btn);
+    chipBar->addWidget(step3Btn);
+    chipBar->addWidget(step4Btn);
+    chipBar->addWidget(revSpanBtn);
+    chipBar->addStretch(1);
+    chipBar->addWidget(onionBtn);
+    lay->addLayout(chipBar);
 
     m_scroll = new QScrollArea(root);
     m_scroll->setWidgetResizable(false);
@@ -1628,25 +1702,77 @@ XsheetDock::XsheetDock()
     });
 
     connect(m_prevFrameBtn, &QToolButton::clicked, this, [this]() {
+        stopAltPlayback();
         if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
             if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("previous_frame")) a->trigger();
         }
     });
+    connect(m_revPlayBtn, &QToolButton::clicked, this, [this]() { toggleAltPlayback(1); });
     connect(m_playBtn, &QToolButton::clicked, this, [this]() {
+        stopAltPlayback();
         if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
             if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("toggle_playback")) a->trigger();
         }
     });
+    connect(m_pingPongBtn, &QToolButton::clicked, this, [this]() { toggleAltPlayback(2); });
     connect(m_nextFrameBtn, &QToolButton::clicked, this, [this]() {
+        stopAltPlayback();
         if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
             if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("next_frame")) a->trigger();
         }
+    });
+    connect(m_pinStartBtn, &QToolButton::clicked, this, [this]() { onPinRangeBound(true); });
+    connect(m_pinEndBtn, &QToolButton::clicked, this, [this]() { onPinRangeBound(false); });
+    connect(addFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("add_blank_frame")) a->trigger();
+        }
+    });
+    connect(dupFrameBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("add_duplicate_frame")) a->trigger();
+        }
+    });
+    connect(step1Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(1); });
+    connect(step2Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(2); });
+    connect(step3Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(3); });
+    connect(step4Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(4); });
+    connect(revSpanBtn, &QToolButton::clicked, this, &XsheetDock::onReverseSpan);
+    connect(onionBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("toggle_onion_skin")) a->trigger();
+        }
+    });
+    connect(&m_altPlayTimer, &QTimer::timeout, this, [this]() {
+        KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+        if (!img || !img->animationInterface()) {
+            stopAltPlayback();
+            return;
+        }
+        KisTimeSpan sp = img->animationInterface()->activePlaybackRange();
+        if (!sp.isValid() || sp.isInfinite()) sp = img->animationInterface()->documentPlaybackRange();
+        const int start = (sp.isValid() && !sp.isInfinite()) ? sp.start() : 0;
+        const int end = (sp.isValid() && !sp.isInfinite()) ? sp.end() : 24;
+        if (end <= start) return;
+
+        int next = img->animationInterface()->currentUITime() + m_altPlayDir;
+        if (m_altPlayMode == 1) {
+            if (next < start) next = end;
+            else if (next > end) next = start;
+        } else {
+            if (next >= end) { next = end; m_altPlayDir = -1; }
+            else if (next <= start) { next = start; m_altPlayDir = 1; }
+        }
+        img->animationInterface()->switchCurrentTimeAsync(next);
     });
     connect(m_fpsSpin, qOverload<int>(&QSpinBox::valueChanged), this, [this](int fps) {
         if (KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP()) {
             if (img->animationInterface() && img->animationInterface()->framerate() != fps) {
                 img->animationInterface()->setFramerate(fps);
             }
+        }
+        if (m_altPlayTimer.isActive()) {
+            m_altPlayTimer.setInterval(qMax(4, qRound(1000.0 / qMax(1, fps))));
         }
     });
 
@@ -1737,6 +1863,68 @@ void XsheetDock::scheduleRefresh()
         return;
     }
     if (!m_refreshTimer.isActive()) m_refreshTimer.start();
+}
+
+void XsheetDock::stopAltPlayback()
+{
+    m_altPlayTimer.stop();
+    m_altPlayMode = 0;
+    if (m_revPlayBtn) m_revPlayBtn->setChecked(false);
+    if (m_pingPongBtn) m_pingPongBtn->setChecked(false);
+}
+
+void XsheetDock::toggleAltPlayback(int mode)
+{
+    if (m_altPlayMode == mode) {
+        stopAltPlayback();
+        return;
+    }
+    stopAltPlayback();
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img || !img->animationInterface()) return;
+
+    m_altPlayMode = mode;
+    m_altPlayDir = (mode == 1) ? -1 : 1;
+    if (m_revPlayBtn) m_revPlayBtn->setChecked(mode == 1);
+    if (m_pingPongBtn) m_pingPongBtn->setChecked(mode == 2);
+    const int fps = qMax(1, img->animationInterface()->framerate());
+    m_altPlayTimer.start(qMax(4, qRound(1000.0 / fps)));
+}
+
+void XsheetDock::onPinRangeBound(bool isStart)
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img || !img->animationInterface()) return;
+    const int t = img->animationInterface()->currentUITime();
+    const KisTimeSpan cur = img->animationInterface()->activePlaybackRange();
+    const int s0 = (cur.isValid() && !cur.isInfinite()) ? cur.start() : 0;
+    const int s1 = (cur.isValid() && !cur.isInfinite()) ? cur.end() : qMax(t, 24);
+    const int n0 = isStart ? t : qMin(s0, t);
+    const int n1 = isStart ? qMax(t, s1) : t;
+    img->animationInterface()->setDocumentRange(KisTimeSpan::fromTimeToTime(n0, n1));
+    m_grid->invalidateGridCache();
+    m_grid->update();
+    refreshTransportBar();
+}
+
+void XsheetDock::onRetimeStep(int step)
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img) return;
+    int r0 = 0, r1 = 0;
+    KisNodeSP node;
+    if (!m_grid->selectedRowSpan(r0, r1, node) || !node) return;
+    KisXsheetTimingOps::runReframeOnStep(img, node, r0, r1, step);
+}
+
+void XsheetDock::onReverseSpan()
+{
+    KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
+    if (!img) return;
+    int r0 = 0, r1 = 0;
+    KisNodeSP node;
+    if (!m_grid->selectedRowSpan(r0, r1, node) || !node) return;
+    KisXsheetTimingOps::runReverseFrames(img, node, r0, r1);
 }
 
 void XsheetDock::refreshTransportBar()

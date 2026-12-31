@@ -51,6 +51,7 @@ public:
     void clearThumbnailCache();
     void invalidateGridCache();
     void updatePlayhead();
+    bool selectedRowSpan(int &startRow, int &endRow, KisNodeSP &node) const;
 
     static constexpr int GUTTER_W = 54;
     static constexpr int HEADER_H = 88;
@@ -164,15 +165,27 @@ private:
     void onSetInterpolation(int mode);
     void onSetCurveStep(int index);
     void onParentChanged();
+    void stopAltPlayback();
+    void toggleAltPlayback(int mode); // 1 = reverse, 2 = ping-pong
+    void onRetimeStep(int step);
+    void onReverseSpan();
+    void onPinRangeBound(bool isStart);
 
     QPointer<KisCanvas2> m_canvas;
     QScrollArea *m_scroll {nullptr};
     XsheetGridWidget *m_grid {nullptr};
     QToolButton *m_prevFrameBtn {nullptr};
+    QToolButton *m_revPlayBtn {nullptr};
     QToolButton *m_playBtn {nullptr};
+    QToolButton *m_pingPongBtn {nullptr};
     QToolButton *m_nextFrameBtn {nullptr};
+    QToolButton *m_pinStartBtn {nullptr};
+    QToolButton *m_pinEndBtn {nullptr};
     QSpinBox *m_fpsSpin {nullptr};
     QLabel *m_rangeLabel {nullptr};
+    QTimer m_altPlayTimer;
+    int m_altPlayMode {0}; // 0 = off, 1 = reverse, 2 = ping-pong
+    int m_altPlayDir {-1};
     QTimer m_refreshTimer;
     bool m_dirtyWhileHidden {false};
     bool m_updatingStage {false};
