@@ -121,6 +121,8 @@ public:
     KisNodeSP activeLevel(KisImageSP image) const;
     int savedSceneTime(KisImageSP image) const;
     QImage parentSnapshot(KisImageSP image) const;
+    bool isRefBgEnabled() const { return m_refBgEnabled; }
+    void setRefBgEnabled(bool enabled) { m_refBgEnabled = enabled; }
 
     void enterLevelView(KisViewManager *vm, KisNodeSP levelNode, int drawingTime);
     void switchLevelDrawing(KisViewManager *vm, KisNodeSP levelNode, int drawingTime);
@@ -149,6 +151,7 @@ private:
         QVector<Frame> parentStack;
     };
     QHash<const KisImage *, State> m_states;
+    bool m_refBgEnabled = false;
 };
 
 #endif // KIS_LEVEL_CAST_H

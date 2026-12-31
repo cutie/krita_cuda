@@ -473,54 +473,11 @@ void AnimToolsPlugin::slotToggleLevelView()
 
 bool AnimToolsPlugin::eventFilter(QObject *obj, QEvent *ev)
 {
-    if (obj == m_bannerCanvasWidget.data()) {
-        if (ev->type() == QEvent::Resize) {
-            positionLevelViewBanner();
-            if (m_refBgOverlay) {
-                m_refBgOverlay->setGeometry(m_bannerCanvasWidget->rect());
-                m_refBgOverlay->update();
-            }
-        } else if (m_refBgEnabled && m_refBgOverlay && m_refBgOverlay->isVisible() &&
-                   (ev->type() == QEvent::Paint || ev->type() == QEvent::Wheel ||
-                    ev->type() == QEvent::MouseMove || ev->type() == QEvent::TabletMove)) {
-            m_refBgOverlay->update();
-        }
+    if (obj == m_bannerCanvasWidget.data() && ev->type() == QEvent::Resize) {
+        positionLevelViewBanner();
     }
     return KisActionPlugin::eventFilter(obj, ev);
 }
-
-namespace {
-class RefBgOverlayWidget : public QWidget
-{
-public:
-    RefBgOverlayWidget(KisViewManager *vm, QWidget *parent)
-        : QWidget(parent), m_vm(vm)
-    {
-        setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        setAttribute(Qt::WA_TranslucentBackground, true);
-        setAttribute(Qt::WA_NoSystemBackground, true);
-    }
-
-protected:
-    void paintEvent(QPaintEvent *) override
-    {
-        if (!m_vm || !m_vm->image() || !m_vm->canvasBase()) return;
-        const QImage snap = KisLevelViewController::instance()->parentSnapshot(m_vm->image());
-        if (snap.isNull()) return;
-        const KisCoordinatesConverter *conv = m_vm->canvasBase()->coordinatesConverter();
-        if (!conv) return;
-
-        QPainter p(this);
-        p.setOpacity(0.30);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.setTransform(conv->imageToWidgetTransform());
-        p.drawImage(m_vm->image()->bounds(), snap);
-    }
-
-private:
-    QPointer<KisViewManager> m_vm;
-};
-} // namespace
 
 void AnimToolsPlugin::positionLevelViewBanner()
 {
@@ -545,7 +502,6 @@ void AnimToolsPlugin::refreshLevelViewBanner()
 
     if (!img || !cw || !ctrl->isInLevelView(img)) {
         if (m_levelBanner) m_levelBanner->hide();
-        if (m_refBgOverlay) m_refBgOverlay->hide();
         m_refreshingBanner = false;
         return;
     }
@@ -554,19 +510,6 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         if (m_bannerCanvasWidget) m_bannerCanvasWidget->removeEventFilter(this);
         m_bannerCanvasWidget = cw;
         m_bannerCanvasWidget->installEventFilter(this);
-    }
-
-    if (!m_refBgOverlay) {
-        m_refBgOverlay = new RefBgOverlayWidget(viewManager(), cw);
-    } else if (m_refBgOverlay->parentWidget() != cw) {
-        m_refBgOverlay->setParent(cw);
-    }
-    m_refBgOverlay->setGeometry(cw->rect());
-    if (m_refBgEnabled) {
-        m_refBgOverlay->show();
-        m_refBgOverlay->update();
-    } else {
-        m_refBgOverlay->hide();
     }
 
     // Parent the interactive banner to the non-GL viewport sibling above the
@@ -586,7 +529,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
             "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
         m_levelRefBgBtn = new QPushButton(i18n("Ref BG"), m_levelBanner);
         m_levelRefBgBtn->setCheckable(true);
-        m_levelRefBgBtn->setChecked(m_refBgEnabled);
+        m_levelRefBgBtn->setChecked(ctrl->isRefBgEnabled());
         m_levelRefBgBtn->setFocusPolicy(Qt::NoFocus);
         m_levelRefBgBtn->setCursor(Qt::PointingHandCursor);
         m_levelRefBgBtn->setToolTip(i18n("Toggle dimmed parent scene reference snapshot behind the Sub-Xsheet (Edit in Place)"));
@@ -596,10 +539,9 @@ void AnimToolsPlugin::refreshLevelViewBanner()
             "QPushButton:checked { background: rgba(110,235,140,120); color: #11161d; border-color: rgba(110,235,140,220); }"
             "QPushButton:hover { background: rgba(255,255,255,55); }"));
         connect(m_levelRefBgBtn, &QPushButton::toggled, this, [this](bool on) {
-            m_refBgEnabled = on;
-            if (m_refBgOverlay) {
-                if (on) { m_refBgOverlay->show(); m_refBgOverlay->update(); }
-                else { m_refBgOverlay->hide(); }
+            KisLevelViewController::instance()->setRefBgEnabled(on);
+            if (viewManager() && viewManager()->canvasBase()) {
+                viewManager()->canvasBase()->updateCanvas();
             }
             if (m_levelBanner) m_levelBanner->raise();
         });

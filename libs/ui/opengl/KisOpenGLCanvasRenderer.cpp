@@ -16,6 +16,7 @@
 #include "canvas/kis_display_filter.h"
 #include "canvas/kis_canvas_widget_base.h"
 #include "KisOpenGLModeProber.h"
+#include "KisLevelCast.h"
 #include "kis_canvas_resource_provider.h"
 #include "kis_config.h"
 #include "kis_debug.h"
@@ -32,6 +33,7 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLFramebufferObjectFormat>
+#include <QOpenGLTexture>
 #include <QMessageBox>
 #include <QVector3D>
 #include <KoCompositeOpRegistry.h>
@@ -108,6 +110,9 @@ public:
 
     KisOpenGLBufferCircularStorage checkersVertexBuffer;
     KisOpenGLBufferCircularStorage checkersTextureVertexBuffer;
+
+    QScopedPointer<QOpenGLTexture> refBgTexture;
+    qint64 refBgCacheKey{0};
 
     // Stores data for drawing tool outlines
     QOpenGLVertexArrayObject outlineVAO;
@@ -832,6 +837,94 @@ void KisOpenGLCanvasRenderer::drawCheckers(const QRect &updateRect)
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
+void KisOpenGLCanvasRenderer::drawRefBg(const QRect &updateRect)
+{
+    Q_UNUSED(updateRect);
+    if (!d->checkerShader || !canvas() || !canvas()->image()) {
+        return;
+    }
+    KisLevelViewController *ctrl = KisLevelViewController::instance();
+    if (!ctrl->isRefBgEnabled()) {
+        return;
+    }
+    const QImage snap = ctrl->parentSnapshot(canvas()->image());
+    if (snap.isNull()) {
+        return;
+    }
+
+    if (!d->refBgTexture || d->refBgCacheKey != snap.cacheKey()) {
+        QImage premul(snap.size(), QImage::Format_RGBA8888_Premultiplied);
+        premul.fill(Qt::transparent);
+        {
+            QPainter p(&premul);
+            p.setOpacity(0.30);
+            p.drawImage(0, 0, snap);
+        }
+        d->refBgTexture.reset(new QOpenGLTexture(premul, QOpenGLTexture::DontGenerateMipMaps));
+        d->refBgTexture->setMinificationFilter(QOpenGLTexture::Linear);
+        d->refBgTexture->setMagnificationFilter(QOpenGLTexture::Linear);
+        d->refBgTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
+        d->refBgCacheKey = snap.cacheKey();
+    }
+
+    if (!d->checkerShader->bind()) {
+        return;
+    }
+
+    const QSizeF &widgetSize = d->pixelAlignedWidgetSize;
+    QMatrix4x4 projectionMatrix;
+    projectionMatrix.setToIdentity();
+    projectionMatrix.ortho(0, widgetSize.width(), widgetSize.height(), 0, NEAR_VAL, FAR_VAL);
+
+    QMatrix4x4 modelMatrix(coordinatesConverter()->imageToWidgetTransform());
+    modelMatrix.optimize();
+    modelMatrix = projectionMatrix * modelMatrix;
+    d->checkerShader->setUniformValue(d->checkerShader->location(Uniform::ModelViewProjection), modelMatrix);
+
+    QMatrix4x4 textureMatrix;
+    textureMatrix.setToIdentity();
+    d->checkerShader->setUniformValue(d->checkerShader->location(Uniform::TextureMatrix), textureMatrix);
+
+    const QRectF modelRect(canvas()->image()->bounds());
+    const QRectF textureRect(0.0, 0.0, 1.0, 1.0);
+
+    if (KisOpenGL::supportsVAO()) {
+        KisPaintingTweaks::rectToVertices(d->vertices, modelRect);
+        QOpenGLBuffer *vertexBuf = d->checkersVertexBuffer.getNextBuffer();
+        vertexBuf->bind();
+        vertexBuf->write(0, d->vertices, 3 * 6 * sizeof(float));
+        glVertexAttribPointer(PROGRAM_VERTEX_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, 0, 0);
+
+        KisPaintingTweaks::rectToTexCoords(d->texCoords, textureRect);
+        QOpenGLBuffer *vertexTextureBuf = d->checkersTextureVertexBuffer.getNextBuffer();
+        vertexTextureBuf->bind();
+        vertexTextureBuf->write(0, d->texCoords, 2 * 6 * sizeof(float));
+        glVertexAttribPointer(PROGRAM_TEXCOORD_ATTRIBUTE, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    } else {
+        KisPaintingTweaks::rectToVertices(d->vertices, modelRect);
+        d->checkerShader->enableAttributeArray(PROGRAM_VERTEX_ATTRIBUTE);
+        d->checkerShader->setAttributeArray(PROGRAM_VERTEX_ATTRIBUTE, d->vertices);
+
+        KisPaintingTweaks::rectToTexCoords(d->texCoords, textureRect);
+        d->checkerShader->enableAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE);
+        d->checkerShader->setAttributeArray(PROGRAM_TEXCOORD_ATTRIBUTE, d->texCoords);
+    }
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    glActiveTexture(GL_TEXTURE0);
+    d->refBgTexture->bind();
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    d->refBgTexture->release();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    d->checkerShader->release();
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glDisable(GL_BLEND);
+}
+
 void KisOpenGLCanvasRenderer::drawGrid(const QRect &updateRect)
 {
     if (!d->solidColorShader->bind()) {
@@ -1201,6 +1294,7 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
 
     drawBackground(alignedUpdateRect);
     drawCheckers(alignedUpdateRect);
+    drawRefBg(alignedUpdateRect);
     drawImage(alignedUpdateRect);
 
     if ((coordinatesConverter()->effectivePhysicalZoom() > d->pixelGridDrawingThreshold - 0.00001) && d->pixelGridEnabled) {
