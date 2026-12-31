@@ -1089,7 +1089,6 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
     const QSet<int> labelFilter = comp->colorLabelFilter();
     const bool stEnabled = comp->shiftTraceEnabled();
     const auto flipMode = comp->shiftTraceFlipMode();
-    const int curTime = img->animationInterface()->currentUITime();
 
     auto nextKeyTime = [&](KisKeyframeChannel *ch, int t, bool backwards) -> int {
         while (ch->keyframeAt(t)) {
@@ -1710,8 +1709,8 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
     drawBackground(alignedUpdateRect);
     drawCheckers(alignedUpdateRect);
     drawRefBg(alignedUpdateRect);
-    drawOnionSkins(alignedUpdateRect);
     drawImage(alignedUpdateRect);
+    drawOnionSkins(alignedUpdateRect);
 
     if ((coordinatesConverter()->effectivePhysicalZoom() > d->pixelGridDrawingThreshold - 0.00001) && d->pixelGridEnabled) {
         drawGrid(alignedUpdateRect);
