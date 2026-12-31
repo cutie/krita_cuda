@@ -238,6 +238,10 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
         if (cache.runs.empty()) return;
         if (outTouchedRect) *outTouchedRect = cache.bounds;
 
+        QElapsedTimer tWrite;
+        const bool profWrite = qEnvironmentVariableIsSet("KRITA_GPU_PROFILE");
+        if (profWrite) tWrite.start();
+
         // Write ONLY the matching horizontal spans straight into Krita's live tiles!
         KisRandomAccessorSP acc = pxDev->createRandomAccessorNG();
         for (const Run &run : cache.runs) {
@@ -254,6 +258,20 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
                     }
                 }
                 x += contig;
+            }
+        }
+        if (profWrite) {
+            const qreal wms = tWrite.nsecsElapsed() * 1e-6;
+            if (wms >= 5.0) {
+                static const QString s_logPath = qEnvironmentVariable("KRITA_GPU_PROFILE_LOG", QStringLiteral("/tmp/krita_gpu_profile.log"));
+                QFile f(s_logPath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                    f.write(QStringLiteral("[PALETTE_SPAN] runs=%1 bounds=%2x%3 writeMs=%4\n")
+                                .arg(cache.runs.size())
+                                .arg(cache.bounds.width()).arg(cache.bounds.height())
+                                .arg(wms, 0, 'f', 2)
+                                .toUtf8());
+                }
             }
         }
         return;
@@ -1207,11 +1225,25 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     QSet<QString> recoloredLayerUuids;
     auto recolorConcreteLayer = [&](KisPaintLayer *pl) {
         if (!pl || qobject_cast<KisSpriteLayer *>(pl)) return;
+        if (currentFrameOnly && !pl->visible(false)) return;
         const QString uid = pl->uuid().toString();
         if (recoloredLayerUuids.contains(uid)) return;
         recoloredLayerUuids.insert(uid);
         ++layersRecolored;
+        QElapsedTimer tL;
+        if (prof) tL.start();
         recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent, currentFrameOnly);
+        if (prof) {
+            const qreal lms = tL.nsecsElapsed() * 1e-6;
+            if (lms >= 5.0) {
+                static const QString s_logPath = qEnvironmentVariable("KRITA_GPU_PROFILE_LOG", QStringLiteral("/tmp/krita_gpu_profile.log"));
+                QFile f(s_logPath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                    f.write(QStringLiteral("[PALETTE_LAYER] name='%1' ms=%2\n")
+                                .arg(pl->name()).arg(lms, 0, 'f', 2).toUtf8());
+                }
+            }
+        }
         touchedLevelUuids.insert(uid);
         for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
             touchedLevelUuids.insert(p->uuid().toString());
