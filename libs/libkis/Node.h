@@ -706,6 +706,19 @@ public Q_SLOTS:
      */
     QString paintAbility();
 
+    /**
+     * @brief OpenToonz Level / Sub-Xsheet read-only helpers (for exporters like KritaToSpine).
+     */
+    bool isLevelsRoot() const;
+    bool isSpriteLayer() const;
+    bool isSubXsheet() const;
+    Node *drawingSet() const;
+    QPointF spritePivot() const;
+    QList<int> spriteDrawings() const;
+    QString spriteDrawingName(int drawingId) const;
+    int spriteDrawingAt(int time) const;
+    QRect saveSpriteDrawing(int drawingId, const QString &filename) const;
+
 private:
 
     friend class Filter;

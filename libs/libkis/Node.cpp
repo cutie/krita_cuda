@@ -43,6 +43,8 @@
 
 #include <kis_raster_keyframe_channel.h>
 #include <kis_keyframe.h>
+#include <kis_paint_device_frames_interface.h>
+#include <KisSpriteLayer.h>
 #include "kis_selection.h"
 
 #include "InfoObject.h"
@@ -938,4 +940,107 @@ void Node::paintPath(const QPainterPath &path, const QString strokeStyle, const 
 
     KisFigurePaintingToolHelper helper = PaintingResources::createHelper(d->image, node(), strokeStyle, fillStyle);
     helper.paintPainterPath(path);
+}
+
+bool Node::isLevelsRoot() const
+{
+    if (!d->node) return false;
+    return d->node->name() == QLatin1String("__Levels__") && d->node->property("krita_cuda_levels_root").toBool()
+        || d->node->name() == QLatin1String("__Levels__");
+}
+
+bool Node::isSpriteLayer() const
+{
+    return d->node && qobject_cast<KisSpriteLayer *>(d->node.data()) != nullptr;
+}
+
+bool Node::isSubXsheet() const
+{
+    if (!d->node) return false;
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        return sp->isSymbolGroup();
+    }
+    return false;
+}
+
+Node *Node::drawingSet() const
+{
+    if (!d->node) return nullptr;
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        if (KisNodeSP set = sp->drawingSet()) {
+            return Node::createNode(d->image, set);
+        }
+    }
+    return nullptr;
+}
+
+QPointF Node::spritePivot() const
+{
+    if (!d->node) return QPointF();
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        return sp->pivot();
+    }
+    return QPointF();
+}
+
+QList<int> Node::spriteDrawings() const
+{
+    if (!d->node) return QList<int>();
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        return sp->drawings();
+    }
+    return QList<int>();
+}
+
+QString Node::spriteDrawingName(int drawingId) const
+{
+    if (!d->node || !d->image) return QString();
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        const QString nm = KisSpriteLayer::drawingName(d->image, sp->drawingSetUuid(), drawingId);
+        if (!nm.isEmpty()) return nm;
+        const int idx = sp->drawings().indexOf(drawingId);
+        return idx >= 0 ? QString::number(idx + 1) : QString::number(drawingId + 1);
+    }
+    return QString();
+}
+
+int Node::spriteDrawingAt(int time) const
+{
+    if (!d->node) return -1;
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data())) {
+        return sp->drawingAt(time);
+    }
+    return -1;
+}
+
+QRect Node::saveSpriteDrawing(int drawingId, const QString &filename) const
+{
+    if (!d->node || filename.isEmpty()) return QRect();
+    auto *sp = qobject_cast<KisSpriteLayer *>(d->node.data());
+    if (!sp || sp->isSymbolGroup()) return QRect();
+    KisNodeSP set = sp->drawingSet();
+    auto *pl = qobject_cast<KisPaintLayer *>(set.data());
+    if (!pl || !pl->paintDevice()) return QRect();
+
+    KisPaintDeviceSP dev = pl->paintDevice();
+    KisPaintDeviceSP frameDev = dev;
+    if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(pl->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
+        if (dev->framesInterface()) {
+            KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(drawingId);
+            if (!kf) return QRect();
+            KisPaintDeviceSP tmp = new KisPaintDevice(dev->colorSpace());
+            tmp->setDefaultBounds(dev->defaultBounds());
+            dev->framesInterface()->writeFrameToDevice(kf->frameID(), tmp);
+            frameDev = tmp;
+        }
+    }
+
+    const QRect bounds = frameDev->exactBounds();
+    if (bounds.isEmpty()) return QRect();
+
+    QImage img = frameDev->convertToQImage(nullptr, bounds.x(), bounds.y(), bounds.width(), bounds.height());
+    if (img.isNull() || !img.save(filename, "PNG")) {
+        return QRect();
+    }
+    return bounds;
 }

@@ -89,6 +89,16 @@ public Q_SLOTS:
     void paintEllipse(const QRectF &rect, const QString strokeStyle = "ForegroundColor", const QString fillStyle = "None");
     void paintPath(const QPainterPath &path, const QString strokeStyle = "ForegroundColor", const QString fillStyle = "None");
     QString paintAbility();
+
+    bool isLevelsRoot() const;
+    bool isSpriteLayer() const;
+    bool isSubXsheet() const;
+    Node *drawingSet() const /Factory/;
+    QPointF spritePivot() const;
+    QList<int> spriteDrawings() const;
+    QString spriteDrawingName(int drawingId) const;
+    int spriteDrawingAt(int time) const;
+    QRect saveSpriteDrawing(int drawingId, const QString &filename) const;
 Q_SIGNALS:
 private:
 };
