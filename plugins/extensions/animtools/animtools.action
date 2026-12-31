@@ -46,6 +46,6 @@
     <Action name="anim_xsheet_cycle"><text>Xsheet: Cycle +1 Repeat (Clip Range)</text><shortcut></shortcut><isCheckable>false</isCheckable></Action>
 
     <Action name="anim_exit_level_view"><text>OpenToonz: Back to Scene (Exit Level View)</text><shortcut>Shift+Esc</shortcut><isCheckable>false</isCheckable></Action>
-    <Action name="anim_toggle_level_view"><text>OpenToonz: Enter Group / Sub-Xsheet (Toggle Level View)</text><shortcut>V, R</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_level_view"><text>OpenToonz: Enter Group / Sub-Xsheet (Toggle Level View)</text><shortcut>V, E</shortcut><isCheckable>false</isCheckable></Action>
   </Actions>
 </ActionCollection>
