@@ -35,6 +35,7 @@
 #include "kis_paint_device.h"
 #include "kis_paint_device_frames_interface.h"
 #include "kis_paint_layer.h"
+#include "kis_random_accessor_ng.h"
 #include "kis_raster_keyframe_channel.h"
 #include "kis_time_span.h"
 #include "kis_transaction.h"
@@ -161,16 +162,107 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
                             QRect *outTouchedRect = nullptr)
 {
     if (!pxDev || !idxDev || styleColors.isEmpty()) return;
-    const QRect rc = pxDev->exactBounds().intersected(idxDev->exactBounds());
-    if (rc.isEmpty()) return;
 
     const KoColorSpace *cs = pxDev->colorSpace();
     const int ps = int(cs->pixelSize());
+    const bool isRgb8 = (cs->colorModelId().id() == QLatin1String("RGBA") &&
+                         cs->colorDepthId().id() == QLatin1String("U8") && ps == 4);
+
+    if (isRgb8 && styleColors.size() == 1) {
+        // Ultra-fast cached sparse horizontal-span writer!
+        // Scans idxDev ONCE per (device, sequenceNumber, styleId); every subsequent drag tick
+        // skips exactBounds() and skips readBytes()/writeBytes() (saves ~88 MB/tick on 9MP layers!).
+        auto it = styleColors.constBegin();
+        const quint16 targetEncoded = encodeStylePixel(it.key());
+        KoColor kc(it.value(), cs);
+        const quint8 r = kc.data()[2];
+        const quint8 g = kc.data()[1];
+        const quint8 b = kc.data()[0];
+
+        struct Run { int y, x0, x1; };
+        struct SpanCacheEntry {
+            const KisPaintDevice *idxPtr {nullptr};
+            int idxSeq {-1};
+            quint16 encoded {0};
+            QRect bounds;
+            std::vector<Run> runs;
+        };
+        thread_local SpanCacheEntry s_spanCache;
+
+        const int curSeq = idxDev->sequenceNumber();
+        if (s_spanCache.idxPtr != idxDev.data() || s_spanCache.idxSeq != curSeq || s_spanCache.encoded != targetEncoded) {
+            s_spanCache.idxPtr = idxDev.data();
+            s_spanCache.idxSeq = curSeq;
+            s_spanCache.encoded = targetEncoded;
+            s_spanCache.runs.clear();
+            s_spanCache.bounds = QRect();
+
+            const QRect idxRc = idxDev->exactBounds();
+            if (!idxRc.isEmpty()) {
+                const int iw = idxRc.width();
+                const int ih = idxRc.height();
+                thread_local std::vector<quint16> s_scanBuf;
+                const size_t scanPx = size_t(iw) * size_t(ih);
+                if (s_scanBuf.size() < scanPx) s_scanBuf.resize(scanPx);
+                idxDev->readBytes(reinterpret_cast<quint8 *>(s_scanBuf.data()), idxRc);
+
+                int minX = iw, minY = ih, maxX = -1, maxY = -1;
+                for (int ly = 0; ly < ih; ++ly) {
+                    const quint16 *row = s_scanBuf.data() + size_t(ly) * size_t(iw);
+                    const int gy = idxRc.y() + ly;
+                    int lx = 0;
+                    while (lx < iw) {
+                        if (row[lx] != targetEncoded) {
+                            ++lx;
+                            continue;
+                        }
+                        const int runStart = lx;
+                        ++lx;
+                        while (lx < iw && row[lx] == targetEncoded) ++lx;
+                        s_spanCache.runs.push_back({gy, idxRc.x() + runStart, idxRc.x() + lx - 1});
+                        if (runStart < minX) minX = runStart;
+                        if (lx - 1 > maxX) maxX = lx - 1;
+                        if (ly < minY) minY = ly;
+                        if (ly > maxY) maxY = ly;
+                    }
+                }
+                if (maxX >= 0) {
+                    s_spanCache.bounds = QRect(idxRc.x() + minX, idxRc.y() + minY, maxX - minX + 1, maxY - minY + 1);
+                }
+            }
+        }
+
+        if (s_spanCache.runs.empty()) return;
+        if (outTouchedRect) *outTouchedRect = s_spanCache.bounds;
+
+        // Write ONLY the matching horizontal spans straight into Krita's live tiles!
+        KisRandomAccessorSP acc = pxDev->createRandomAccessorNG();
+        for (const Run &run : s_spanCache.runs) {
+            int x = run.x0;
+            while (x <= run.x1) {
+                acc->moveTo(x, run.y);
+                const int contig = qMin(run.x1 - x + 1, acc->numContiguousColumns(x));
+                quint8 *dst = acc->rawData();
+                for (int k = 0; k < contig; ++k, dst += 4) {
+                    if (dst[3] != 0) {
+                        dst[0] = b;
+                        dst[1] = g;
+                        dst[2] = r;
+                    }
+                }
+                x += contig;
+            }
+        }
+        return;
+    }
+
+    const QRect rc = pxDev->exactBounds().intersected(idxDev->exactBounds());
+    if (rc.isEmpty()) return;
+
     const int w = rc.width();
     const int h = rc.height();
     const size_t pxCount = size_t(w) * size_t(h);
 
-    // Reuse thread-local staging buffers to avoid malloc/free churn on every 16ms drag tick!
     thread_local std::vector<quint8> s_pxBytes;
     thread_local std::vector<quint16> s_idxBytes;
     const size_t needPxBytes = pxCount * size_t(ps);
@@ -179,62 +271,6 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
 
     pxDev->readBytes(s_pxBytes.data(), rc);
     idxDev->readBytes(reinterpret_cast<quint8 *>(s_idxBytes.data()), rc);
-
-    const bool isRgb8 = (cs->colorModelId().id() == QLatin1String("RGBA") &&
-                         cs->colorDepthId().id() == QLatin1String("U8") && ps == 4);
-
-    if (isRgb8 && styleColors.size() == 1) {
-        // Ultra-fast single-style register loop (zero QHash lookups per pixel!)
-        auto it = styleColors.constBegin();
-        const quint16 targetEncoded = encodeStylePixel(it.key());
-        KoColor kc(it.value(), cs);
-        const quint8 r = kc.data()[2];
-        const quint8 g = kc.data()[1];
-        const quint8 b = kc.data()[0];
-
-        int minX = w, minY = h, maxX = -1, maxY = -1;
-        for (int y = 0; y < h; ++y) {
-            const quint16 *idxRow = s_idxBytes.data() + size_t(y) * size_t(w);
-            quint8 *pxRow = s_pxBytes.data() + size_t(y) * size_t(w) * 4;
-            int rowMinX = w, rowMaxX = -1;
-            for (int x = 0; x < w; ++x) {
-                if (idxRow[x] == targetEncoded) {
-                    quint8 *dst = pxRow + size_t(x) * 4;
-                    if (dst[3] != 0) {
-                        dst[0] = b;
-                        dst[1] = g;
-                        dst[2] = r;
-                        if (x < rowMinX) rowMinX = x;
-                        if (x > rowMaxX) rowMaxX = x;
-                    }
-                }
-            }
-            if (rowMaxX >= 0) {
-                if (rowMinX < minX) minX = rowMinX;
-                if (rowMaxX > maxX) maxX = rowMaxX;
-                if (y < minY) minY = y;
-                if (y > maxY) maxY = y;
-            }
-        }
-        if (maxX < 0) return;
-        const QRect touched(rc.x() + minX, rc.y() + minY, maxX - minX + 1, maxY - minY + 1);
-        if (outTouchedRect) *outTouchedRect = touched;
-        if (touched == rc) {
-            pxDev->writeBytes(s_pxBytes.data(), rc);
-        } else {
-            const int tw = touched.width();
-            const int th = touched.height();
-            thread_local std::vector<quint8> s_tight;
-            if (s_tight.size() < size_t(tw) * size_t(th) * 4) s_tight.resize(size_t(tw) * size_t(th) * 4);
-            for (int ty = 0; ty < th; ++ty) {
-                std::memcpy(s_tight.data() + size_t(ty) * size_t(tw) * 4,
-                            s_pxBytes.data() + (size_t(minY + ty) * size_t(w) + size_t(minX)) * 4,
-                            size_t(tw) * 4);
-            }
-            pxDev->writeBytes(s_tight.data(), touched);
-        }
-        return;
-    }
 
     QHash<quint16, QVector<quint8>> convertedColors;
     for (auto it = styleColors.constBegin(); it != styleColors.constEnd(); ++it) {
@@ -1170,14 +1206,14 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         });
     }
 
-    // Refresh any exposed KisSpriteLayer columns referencing the recolored Level/Sub-Xsheet!
-    if (!touchedLevelUuids.isEmpty()) {
+    // Refresh exposed KisSpriteLayer columns referencing the recolored Level/Sub-Xsheet!
+    // During live drag (`currentFrameOnly`), skip resyncAll() (and skip off-screen scene columns)
+    // so we don't trigger full-canvas recomposites on every tick.
+    if (!touchedLevelUuids.isEmpty() && (!currentFrameOnly || !image->isolationRootNode())) {
         KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
             if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
                 if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
                     if (currentFrameOnly) {
-                        // Never call sp->resyncAll() during live drag — it calls setDirty() on the
-                        // entire canvas and invalidates every cached animation frame on every 16ms tick!
                         sp->setDirty(sp->exactBounds());
                     } else {
                         sp->resyncAll();
