@@ -1037,48 +1037,45 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         return;
     }
 
-    auto hasOnionSkinRecursive = [&](auto &&self, KisNode *n) -> bool {
-        if (!n || !n->visible(false)) return false;
-        if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n)) {
-            if (pl->onionSkinEnabled() && pl->decorationsVisible()) return true;
-            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl)) {
-                if (KisNodeSP set = sp->drawingSet()) {
-                    return self(self, set.data());
-                }
-            }
-            return false;
-        }
-        for (KisNodeSP c = n->firstChild(); c; c = c->nextSibling()) {
-            if (self(self, c.data())) return true;
-        }
-        return false;
+    struct OnionTarget {
+        KisPaintLayer *layer{nullptr};
+        int evalTime{0};
+        QTransform parentXf;
     };
 
-    QVector<KisPaintLayer *> onionLayers;
-    std::function<void(KisNode *)> collect = [&](KisNode *n) {
+    QVector<OnionTarget> onionTargets;
+    std::function<void(KisNode *, int, const QTransform &)> collect =
+        [&](KisNode *n, int evalTime, const QTransform &parentXf) {
         if (!n || !n->visible(false)) return;
         if (n != scopeRoot.data() && KisLevelCast::isLevelsRoot(n)) return;
         if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n)) {
-            const bool direct = pl->onionSkinEnabled() && pl->decorationsVisible();
-            bool nested = false;
-            if (!direct) {
-                if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl)) {
-                    if (KisNodeSP set = sp->drawingSet()) {
-                        nested = hasOnionSkinRecursive(hasOnionSkinRecursive, set.data());
+            // If this layer/Sub-Xsheet itself has onion skin enabled, draw IT.
+            if (pl->onionSkinEnabled() && pl->decorationsVisible()) {
+                onionTargets.append({pl, evalTime, parentXf});
+                return;
+            }
+            // Otherwise, if it's a Sub-Xsheet whose own bulb is OFF, descend into its
+            // drawingSet so a child Sub-Xsheet (e.g. `arm` inside `cocohead`) renders
+            // ONLY its own onion skin at the root level!
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl)) {
+                if (KisNodeSP set = sp->drawingSet()) {
+                    const int childTime = sp->drawingAt(evalTime);
+                    if (childTime >= 0) {
+                        const QRect localBounds = sp->amortizedProjectionBoundsAtTime(evalTime);
+                        const QTransform childXf = sp->worldTransformAt(evalTime, localBounds) * parentXf;
+                        collect(set.data(), childTime, childXf);
                     }
                 }
-            }
-            if (direct || nested) {
-                onionLayers.append(pl);
             }
             return;
         }
         for (KisNodeSP c = n->firstChild(); c; c = c->nextSibling()) {
-            collect(c.data());
+            collect(c.data(), evalTime, parentXf);
         }
     };
-    collect(scopeRoot.data());
-    if (onionLayers.isEmpty()) {
+    const int rootTime = img->animationInterface()->currentUITime();
+    collect(scopeRoot.data(), rootTime, QTransform());
+    if (onionTargets.isEmpty()) {
         return;
     }
 
@@ -1217,14 +1214,17 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         tex->release();
     };
 
-    for (KisPaintLayer *pl : onionLayers) {
+    for (const OnionTarget &tgt : onionTargets) {
+        KisPaintLayer *pl = tgt.layer;
+        const int targetTime = tgt.evalTime;
+        const QTransform &parentXf = tgt.parentXf;
         KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl);
         KisRasterKeyframeChannel *ch = dynamic_cast<KisRasterKeyframeChannel *>(
             pl->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
         if (!ch || ch->keyframeCount() <= 1) continue;
 
         const float layerOp = float(pl->opacity()) / 255.0f;
-        const int curActiveTime = ch->activeKeyframeTime(curTime);
+        const int curActiveTime = ch->activeKeyframeTime(targetTime);
         int curLayerSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
         int curSpriteRev = 0;
         if (sp) {
@@ -1278,19 +1278,21 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
             });
         };
 
-        int tBack = ch->activeKeyframeTime(curTime);
+        int tBack = ch->activeKeyframeTime(targetTime);
         int tFwd = tBack;
 
         if (stEnabled && flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
             if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::PrevGhost) {
                 tBack = nextKeyTime(ch, tBack, true);
                 if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
-                    drawGhost(e->tex, e->bounds, bckColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(0));
+                    const QTransform xf = comp->shiftTraceGhostTransform(0) * parentXf;
+                    drawGhost(e->tex, e->bounds, bckColor, 0.0f, layerOp, xf);
                 }
             } else {
                 tFwd = nextKeyTime(ch, tFwd, false);
                 if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
-                    drawGhost(e->tex, e->bounds, fwdColor, 0.0f, layerOp, comp->shiftTraceGhostTransform(1));
+                    const QTransform xf = comp->shiftTraceGhostTransform(1) * parentXf;
+                    drawGhost(e->tex, e->bounds, fwdColor, 0.0f, layerOp, xf);
                 }
             }
             continue;
@@ -1307,7 +1309,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                     const float op = float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
-                            const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform();
+                            const QTransform xf = ((stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform()) * parentXf;
                             draws.append({e->tex, e->bounds, bckColor, tintFactor, op, xf});
                         }
                     }
@@ -1319,7 +1321,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                     const float op = float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
-                            const QTransform xf = (stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform();
+                            const QTransform xf = ((stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform()) * parentXf;
                             draws.append({e->tex, e->bounds, fwdColor, tintFactor, op, xf});
                         }
                     }
