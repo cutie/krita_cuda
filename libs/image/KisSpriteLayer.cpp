@@ -301,6 +301,31 @@ KisNodeSP KisSpriteLayer::drawingSet() const
     return s;
 }
 
+KisNodeSP KisSpriteLayer::masterPaintLayer() const
+{
+    KisNodeSP set = drawingSet();
+    if (!set) return KisNodeSP();
+    if (qobject_cast<KisPaintLayer *>(set.data()) && !qobject_cast<KisSpriteLayer *>(set.data())) {
+        return set;
+    }
+    KisNodeSP firstVisible;
+    KisNodeSP firstAny;
+    // Walk top-to-bottom (lastChild -> prevSibling)
+    for (KisNodeSP c = set->lastChild(); c; c = c->prevSibling()) {
+        if (!qobject_cast<KisPaintLayer *>(c.data()) || qobject_cast<KisSpriteLayer *>(c.data())) {
+            continue;
+        }
+        if (!firstAny) firstAny = c;
+        if (c->visible(false)) {
+            if (c->name().compare(QLatin1String("Line"), Qt::CaseInsensitive) == 0) {
+                return c;
+            }
+            if (!firstVisible) firstVisible = c;
+        }
+    }
+    return firstVisible ? firstVisible : firstAny;
+}
+
 bool KisSpriteLayer::isSymbolGroup() const
 {
     return qobject_cast<KisGroupLayer *>(drawingSet().data()) != nullptr;

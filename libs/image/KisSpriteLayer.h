@@ -161,6 +161,9 @@ public:
     void setDrawingSet(KisNodeSP set);
     KisNodeSP drawingSet() const;
     QString drawingSetUuid() const { return m_setUuid; }
+    /// Default paint target inside a Sub-Xsheet when painting directly on its column:
+    /// prefers a visible paint layer named "Line" (case-insensitive), else top-most visible paint layer.
+    KisNodeSP masterPaintLayer() const;
 
     /// Set-frame times of the set's drawings (its keyframe times), sorted.
     QList<int> drawings() const;

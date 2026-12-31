@@ -331,7 +331,10 @@ bool KisBaseNode::isEditable(bool checkVisibility) const
 bool KisBaseNode::hasEditablePaintDevice() const
 {
     if (const auto *sp = qobject_cast<const KisSpriteLayer *>(this)) {
-        if (sp->isSymbolGroup()) return false;
+        if (sp->isSymbolGroup()) {
+            KisNodeSP master = sp->masterPaintLayer();
+            return master && master->isEditable(false);
+        }
     }
     return paintDevice() && isEditable();
 }

@@ -19,6 +19,7 @@
 #include "kis_image.h"
 #include "kis_paint_device.h"
 #include "kis_paint_layer.h"
+#include "KisSpriteLayer.h"
 #include "kis_selection.h"
 #include "kis_selection_mask.h"
 #include "kis_algebra_2d.h"
@@ -259,6 +260,14 @@ KisPostExecutionUndoAdapter* KisResourcesSnapshot::postExecutionUndoAdapter() co
 
 void KisResourcesSnapshot::setCurrentNode(KisNodeSP node)
 {
+    if (auto *sp = qobject_cast<KisSpriteLayer *>(node.data())) {
+        if (sp->isSymbolGroup()) {
+            if (KisNodeSP master = sp->masterPaintLayer()) {
+                m_d->currentNode = master;
+                return;
+            }
+        }
+    }
     m_d->currentNode = node;
 }
 
