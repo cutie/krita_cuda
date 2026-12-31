@@ -2331,16 +2331,36 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
                 auto *sp = dynamic_cast<KisLayerStyleProjectionPlane *>(layer->projectionPlane().data());
                 if (!sp) return "layer_style_complex";
                 if (!sp->flattenSimple(&styleBefore, &styleAfter)) {
-                    // Complex sibling layer style (overlay / knockout): render it ONCE into a flat
-                    // cache device so strokes on sibling layers stay 100% on CUDA!
+                    // Complex sibling layer style (overlay / knockout): render it ONCE and cache
+                    // by (layer, projSeq, stylePtr, bounds) so subsequent strokes pay 0.00ms!
                     if (imgRes) {
-                        const QRect styleBounds = sp->changeRect(layer->projection() ? layer->projection()->exactBounds() : QRect(),
+                        const KisPaintDeviceSP srcProj = layer->projection();
+                        const QRect styleBounds = sp->changeRect(srcProj ? srcProj->exactBounds() : QRect(),
                                                                  KisNode::N_FILTHY) & image->bounds();
                         if (styleBounds.isEmpty()) return nullptr;
-                        KisPaintDeviceSP flatDev = new KisPaintDevice(image->colorSpace());
-                        KisPainter spPainter(flatDev);
-                        sp->apply(&spPainter, styleBounds);
-                        spPainter.end();
+
+                        struct CachedStyledLayer {
+                            int projSeq {-1};
+                            const void *stylePtr {nullptr};
+                            QRect bounds;
+                            KisPaintDeviceSP flatDev;
+                        };
+                        static QHash<const KisLayer *, CachedStyledLayer> s_styledCache;
+                        const int projSeq = srcProj ? srcProj->sequenceNumber() : -1;
+                        const void *stylePtr = layer->layerStyle().data();
+                        auto it = s_styledCache.find(layer);
+                        KisPaintDeviceSP flatDev;
+                        if (it != s_styledCache.end() && it->projSeq == projSeq &&
+                            it->stylePtr == stylePtr && it->bounds == styleBounds && it->flatDev) {
+                            flatDev = it->flatDev;
+                        } else {
+                            flatDev = new KisPaintDevice(image->colorSpace());
+                            KisPainter spPainter(flatDev);
+                            sp->apply(&spPainter, styleBounds);
+                            spPainter.end();
+                            if (s_styledCache.size() > 64) s_styledCache.clear();
+                            s_styledCache.insert(layer, {projSeq, stylePtr, styleBounds, flatDev});
+                        }
                         if (const char *err = addDevice(flatDev, COMPOSITE_OVER, 1.0f,
                                                         layer->projectionLeaf()->channelFlags(), out)) {
                             return err;
