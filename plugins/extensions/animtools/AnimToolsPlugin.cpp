@@ -524,9 +524,11 @@ private:
 
 void AnimToolsPlugin::positionLevelViewBanner()
 {
-    if (!m_levelBanner || !m_bannerCanvasWidget) return;
+    if (!m_levelBanner) return;
+    QWidget *host = m_levelBanner->parentWidget();
+    if (!host) return;
     m_levelBanner->adjustSize();
-    const int x = qMax(8, (m_bannerCanvasWidget->width() - m_levelBanner->width()) / 2);
+    const int x = qMax(8, (host->width() - m_levelBanner->width()) / 2);
     m_levelBanner->move(x, 12);
     m_levelBanner->raise();
 }
@@ -567,8 +569,15 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         m_refBgOverlay->hide();
     }
 
+    // Parent the interactive banner to the non-GL viewport sibling above the
+    // OpenGL canvas so mouse and stylus clicks reach the buttons directly
+    // instead of going through KisOpenGLCanvas2 / KisInputManager.
+    QWidget *bannerHost = cw->parentWidget() ? cw->parentWidget() : cw;
+
     if (!m_levelBanner) {
-        m_levelBanner = new QWidget(cw);
+        m_levelBanner = new QWidget(bannerHost);
+        m_levelBanner->setAttribute(Qt::WA_StyledBackground, true);
+        m_levelBanner->setFocusPolicy(Qt::NoFocus);
         auto *lay = new QHBoxLayout(m_levelBanner);
         lay->setContentsMargins(12, 6, 8, 6);
         lay->setSpacing(10);
@@ -578,6 +587,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         m_levelRefBgBtn = new QPushButton(i18n("Ref BG"), m_levelBanner);
         m_levelRefBgBtn->setCheckable(true);
         m_levelRefBgBtn->setChecked(m_refBgEnabled);
+        m_levelRefBgBtn->setFocusPolicy(Qt::NoFocus);
         m_levelRefBgBtn->setCursor(Qt::PointingHandCursor);
         m_levelRefBgBtn->setToolTip(i18n("Toggle dimmed parent scene reference snapshot behind the Sub-Xsheet (Edit in Place)"));
         m_levelRefBgBtn->setStyleSheet(QStringLiteral(
@@ -594,6 +604,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
             if (m_levelBanner) m_levelBanner->raise();
         });
         m_levelBackBtn = new QPushButton(i18n("Back to Scene (Shift+Esc)"), m_levelBanner);
+        m_levelBackBtn->setFocusPolicy(Qt::NoFocus);
         m_levelBackBtn->setCursor(Qt::PointingHandCursor);
         m_levelBackBtn->setStyleSheet(QStringLiteral(
             "QPushButton { background: rgba(255,255,255,35); color: #ffffff; border: 1px solid rgba(255,255,255,95);"
@@ -604,8 +615,8 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         lay->addWidget(m_levelRefBgBtn);
         lay->addWidget(m_levelBackBtn);
         m_lastBannerStyle = -1;
-    } else if (m_levelBanner->parentWidget() != cw) {
-        m_levelBanner->setParent(cw);
+    } else if (m_levelBanner->parentWidget() != bannerHost) {
+        m_levelBanner->setParent(bannerHost);
     }
 
     KisNodeSP lvl = ctrl->activeLevel(img);
