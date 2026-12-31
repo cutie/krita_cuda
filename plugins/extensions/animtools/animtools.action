@@ -48,5 +48,6 @@
     <Action name="anim_exit_level_view"><text>OpenToonz: Back to Scene (Exit Level View)</text><shortcut>Shift+Esc</shortcut><isCheckable>false</isCheckable></Action>
     <Action name="anim_toggle_level_view"><text>OpenToonz: Enter Group / Sub-Xsheet (Toggle Level View)</text><shortcut>V, E</shortcut><isCheckable>false</isCheckable></Action>
     <Action name="anim_toggle_ref_bg"><text>OpenToonz: Toggle Ref BG (Edit in Place)</text><shortcut>V, V</shortcut><isCheckable>false</isCheckable></Action>
+    <Action name="anim_toggle_layer_onion_skin"><text>OpenToonz: Toggle Onion Skin on Active Layer / Sub-Xsheet</text><shortcut>W, O</shortcut><isCheckable>false</isCheckable></Action>
   </Actions>
 </ActionCollection>

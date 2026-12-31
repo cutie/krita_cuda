@@ -15,6 +15,7 @@
 #include <klocalizedstring.h>
 
 #include <KoColorSpace.h>
+#include "KisGpuMergeHook.h"
 #include "kis_convolution_painter.h"
 #include "kis_convolution_kernel.h"
 #include "kis_pixel_selection.h"
@@ -512,6 +513,12 @@ QRect KisFeatherSelectionFilter::changeRect(const QRect& rect, KisDefaultBoundsB
 
 void KisFeatherSelectionFilter::process(KisPixelSelectionSP pixelSelection, const QRect& rect)
 {
+    if (m_radius > 0 && pixelSelection && !rect.isEmpty() &&
+        KisGpuMergeHook::tryApplyGaussianBlur(pixelSelection.data(), rect, m_radius, m_radius,
+                                              pixelSelection->colorSpace()->channelFlags(false, true))) {
+        return;
+    }
+
     // compute horizontal kernel
     const uint kernelSize = m_radius * 2 + 1;
     Eigen::Matrix<qreal, Eigen::Dynamic, Eigen::Dynamic> gaussianMatrix(1, kernelSize);
@@ -563,6 +570,11 @@ QRect KisGrowSelectionFilter::changeRect(const QRect& rect, KisDefaultBoundsBase
 void KisGrowSelectionFilter::process(KisPixelSelectionSP pixelSelection, const QRect& rect)
 {
     if (m_xRadius <= 0 || m_yRadius <= 0) return;
+
+    if (m_xRadius == m_yRadius && pixelSelection && !rect.isEmpty() &&
+        KisGpuMergeHook::tryApplyDilateOrErodeU8(pixelSelection.data(), rect, m_xRadius, false)) {
+        return;
+    }
 
     /**
         * Much code resembles Shrink filter, so please fix bugs
@@ -690,6 +702,11 @@ QRect KisShrinkSelectionFilter::changeRect(const QRect& rect, KisDefaultBoundsBa
 void KisShrinkSelectionFilter::process(KisPixelSelectionSP pixelSelection, const QRect& rect)
 {
     if (m_xRadius <= 0 || m_yRadius <= 0) return;
+
+    if (!m_edgeLock && m_xRadius == m_yRadius && pixelSelection && !rect.isEmpty() &&
+        KisGpuMergeHook::tryApplyDilateOrErodeU8(pixelSelection.data(), rect, m_xRadius, true)) {
+        return;
+    }
 
     /*
         pretty much the same as fatten_region only different

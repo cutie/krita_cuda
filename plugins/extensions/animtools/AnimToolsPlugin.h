@@ -61,6 +61,7 @@ private Q_SLOTS:
     void slotExitLevelView();
     void slotToggleLevelView();
     void slotToggleRefBg();
+    void slotToggleLayerOnionSkin();
     void refreshLevelViewBanner();
 
 private:

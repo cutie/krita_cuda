@@ -145,6 +145,7 @@ public:
     struct OnionLayerState {
         int lastSeq{-1};
         int lastActiveFrameKey{-1};
+        int lastSpriteRev{-1};
     };
     QHash<const void *, OnionLayerState> onionLayerStates;
 
@@ -1198,16 +1199,31 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
 
         const float layerOp = float(pl->opacity()) / 255.0f;
         const int curActiveTime = ch->activeKeyframeTime(curTime);
-        const int curLayerSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
+        int curLayerSeq = pl->paintDevice() ? pl->paintDevice()->sequenceNumber() : 0;
+        int curSpriteRev = 0;
+        if (sp) {
+            if (KisNodeSP master = sp->masterPaintLayer()) {
+                if (master->paintDevice()) {
+                    curSpriteRev = master->paintDevice()->sequenceNumber();
+                }
+            } else if (KisNodeSP set = sp->drawingSet()) {
+                if (set->paintDevice()) {
+                    curSpriteRev = set->paintDevice()->sequenceNumber();
+                }
+            }
+        }
         const int curActiveFrameKey = sp ? curActiveTime : [&]() {
             KisRasterKeyframeSP ckf = ch->keyframeAt<KisRasterKeyframe>(curActiveTime);
             return ckf ? ckf->frameID() : -1;
         }();
-        // Per-frame invalidation: if the layer's sequenceNumber changed while on
+        // Per-frame invalidation: if the layer's sequenceNumber (or a Sub-Xsheet's
+        // poseRevision when edited from root via masterPaintLayer) changed while on
         // curActiveFrameKey, mark ONLY that frame's cached ghost texture stale so
         // untouched ghost frames stay hot in VRAM!
         Private::OnionLayerState &lst = d->onionLayerStates[pl];
-        if (lst.lastSeq != -1 && lst.lastSeq != curLayerSeq) {
+        const bool seqChanged = (lst.lastSeq != -1 && lst.lastSeq != curLayerSeq);
+        const bool revChanged = (sp && lst.lastSpriteRev != -1 && lst.lastSpriteRev != curSpriteRev);
+        if (seqChanged || revChanged) {
             const int dirtyFrameKey = (lst.lastActiveFrameKey >= 0) ? lst.lastActiveFrameKey : curActiveFrameKey;
             for (auto &e : d->onionTexCache) {
                 if (e.key.node == pl && (dirtyFrameKey < 0 || e.key.frameKey == dirtyFrameKey)) {
@@ -1216,6 +1232,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
             }
         }
         lst.lastSeq = curLayerSeq;
+        lst.lastSpriteRev = curSpriteRev;
         lst.lastActiveFrameKey = curActiveFrameKey;
 
         auto resolveGhost = [&](int ghostTime) -> Private::OnionTexEntry * {

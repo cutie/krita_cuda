@@ -2544,9 +2544,13 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     KisTransparencyMaskSP activeTM = findSingleTransparencyMask(paintLayer, &unsupportedMask);
     if (unsupportedMask) return reject("unsupported_mask_on_active");
 
+    QElapsedTimer tBegin;
+    const bool profBegin = KisGpuProfiler::enabled();
+    if (profBegin) tBegin.start();
     GpuSessionRegistry *reg = GpuSessionRegistry::instance();
     std::shared_ptr<GpuImageResidency> imgRes = reg->getOrCreateImage(image.data());
     imgRes->waitPendingProjFlush();
+    const double waitMs = profBegin ? (tBegin.nsecsElapsed() * 1e-6) : 0.0;
 
     QVector<QVector<LayerStackEntry>> belowByLevel(1);
     QVector<LayerStackEntry> above;
@@ -2555,6 +2559,7 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
                                           belowByLevel, above, ancestorGroups)) {
         return reject(err);
     }
+    const double buildMs = profBegin ? (tBegin.nsecsElapsed() * 1e-6 - waitMs) : 0.0;
 
     auto session = std::make_shared<KisGpuStrokeSession>();
     Private *d = session->m_d;
@@ -2676,14 +2681,16 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     d->ancestorGroups = std::move(ancestorGroups);
     d->active = true;
 
-    if (KisGpuProfiler::enabled()) {
-        KisGpuProfiler::log("STROKE_BEGIN paintOp=%s layer=%s img=%dx%d cs=%s mode=%s below=%d above=%d sel=%d tm=%d",
+    if (profBegin) {
+        const double totalMs = tBegin.nsecsElapsed() * 1e-6;
+        KisGpuProfiler::log("STROKE_BEGIN paintOp=%s layer=%s img=%dx%d cs=%s mode=%s below=%d above=%d sel=%d tm=%d wait=%.2fms build=%.2fms total=%.2fms",
                             qPrintable(paintOpId), qPrintable(paintLayer->name()),
                             image->width(), image->height(),
                             qPrintable(image->colorSpace()->id()),
                             hasIndirectPainting ? "wash" : "buildup",
                             d->belowLayers.size(), d->aboveLayers.size(),
-                            d->selectionMirror ? 1 : 0, d->activeTransMaskMirror ? 1 : 0);
+                            d->selectionMirror ? 1 : 0, d->activeTransMaskMirror ? 1 : 0,
+                            waitMs, buildMs, totalMs);
     }
 
     {

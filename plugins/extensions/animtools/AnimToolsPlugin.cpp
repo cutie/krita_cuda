@@ -89,6 +89,7 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
     bind(QStringLiteral("anim_exit_level_view"), &AnimToolsPlugin::slotExitLevelView);
     bind(QStringLiteral("anim_toggle_level_view"), &AnimToolsPlugin::slotToggleLevelView);
     bind(QStringLiteral("anim_toggle_ref_bg"), &AnimToolsPlugin::slotToggleRefBg);
+    bind(QStringLiteral("anim_toggle_layer_onion_skin"), &AnimToolsPlugin::slotToggleLayerOnionSkin);
 
     connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
             this, [this](bool, KisNodeSP, int) { refreshLevelViewBanner(); });
@@ -443,6 +444,19 @@ void AnimToolsPlugin::slotToggleRefBg()
     }
     if (viewManager() && viewManager()->canvasBase()) {
         viewManager()->canvasBase()->updateCanvas();
+    }
+}
+
+void AnimToolsPlugin::slotToggleLayerOnionSkin()
+{
+    if (!viewManager()) return;
+    KisNodeSP active = viewManager()->activeNode();
+    if (!active) return;
+    if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(active.data())) {
+        pl->setOnionSkinEnabled(!pl->onionSkinEnabled());
+        if (viewManager()->canvasBase()) {
+            viewManager()->canvasBase()->updateCanvas();
+        }
     }
 }
 
