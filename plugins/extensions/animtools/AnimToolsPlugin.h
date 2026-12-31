@@ -75,8 +75,11 @@ private:
     QPointer<AnimTimelineRuler> m_ruler;
     QPointer<QWidget> m_levelBanner;
     QPointer<QLabel> m_levelBannerLabel;
+    QPointer<QPushButton> m_levelRefBgBtn;
     QPointer<QPushButton> m_levelBackBtn;
+    QPointer<QWidget> m_refBgOverlay;
     QPointer<QWidget> m_bannerCanvasWidget;
+    bool m_refBgEnabled {false};
     int m_lastBannerStyle {-1};
     bool m_refreshingBanner {false};
 

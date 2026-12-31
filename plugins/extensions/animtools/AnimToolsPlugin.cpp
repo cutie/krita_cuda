@@ -9,6 +9,7 @@
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QPainter>
 #include <QPushButton>
 #include <QTimer>
 #include <klocalizedstring.h>
@@ -22,6 +23,7 @@
 #include <kis_action.h>
 #include <kis_action_manager.h>
 #include <kis_canvas2.h>
+#include <kis_coordinates_converter.h>
 #include <kis_group_layer.h>
 #include <kis_image.h>
 #include <kis_image_animation_interface.h>
@@ -471,11 +473,54 @@ void AnimToolsPlugin::slotToggleLevelView()
 
 bool AnimToolsPlugin::eventFilter(QObject *obj, QEvent *ev)
 {
-    if (obj == m_bannerCanvasWidget.data() && ev->type() == QEvent::Resize) {
-        positionLevelViewBanner();
+    if (obj == m_bannerCanvasWidget.data()) {
+        if (ev->type() == QEvent::Resize) {
+            positionLevelViewBanner();
+            if (m_refBgOverlay) {
+                m_refBgOverlay->setGeometry(m_bannerCanvasWidget->rect());
+                m_refBgOverlay->update();
+            }
+        } else if (m_refBgEnabled && m_refBgOverlay && m_refBgOverlay->isVisible() &&
+                   (ev->type() == QEvent::Paint || ev->type() == QEvent::Wheel ||
+                    ev->type() == QEvent::MouseMove || ev->type() == QEvent::TabletMove)) {
+            m_refBgOverlay->update();
+        }
     }
     return KisActionPlugin::eventFilter(obj, ev);
 }
+
+namespace {
+class RefBgOverlayWidget : public QWidget
+{
+public:
+    RefBgOverlayWidget(KisViewManager *vm, QWidget *parent)
+        : QWidget(parent), m_vm(vm)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        if (!m_vm || !m_vm->image() || !m_vm->canvasBase()) return;
+        const QImage snap = KisLevelViewController::instance()->parentSnapshot(m_vm->image());
+        if (snap.isNull()) return;
+        const KisCoordinatesConverter *conv = m_vm->canvasBase()->coordinatesConverter();
+        if (!conv) return;
+
+        QPainter p(this);
+        p.setOpacity(0.30);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.setTransform(conv->imageToWidgetTransform());
+        p.drawImage(m_vm->image()->bounds(), snap);
+    }
+
+private:
+    QPointer<KisViewManager> m_vm;
+};
+} // namespace
 
 void AnimToolsPlugin::positionLevelViewBanner()
 {
@@ -498,6 +543,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
 
     if (!img || !cw || !ctrl->isInLevelView(img)) {
         if (m_levelBanner) m_levelBanner->hide();
+        if (m_refBgOverlay) m_refBgOverlay->hide();
         m_refreshingBanner = false;
         return;
     }
@@ -508,6 +554,19 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         m_bannerCanvasWidget->installEventFilter(this);
     }
 
+    if (!m_refBgOverlay) {
+        m_refBgOverlay = new RefBgOverlayWidget(viewManager(), cw);
+    } else if (m_refBgOverlay->parentWidget() != cw) {
+        m_refBgOverlay->setParent(cw);
+    }
+    m_refBgOverlay->setGeometry(cw->rect());
+    if (m_refBgEnabled) {
+        m_refBgOverlay->show();
+        m_refBgOverlay->update();
+    } else {
+        m_refBgOverlay->hide();
+    }
+
     if (!m_levelBanner) {
         m_levelBanner = new QWidget(cw);
         auto *lay = new QHBoxLayout(m_levelBanner);
@@ -516,6 +575,24 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         m_levelBannerLabel = new QLabel(m_levelBanner);
         m_levelBannerLabel->setStyleSheet(QStringLiteral(
             "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
+        m_levelRefBgBtn = new QPushButton(i18n("Ref BG"), m_levelBanner);
+        m_levelRefBgBtn->setCheckable(true);
+        m_levelRefBgBtn->setChecked(m_refBgEnabled);
+        m_levelRefBgBtn->setCursor(Qt::PointingHandCursor);
+        m_levelRefBgBtn->setToolTip(i18n("Toggle dimmed parent scene reference snapshot behind the Sub-Xsheet (Edit in Place)"));
+        m_levelRefBgBtn->setStyleSheet(QStringLiteral(
+            "QPushButton { background: rgba(255,255,255,22); color: #ffffff; border: 1px solid rgba(255,255,255,75);"
+            " border-radius: 4px; padding: 3px 9px; font-weight: bold; }"
+            "QPushButton:checked { background: rgba(110,235,140,120); color: #11161d; border-color: rgba(110,235,140,220); }"
+            "QPushButton:hover { background: rgba(255,255,255,55); }"));
+        connect(m_levelRefBgBtn, &QPushButton::toggled, this, [this](bool on) {
+            m_refBgEnabled = on;
+            if (m_refBgOverlay) {
+                if (on) { m_refBgOverlay->show(); m_refBgOverlay->update(); }
+                else { m_refBgOverlay->hide(); }
+            }
+            if (m_levelBanner) m_levelBanner->raise();
+        });
         m_levelBackBtn = new QPushButton(i18n("Back to Scene (Shift+Esc)"), m_levelBanner);
         m_levelBackBtn->setCursor(Qt::PointingHandCursor);
         m_levelBackBtn->setStyleSheet(QStringLiteral(
@@ -524,6 +601,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
             "QPushButton:hover { background: rgba(255,255,255,65); }"));
         connect(m_levelBackBtn, &QPushButton::clicked, this, &AnimToolsPlugin::slotExitLevelView);
         lay->addWidget(m_levelBannerLabel);
+        lay->addWidget(m_levelRefBgBtn);
         lay->addWidget(m_levelBackBtn);
         m_lastBannerStyle = -1;
     } else if (m_levelBanner->parentWidget() != cw) {

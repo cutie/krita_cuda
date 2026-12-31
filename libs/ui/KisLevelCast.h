@@ -120,6 +120,7 @@ public:
     bool isInLevelView(KisImageSP image) const;
     KisNodeSP activeLevel(KisImageSP image) const;
     int savedSceneTime(KisImageSP image) const;
+    QImage parentSnapshot(KisImageSP image) const;
 
     void enterLevelView(KisViewManager *vm, KisNodeSP levelNode, int drawingTime);
     void switchLevelDrawing(KisViewManager *vm, KisNodeSP levelNode, int drawingTime);
@@ -136,6 +137,7 @@ private:
         KisNodeWSP levelNode;
         int savedTime = 0;
         KisNodeWSP savedNode;
+        QImage parentSnapshot;
     };
     struct State {
         bool active = false;
@@ -143,6 +145,7 @@ private:
         KisNodeWSP savedSceneNode;
         KisNodeWSP levelNode;
         int currentDrawing = 0;
+        QImage parentSnapshot;
         QVector<Frame> parentStack;
     };
     QHash<const KisImage *, State> m_states;

@@ -795,16 +795,42 @@ int KisLevelViewController::savedSceneTime(KisImageSP image) const
     return (it != m_states.constEnd()) ? it->savedSceneTime : 0;
 }
 
+QImage KisLevelViewController::parentSnapshot(KisImageSP image) const
+{
+    if (!image) return QImage();
+    auto it = m_states.constFind(image.data());
+    return (it != m_states.constEnd() && it->active) ? it->parentSnapshot : QImage();
+}
+
+static QImage captureParentSnapshot(KisImageSP img)
+{
+    if (!img || !img->projection()) return QImage();
+    const QRect b = img->bounds();
+    if (b.isEmpty()) return QImage();
+    // Cap snapshot at 1600px on longest side so capture & overlay repaint stay instantaneous
+    const int maxDim = qMax(b.width(), b.height());
+    if (maxDim > 1600) {
+        const qreal k = 1600.0 / qreal(maxDim);
+        return img->projection()->createThumbnailUncached(qMax(1, qRound(b.width() * k)),
+                                                          qMax(1, qRound(b.height() * k)), b);
+    }
+    return img->projection()->convertToQImage(nullptr, b.x(), b.y(), b.width(), b.height());
+}
+
 void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelNode, int drawingTime)
 {
     if (!vm || !vm->image() || !levelNode) return;
     KisImageSP img = vm->image();
     State &st = m_states[img.data()];
 
+    const bool switchingLevel = (!st.active || !img->isolationRootNode() || st.levelNode.toStrongRef() != levelNode);
+    const QImage snap = switchingLevel ? captureParentSnapshot(img) : QImage();
+
     if (!st.active || !img->isolationRootNode()) {
         st.savedSceneTime = img->animationInterface()->currentUITime();
         st.savedSceneNode = vm->activeNode();
         st.parentStack.clear();
+        st.parentSnapshot = snap;
         st.active = true;
     } else {
         KisNodeSP curLvl = st.levelNode.toStrongRef();
@@ -813,7 +839,9 @@ void KisLevelViewController::enterLevelView(KisViewManager *vm, KisNodeSP levelN
             f.levelNode = curLvl;
             f.savedTime = img->animationInterface()->currentUITime();
             f.savedNode = vm->activeNode();
+            f.parentSnapshot = st.parentSnapshot;
             st.parentStack.append(f);
+            st.parentSnapshot = snap;
         }
     }
     st.levelNode = levelNode;
@@ -898,6 +926,7 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
         }
         it->levelNode = parentLvl;
         it->currentDrawing = qMax(0, parentFrame.savedTime);
+        it->parentSnapshot = parentFrame.parentSnapshot;
 
         KisNodeSP targetToActivate = (parentFrame.savedNode.isValid() && parentFrame.savedNode->refCount() > 0)
             ? parentFrame.savedNode.toStrongRef() : KisNodeSP();
@@ -936,6 +965,7 @@ void KisLevelViewController::exitLevelView(KisViewManager *vm, bool restoreScene
     KisNodeSP restoreNode = it->savedSceneNode.toStrongRef();
     it->active = false;
     it->levelNode = KisNodeWSP();
+    it->parentSnapshot = QImage();
     it->parentStack.clear();
 
     if (img->isolationRootNode()) {
