@@ -579,20 +579,24 @@ QVariant KisNodeModel::data(const QModelIndex &index, int role) const
         if (!m_d->pendingProperties.isEmpty() && (!m_d->image || m_d->image->isIdle(true))) {
             m_d->pendingProperties.clear();
         }
-        if (m_d->pendingProperties.isEmpty()) {
-            return !node->visible(true);
-        }
+        const KisNodeSP isoRoot = m_d->image ? m_d->image->isolationRootNode() : KisNodeSP();
         const QString visId = KisLayerPropertiesIcons::visible.id();
         for (KisNodeSP cur = node; cur; cur = cur->parent()) {
-            auto pendingIt = m_d->pendingProperties.constFind(cur.data());
-            if (pendingIt != m_d->pendingProperties.constEnd()) {
-                auto ov = pendingIt.value().constFind(visId);
-                if (ov != pendingIt.value().constEnd()) {
-                    if (!ov.value().toBool()) return true;
-                    continue;
+            if (!m_d->pendingProperties.isEmpty()) {
+                auto pendingIt = m_d->pendingProperties.constFind(cur.data());
+                if (pendingIt != m_d->pendingProperties.constEnd()) {
+                    auto ov = pendingIt.value().constFind(visId);
+                    if (ov != pendingIt.value().constEnd()) {
+                        if (!ov.value().toBool()) return true;
+                        if (isoRoot && cur == isoRoot) break;
+                        continue;
+                    }
                 }
             }
             if (!cur->visible(false)) return true;
+            // Inside isolation / OpenToonz Level View, don't walk above the isolated root
+            // (otherwise the hidden "__Levels__" container grays out every layer inside).
+            if (isoRoot && cur == isoRoot) break;
         }
         return false;
     }
