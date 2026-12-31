@@ -307,18 +307,16 @@ void KisSelectLayerAction::inputEvent(QEvent *event)
             d->lastPressTimer.invalidate();
             d->lastPressNode = KisNodeWSP();
             if (auto *sp = qobject_cast<KisSpriteLayer *>(hit.data())) {
-                if (sp->isSymbolGroup()) {
-                    if (KisNodeSP set = sp->drawingSet()) {
-                        KisViewManager *vm = inputManager()->canvas()->viewManager();
-                        const int curTime = (img && img->animationInterface())
-                            ? img->animationInterface()->currentTime() : 0;
-                        const int drw = sp->drawingAt(curTime);
-                        QTimer::singleShot(0, vm, [vm, set, drw]() {
-                            if (vm) {
-                                KisLevelViewController::instance()->enterLevelView(vm, set, drw >= 0 ? drw : 0);
-                            }
-                        });
-                    }
+                if (KisNodeSP set = sp->drawingSet()) {
+                    KisViewManager *vm = inputManager()->canvas()->viewManager();
+                    const int curTime = (img && img->animationInterface())
+                        ? img->animationInterface()->currentTime() : 0;
+                    const int drw = sp->drawingAt(curTime);
+                    QTimer::singleShot(0, vm, [vm, set, drw]() {
+                        if (vm) {
+                            KisLevelViewController::instance()->enterLevelView(vm, set, drw >= 0 ? drw : 0);
+                        }
+                    });
                 }
             }
         } else {

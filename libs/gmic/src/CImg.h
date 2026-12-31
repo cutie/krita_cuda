@@ -36926,6 +36926,13 @@ namespace cimg_library {
         throw CImgInstanceException(_cimg_instance
                                     "RGBtoHSI(): Instance is not a RGB image.",
                                     cimg_instance);
+#ifdef HAVE_KRITA_CUDA_GMIC
+      if (std::is_same<T, float>::value &&
+          kritaGmicCudaColorSpace(reinterpret_cast<float*>(_data),
+                                  (int)(_width*_height*_depth), (int)_spectrum, 10, true)) {
+        return *this;
+      }
+#endif
 
       T *p1 = data(0,0,0,0), *p2 = data(0,0,0,1), *p3 = data(0,0,0,2);
       const longT whd = (longT)width()*height()*depth();
@@ -36960,6 +36967,13 @@ namespace cimg_library {
         throw CImgInstanceException(_cimg_instance
                                     "HSItoRGB(): Instance is not a HSI image.",
                                     cimg_instance);
+#ifdef HAVE_KRITA_CUDA_GMIC
+      if (std::is_same<T, float>::value &&
+          kritaGmicCudaColorSpace(reinterpret_cast<float*>(_data),
+                                  (int)(_width*_height*_depth), (int)_spectrum, 11, true)) {
+        return *this;
+      }
+#endif
 
       T *p1 = data(0,0,0,0), *p2 = data(0,0,0,1), *p3 = data(0,0,0,2);
       const longT whd = (longT)width()*height()*depth();
@@ -37000,6 +37014,13 @@ namespace cimg_library {
         throw CImgInstanceException(_cimg_instance
                                     "RGBtoHSL(): Instance is not a RGB image.",
                                     cimg_instance);
+#ifdef HAVE_KRITA_CUDA_GMIC
+      if (std::is_same<T, float>::value &&
+          kritaGmicCudaColorSpace(reinterpret_cast<float*>(_data),
+                                  (int)(_width*_height*_depth), (int)_spectrum, 8, true)) {
+        return *this;
+      }
+#endif
 
       T *p1 = data(0,0,0,0), *p2 = data(0,0,0,1), *p3 = data(0,0,0,2);
       const longT whd = (longT)width()*height()*depth();
@@ -37033,6 +37054,13 @@ namespace cimg_library {
         throw CImgInstanceException(_cimg_instance
                                     "HSLtoRGB(): Instance is not a HSL image.",
                                     cimg_instance);
+#ifdef HAVE_KRITA_CUDA_GMIC
+      if (std::is_same<T, float>::value &&
+          kritaGmicCudaColorSpace(reinterpret_cast<float*>(_data),
+                                  (int)(_width*_height*_depth), (int)_spectrum, 9, true)) {
+        return *this;
+      }
+#endif
 
       T *p1 = data(0,0,0,0), *p2 = data(0,0,0,1), *p3 = data(0,0,0,2);
       const longT whd = (longT)width()*height()*depth();
@@ -37757,7 +37785,7 @@ namespace cimg_library {
       if (is_empty()) return CImg<T>(sx,sy,sz,sc,(T)0);
 #ifdef HAVE_KRITA_CUDA_GMIC
       if (std::is_same<T, float>::value && _depth==1 && sz==1 && sc==_spectrum &&
-          interpolation_type>=1 && interpolation_type<=3) {
+          ((interpolation_type>=1 && interpolation_type<=3) || interpolation_type==5)) {
         CImg<T> gpuRes(sx,sy,1,sc);
         if (kritaGmicCudaResize2D(reinterpret_cast<const float*>(_data),
                                   (int)_width, (int)_height, (int)_spectrum,

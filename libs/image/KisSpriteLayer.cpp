@@ -221,7 +221,7 @@ KisSpriteLayer::~KisSpriteLayer()
 
 QIcon KisSpriteLayer::icon() const
 {
-    return KisIconUtils::loadIcon("spriteLayer");
+    return KisIconUtils::loadIcon(isSymbolGroup() ? "groupLayer" : "spriteLayer");
 }
 
 void KisSpriteLayer::setImage(KisImageWSP image)
