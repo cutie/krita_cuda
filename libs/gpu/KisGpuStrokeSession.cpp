@@ -2088,8 +2088,15 @@ bool KisGpuStrokeSession::canAccelerateStroke(KisImageSP image, KisNodeSP target
     findSingleTransparencyMask(paintLayer, &unsupportedMask);
     if (unsupportedMask) return false;
 
-    const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
-    if (image->isolationRootNode() && !isolatedSelf) return false;
+    KisNode *isoRoot = image->isolationRootNode().data();
+    const bool isolatedSelf = (isoRoot == paintLayer);
+    if (isoRoot && !isolatedSelf) {
+        bool isDesc = false;
+        for (KisNode *p = paintLayer->parent().data(); p; p = p->parent().data()) {
+            if (p == isoRoot) { isDesc = true; break; }
+        }
+        if (!isDesc) return false;
+    }
 
     // The same checks tryBeginStroke makes, so Instant Preview is only
     // bypassed for strokes the GPU will actually take.
@@ -2242,12 +2249,15 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
 {
     belowByLevel = QVector<QVector<LayerStackEntry>>(1);
     if (!isolatedSelf) {
-        // chain[0] = paintLayer, chain.last() = direct child of rootLayer
+        KisNode *topContainer = image->isolationRootNode()
+            ? image->isolationRootNode().data()
+            : image->rootLayer().data();
+        // chain[0] = paintLayer, chain.last() = direct child of topContainer
         QVector<KisNode *> chain;
         chain.append(paintLayer);
         KisNode *curParent = paintLayer->parent().data();
         int isolatedLevels = 0;
-        while (curParent && curParent != image->rootLayer().data()) {
+        while (curParent && curParent != topContainer) {
             KisGroupLayer *g = qobject_cast<KisGroupLayer *>(curParent);
             bool badGroupMask = false;
             if (!canFlattenAncestorGroup(g, image->colorSpace(), &badGroupMask)) {
@@ -2258,7 +2268,7 @@ static const char *buildLayerStack(KisImageSP image, KisPaintLayer *paintLayer, 
             chain.append(g);
             curParent = g->parent().data();
         }
-        if (curParent != image->rootLayer().data()) {
+        if (curParent != topContainer) {
             return ("detached_layer");
         }
         if (isolatedLevels > KisCuda::MAX_GROUP_DEPTH) {
@@ -2448,8 +2458,15 @@ std::shared_ptr<KisGpuStrokeSession> KisGpuStrokeSession::tryBeginStroke(KisImag
     if (!paintLayer->visible()) return reject("layer_hidden");
     if (paintLayer->hasClones()) return reject("layer_has_clones");
     const bool activeLayerStyle = (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled());
-    const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
-    if (image->isolationRootNode() && !isolatedSelf) return reject("isolation_other_node");
+    KisNode *isoRoot = image->isolationRootNode().data();
+    const bool isolatedSelf = (isoRoot == paintLayer);
+    if (isoRoot && !isolatedSelf) {
+        bool isDesc = false;
+        for (KisNode *p = paintLayer->parent().data(); p; p = p->parent().data()) {
+            if (p == isoRoot) { isDesc = true; break; }
+        }
+        if (!isDesc) return reject("isolation_other_node");
+    }
     if (*paintLayer->colorSpace() != *image->colorSpace()) return reject("layer_cs_mismatch");
 
     const KisGpuPixelFormat gpuFmt = kisGpuFormatFromColorSpace(image->colorSpace());
@@ -3376,8 +3393,15 @@ bool KisGpuStrokeSession::canAccelerateTransform(KisImageSP image, KisNodeSP tar
     KisPaintLayer *paintLayer = qobject_cast<KisPaintLayer *>(targetNode.data());
     if (!paintLayer || qobject_cast<KisSpriteLayer *>(targetNode.data()) || !paintLayer->visible() || paintLayer->hasClones()) return false;
     if (paintLayer->layerStyle() && paintLayer->layerStyle()->isEnabled()) return false;
-    const bool isolatedSelf = (image->isolationRootNode().data() == paintLayer);
-    if (image->isolationRootNode() && !isolatedSelf) return false;
+    KisNode *isoRoot = image->isolationRootNode().data();
+    const bool isolatedSelf = (isoRoot == paintLayer);
+    if (isoRoot && !isolatedSelf) {
+        bool isDesc = false;
+        for (KisNode *p = paintLayer->parent().data(); p; p = p->parent().data()) {
+            if (p == isoRoot) { isDesc = true; break; }
+        }
+        if (!isDesc) return false;
+    }
     if (*paintLayer->colorSpace() != *image->colorSpace()) return false;
 
     const KisGpuPixelFormat gpuFmt = kisGpuFormatFromColorSpace(image->colorSpace());
