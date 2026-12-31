@@ -1096,27 +1096,27 @@ int KisLinkedPaletteManager::indexExistingLevelFromPalette(KisImageSP image,
     return indexedFrames;
 }
 
-void KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
-                                                KisPaintLayer *layer,
-                                                const KisLinkedPalette &palette,
-                                                int styleIdFilter,
-                                                KUndo2Command *undoParent,
-                                                bool currentFrameOnly)
+QRect KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
+                                                 KisPaintLayer *layer,
+                                                 const KisLinkedPalette &palette,
+                                                 int styleIdFilter,
+                                                 KUndo2Command *undoParent,
+                                                 bool currentFrameOnly)
 {
-    if (!image || !layer || !layer->paintDevice()) return;
+    if (!image || !layer || !layer->paintDevice()) return QRect();
     QHash<quint16, QColor> styleColors;
     for (const KisLinkedStyle &s : palette.styles) {
         if (styleIdFilter > 0 && s.id != styleIdFilter) continue;
         const QColor c = palette.effectiveColor(s.id);
         if (c.isValid()) styleColors.insert(quint16(s.id), c);
     }
-    if (styleColors.isEmpty()) return;
+    if (styleColors.isEmpty()) return QRect();
 
     KisPaintDeviceSP dev = layer->paintDevice();
     QRect dirtyRect;
 
     if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(layer->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
-        if (!dev->framesInterface()) return;
+        if (!dev->framesInterface()) return QRect();
         const int curTime = image->animationInterface() ? image->animationInterface()->currentUITime() : 0;
         const int curFid = currentLayerFrameId(layer);
         QSet<int> doneIds;
@@ -1216,6 +1216,7 @@ void KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
             image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
         }
     }
+    return dirtyRect;
 }
 
 void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
@@ -1254,6 +1255,11 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
 
     QSet<QString> touchedLevelUuids;
     QSet<QString> recoloredLayerUuids;
+    QRect totalDirtyRect;
+    qreal layersTotalMs = 0.0;
+    qreal spriteTotalMs = 0.0;
+    int spritesDirtied = 0;
+
     auto recolorConcreteLayer = [&](KisPaintLayer *pl) {
         if (!pl || qobject_cast<KisSpriteLayer *>(pl)) return;
         if (currentFrameOnly && !pl->visible(false)) return;
@@ -1263,9 +1269,10 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         ++layersRecolored;
         QElapsedTimer tL;
         if (prof) tL.start();
-        recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent, currentFrameOnly);
+        const QRect drc = recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent, currentFrameOnly);
         if (prof) {
             const qreal lms = tL.nsecsElapsed() * 1e-6;
+            layersTotalMs += lms;
             if (lms >= 5.0) {
                 static const QString s_logPath = qEnvironmentVariable("KRITA_GPU_PROFILE_LOG", QStringLiteral("/tmp/krita_gpu_profile.log"));
                 QFile f(s_logPath);
@@ -1275,9 +1282,13 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
                 }
             }
         }
-        touchedLevelUuids.insert(uid);
-        for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
-            touchedLevelUuids.insert(p->uuid().toString());
+        if (!drc.isEmpty()) {
+            totalDirtyRect |= drc;
+            touchedLevelUuids.insert(uid);
+            for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
+                if (p == image->root() || p->name() == QLatin1String("__Levels__")) break;
+                touchedLevelUuids.insert(p->uuid().toString());
+            }
         }
     };
 
@@ -1304,16 +1315,20 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     // NEVER call sp->exactBounds() during live drag — on deeply nested Sub-Xsheets it
     // recursively walks every child's exactBounds() and burns ~840ms per tick!
     if (!touchedLevelUuids.isEmpty() && (!currentFrameOnly || !image->isolationRootNode())) {
-        const QRect imgBounds = image->bounds();
+        QElapsedTimer tSp;
+        if (prof) tSp.start();
+        const QRect useDirty = totalDirtyRect.isEmpty() ? image->bounds() : totalDirtyRect;
         KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
             if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
                 if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
                     if (currentFrameOnly) {
                         if (sp->visible(false)) {
-                            sp->setDirty(imgBounds);
+                            sp->setDirty(useDirty);
+                            ++spritesDirtied;
                         }
                     } else {
                         sp->resyncAll();
+                        ++spritesDirtied;
                     }
                 }
             }
@@ -1321,17 +1336,21 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         if (!currentFrameOnly) {
             image->refreshGraphAsync();
         }
+        if (prof) spriteTotalMs = tSp.nsecsElapsed() * 1e-6;
     }
 
     if (prof) {
         static const QString s_logPath = qEnvironmentVariable("KRITA_GPU_PROFILE_LOG", QStringLiteral("/tmp/krita_gpu_profile.log"));
         QFile f(s_logPath);
         if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-            f.write(QStringLiteral("[PALETTE_RECOLOR] curOnly=%1 sid=%2 checked=%3 recolored=%4 ms=%5\n")
+            f.write(QStringLiteral("[PALETTE_RECOLOR] curOnly=%1 sid=%2 checked=%3 recolored=%4 layersMs=%5 spriteMs=%6 sprites=%7 totalMs=%8\n")
                         .arg(currentFrameOnly ? 1 : 0)
                         .arg(styleIdFilter)
                         .arg(layersChecked)
                         .arg(layersRecolored)
+                        .arg(layersTotalMs, 0, 'f', 2)
+                        .arg(spriteTotalMs, 0, 'f', 2)
+                        .arg(spritesDirtied)
                         .arg(tRecolor.nsecsElapsed() * 1e-6, 0, 'f', 2)
                         .toUtf8());
         }

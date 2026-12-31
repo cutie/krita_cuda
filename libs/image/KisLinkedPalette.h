@@ -133,12 +133,12 @@ private:
     KisPaintDeviceSP ensureIndexDevice(KisImageSP image, KisNode *layer, int frameId);
     KisPaintDeviceSP loadIndexDeviceIfPresent(KisImageSP image, KisNode *layer, int frameId);
     void persistIndexDevice(KisImageSP image, KisNode *layer, int frameId, KisPaintDeviceSP idxDev);
-    void recolorPaintLayer(KisImageSP image,
-                           KisPaintLayer *layer,
-                           const KisLinkedPalette &palette,
-                           int styleIdFilter,
-                           KUndo2Command *undoParent,
-                           bool currentFrameOnly);
+    QRect recolorPaintLayer(KisImageSP image,
+                            KisPaintLayer *layer,
+                            const KisLinkedPalette &palette,
+                            int styleIdFilter,
+                            KUndo2Command *undoParent,
+                            bool currentFrameOnly);
 
     mutable QRecursiveMutex m_mutex;
     QString m_activePaletteId;
