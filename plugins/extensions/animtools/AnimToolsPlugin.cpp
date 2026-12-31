@@ -453,9 +453,16 @@ void AnimToolsPlugin::slotToggleLayerOnionSkin()
     KisNodeSP active = viewManager()->activeNode();
     if (!active) return;
     if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(active.data())) {
-        pl->setOnionSkinEnabled(!pl->onionSkinEnabled());
+        const bool next = !pl->onionSkinEnabled();
+        pl->setOnionSkinEnabled(next);
         if (viewManager()->canvasBase()) {
             viewManager()->canvasBase()->updateCanvas();
+        }
+        if (viewManager()->mainWindow()) {
+            viewManager()->showFloatingMessage(
+                next ? i18n("Onion Skin ON: %1", pl->name())
+                     : i18n("Onion Skin OFF: %1", pl->name()),
+                QIcon(), 1200, KisFloatingMessage::Low);
         }
     }
 }

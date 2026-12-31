@@ -1037,12 +1037,38 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         return;
     }
 
+    auto hasOnionSkinRecursive = [&](auto &&self, KisNode *n) -> bool {
+        if (!n || !n->visible(false)) return false;
+        if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n)) {
+            if (pl->onionSkinEnabled() && pl->decorationsVisible()) return true;
+            if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl)) {
+                if (KisNodeSP set = sp->drawingSet()) {
+                    return self(self, set.data());
+                }
+            }
+            return false;
+        }
+        for (KisNodeSP c = n->firstChild(); c; c = c->nextSibling()) {
+            if (self(self, c.data())) return true;
+        }
+        return false;
+    };
+
     QVector<KisPaintLayer *> onionLayers;
     std::function<void(KisNode *)> collect = [&](KisNode *n) {
         if (!n || !n->visible(false)) return;
         if (n != scopeRoot.data() && KisLevelCast::isLevelsRoot(n)) return;
         if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n)) {
-            if (pl->onionSkinEnabled() && pl->decorationsVisible()) {
+            const bool direct = pl->onionSkinEnabled() && pl->decorationsVisible();
+            bool nested = false;
+            if (!direct) {
+                if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(pl)) {
+                    if (KisNodeSP set = sp->drawingSet()) {
+                        nested = hasOnionSkinRecursive(hasOnionSkinRecursive, set.data());
+                    }
+                }
+            }
+            if (direct || nested) {
                 onionLayers.append(pl);
             }
             return;
