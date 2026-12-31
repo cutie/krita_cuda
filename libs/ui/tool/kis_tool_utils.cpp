@@ -425,7 +425,7 @@ namespace KisToolUtils {
             } else if (blockedNoIndirectPainting && qobject_cast<KisSpriteLayer *>(node.data())) {
                 KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(node.data());
                 if (sp->isSymbolGroup()) {
-                    message = i18n("Multi-layer symbol: edit the layers inside its symbol group in the Layers docker.");
+                    message = i18n("Sub-Xsheet: enter it (V, E) or designate an editable master layer inside it.");
                 } else {
                     message = i18n("Sprite layer: paint in Wash Mode to edit the shared drawing directly (even while posed), "
                                    "or paint on the drawing set layer.");

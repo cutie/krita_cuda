@@ -1163,6 +1163,7 @@ bool KisSpriteLayer::isPosed() const
 
 bool KisSpriteLayer::supportsNonIndirectPainting() const
 {
+    if (isSymbolGroup() && masterPaintLayer()) return true;
     if (isPosed()) return false;
     if (isSymbolGroup()) return false;
     KisPaintDeviceSP dev = paintDevice();

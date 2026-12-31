@@ -478,7 +478,7 @@ void SpriteDock::refreshMode()
                                 : i18n("Click: edit this drawing (it is shown from the current frame on). "
                                        "Double-click: rename."));
     m_editInfo->setText(s->isSymbolGroup()
-        ? i18n("<b>Multi-layer symbol:</b> paint on layers inside <b>%1</b> in the Layers docker — all instances update live.",
+        ? i18n("<b>Sub-Xsheet (%1):</b> enter it (V, E) to edit its inner layers, or paint directly on its master layer — all instances update live.",
                s->drawingSet() ? s->drawingSet()->name() : QString())
         : i18n("Switch back to <b>Animate</b> to pose the sprite again."));
 }
