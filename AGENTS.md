@@ -32,3 +32,17 @@ Now that `gmic` + `CImg.h` are vendored directly in `3rdparty_vendor/gmic/src/`,
   - Morphological ops (`erode`, `dilate`, `distance`)
 - Keep `CImg` host/device residency lazy (sync to CPU only when a non-ported script instruction or math-parser expression reads host memory).
 - Expose a zero-copy GPU buffer handoff between `libkritagpu` (`KisGpuStrokeSession` / `KisGpuLayerMirror`) and custom `libgmic` so layers already in VRAM never bounce through system RAM.
+
+## Future Plan: GPU-Authoritative Compositor
+
+Goal: make VRAM the primary source of truth so painting, transforms, onion skins, layer styles, and OpenToonz animation tools run end-to-end in a CUDA/GL context without CPU↔GPU ping-pong or implicit sequential state glitches (`projection()`, `sequenceNumber()`, `exactBounds()`, `setDirty()`).
+
+1. **Coalesce CPU dirty blast radius (near-term, low risk):**
+   - Tight `oldBounds | newBounds` dirty rects and batched multi-channel updates (e.g. `KisSpriteLayer::setPose()` / `poseChanged()`).
+2. **Viewport-only GL overlays/underlays (near-term, low risk):**
+   - Render reference/onion-skin/guide aids directly in `KisOpenGLCanvasRenderer` from cached VRAM textures (already done for `drawRefBg()` and `drawOnionSkins()`).
+3. **Async GPU→CPU readback (mid-term, medium risk):**
+   - Flush `dirtyGpuToCpuRegion` on a background stream/fence instead of blocking `STROKE_END` / `flushImageBarrier()`.
+4. **Long-term GPU-native compositor:**
+   - Expand `libkritagpu` to progressively replace `KisAsyncMerger` for layer styles, transforms, masks, and sprite poses; keep CPU `KisPaintDevice` tiles strictly as lazy `.kra` save/export targets behind explicit barriers.
+   - Do **not** rewrite `KisUpdateScheduler` into a fully lock-free async CPU scene graph (high blast radius / regression risk for undo and plugins).

@@ -97,6 +97,8 @@ public:
     void setPoseValue(const QString &channelId, int time, qreal value, KUndo2Command *parent);
     /// Key the whole pose at `time`.
     void setPose(int time, const Pose &pose, KUndo2Command *parent);
+    void beginPoseBatch();
+    void endPoseBatch(int time);
     /// Remove the pose keys at `time`.
     void clearPoseKeys(int time, KUndo2Command *parent);
     bool hasPoseKeyAt(int time) const;
@@ -226,6 +228,9 @@ private:
     void slotImageModified();
     void watchPoseChannel(KisKeyframeChannel *channel);
     void poseChanged(int time = -1, int depth = 0);
+    mutable QRect m_lastPosedBounds;
+    QAtomicInt m_poseBatchDepth {0};
+    QAtomicInt m_poseUpdatePending {0};
     KisPaintDeviceSP renderTransform(KisPaintDeviceSP src, const QTransform &fwd, bool exactGrid) const;
     KisPaintDeviceSP renderPosed(KisPaintDeviceSP src, const Pose &pose) const;
     bool hasAnyLocalPoseKey() const;

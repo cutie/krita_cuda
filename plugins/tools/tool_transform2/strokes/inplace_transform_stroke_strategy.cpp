@@ -94,6 +94,7 @@ public:
     void redo() override { m_sprite->setPose(m_time, m_pose, nullptr); }
     void undo() override
     {
+        m_sprite->beginPoseBatch();
         for (auto it = m_before.begin(); it != m_before.end(); ++it) {
             if (it.value()) {
                 m_sprite->setPoseValue(it.key(), m_time, *it.value(), nullptr);
@@ -101,6 +102,7 @@ public:
                 if (ch->keyframeAt(m_time)) ch->removeKeyframe(m_time, nullptr);
             }
         }
+        m_sprite->endPoseBatch(m_time);
     }
 
 private:

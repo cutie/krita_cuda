@@ -811,11 +811,35 @@ void KisSpriteLayer::watchPoseChannel(KisKeyframeChannel *channel)
 {
     auto bump = [this](const KisKeyframeChannel *, int time) {
         m_poseRevision.fetchAndAddOrdered(1);
-        QMetaObject::invokeMethod(this, [this, time]() { poseChanged(time); }, Qt::QueuedConnection);
+        if (m_poseBatchDepth.loadAcquire() > 0) return;
+        if (!m_poseUpdatePending.testAndSetOrdered(0, 1)) return;
+        QMetaObject::invokeMethod(this, [this, time]() {
+            m_poseUpdatePending.storeRelease(0);
+            poseChanged(time);
+        }, Qt::QueuedConnection);
     };
     connect(channel, &KisKeyframeChannel::sigAddedKeyframe, this, bump, Qt::DirectConnection);
     connect(channel, &KisKeyframeChannel::sigKeyframeHasBeenRemoved, this, bump, Qt::DirectConnection);
     connect(channel, &KisKeyframeChannel::sigKeyframeChanged, this, bump, Qt::DirectConnection);
+}
+
+void KisSpriteLayer::beginPoseBatch()
+{
+    m_poseBatchDepth.fetchAndAddOrdered(1);
+}
+
+void KisSpriteLayer::endPoseBatch(int time)
+{
+    const int prev = m_poseBatchDepth.fetchAndAddOrdered(-1);
+    if (prev == 1) {
+        m_poseRevision.fetchAndAddOrdered(1);
+        if (m_poseUpdatePending.testAndSetOrdered(0, 1)) {
+            QMetaObject::invokeMethod(this, [this, time]() {
+                m_poseUpdatePending.storeRelease(0);
+                poseChanged(time);
+            }, Qt::QueuedConnection);
+        }
+    }
 }
 
 QPointF KisSpriteLayer::boundsPivot(const QRect &b)
@@ -905,7 +929,25 @@ void KisSpriteLayer::poseChanged(int time, int depth)
     m_poseRevision.fetchAndAddOrdered(1);
     KisImageSP img = safeStrongRef(image());
     if (!img) return;
-    setDirty(img->bounds());
+
+    const int evalTime = (time >= 0) ? time : (paintDevice() ? paintDevice()->defaultBounds()->currentTime() : 0);
+    QRect newBounds;
+    const QRect unposed = unposedDrawingBounds(evalTime, depth);
+    if (!unposed.isEmpty()) {
+        Pose p;
+        const QTransform xf = posedAt(evalTime, &p) ? poseTransform(p, pivotFor(unposed)) : QTransform();
+        newBounds = xf.isIdentity()
+            ? unposed
+            : xf.mapRect(QRectF(unposed)).toAlignedRect().adjusted(-4, -4, 4, 4);
+    }
+    const QRect oldBounds = m_lastPosedBounds;
+    m_lastPosedBounds = newBounds;
+    QRect dirtyRect = (oldBounds | newBounds) & img->bounds();
+    if (dirtyRect.isEmpty()) {
+        dirtyRect = img->bounds();
+    }
+
+    setDirty(dirtyRect);
     if (time >= 0) {
         KisTimeSpan span;
         for (const QString &id : poseChannelIds()) {
@@ -914,12 +956,12 @@ void KisSpriteLayer::poseChanged(int time, int depth)
             }
         }
         if (span.isValid()) {
-            img->animationInterface()->invalidateFrames(span, img->bounds());
+            img->animationInterface()->invalidateFrames(span, dirtyRect);
             notifyDependentSprites(time, depth + 1);
             return;
         }
     }
-    img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), img->bounds());
+    img->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
     notifyDependentSprites(time, depth + 1);
 }
 
@@ -976,11 +1018,13 @@ void KisSpriteLayer::setPoseValue(const QString &channelId, int time, qreal valu
 
 void KisSpriteLayer::setPose(int time, const Pose &pose, KUndo2Command *parent)
 {
+    beginPoseBatch();
     setPoseValue(KisKeyframeChannel::PositionX.id(), time, pose.x, parent);
     setPoseValue(KisKeyframeChannel::PositionY.id(), time, pose.y, parent);
     setPoseValue(KisKeyframeChannel::RotationZ.id(), time, pose.rotation, parent);
     setPoseValue(KisKeyframeChannel::ScaleX.id(), time, pose.scaleX, parent);
     setPoseValue(KisKeyframeChannel::ScaleY.id(), time, pose.scaleY, parent);
+    endPoseBatch(time);
 }
 
 void KisSpriteLayer::clearPoseKeys(int time, KUndo2Command *parent)
