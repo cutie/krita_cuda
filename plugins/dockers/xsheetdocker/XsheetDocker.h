@@ -81,6 +81,8 @@ private:
     QRect cellRect(int row, int col) const;
     QRect rowRect(int row) const;
     QRect extenderHandleRect() const;
+    QRect upperExtenderHandleRect() const;
+    QRect moveHandleRect() const;
     void renderStaticGrid(QPainter &p, const QRect &clip, KisImageSP img, int rows, const KisTimeSpan &clipSpan);
     void renderPlayheadRow(QPainter &p, int row, const QRect &clip);
     void renderHeader(QPainter &p, const QRect &clip, int curTime);
@@ -91,6 +93,8 @@ private:
     void commitInlineEdit();
     void cancelInlineEdit();
     void applyExtenderDrag(int targetRow, bool cycleMode);
+    void applyUpperExtenderDrag(int targetRow, bool cycleMode);
+    void applyMoveCellsDrag(int deltaRows);
     QPixmap columnHeaderThumb(KisNodeSP node, int curTime);
     void scheduleHoverPreview(const QPoint &localPos);
     void showScheduledHoverPreview();
@@ -107,7 +111,11 @@ private:
     int m_draggingRangeMarker {0}; // 0 = none, 1 = start marker, 2 = end marker
     bool m_selectingCells {false};
     bool m_draggingExtender {false};
+    bool m_draggingUpperExtender {false};
+    bool m_draggingMoveCells {false};
     int m_extenderTargetRow {-1};
+    int m_moveAnchorRow {-1};
+    int m_moveTargetDelta {0};
 
     // Cached column header thumbnails & debounced cell hover preview popup
     QHash<QString, QPair<quint64, QPixmap>> m_headerThumbCache;

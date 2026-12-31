@@ -523,6 +523,25 @@ QRect XsheetGridWidget::extenderHandleRect() const
     return QRect(r.right() - 16, r.bottom() - 5, 16, 10);
 }
 
+QRect XsheetGridWidget::upperExtenderHandleRect() const
+{
+    if (m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return QRect();
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    if (r0 <= 0) return QRect();
+    const QRect r = cellRect(r0, m_selCol);
+    return QRect(r.right() - 16, r.top() - 5, 16, 10);
+}
+
+QRect XsheetGridWidget::moveHandleRect() const
+{
+    if (m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return QRect();
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    const QRect top = cellRect(r0, m_selCol);
+    const QRect bot = cellRect(r1, m_selCol);
+    return QRect(top.left(), top.top(), 8, bot.bottom() - top.top() + 1);
+}
+
 void XsheetGridWidget::renderStaticGrid(QPainter &p, const QRect &clip, KisImageSP img, int rows, const KisTimeSpan &clipSpan)
 {
     p.fillRect(clip, QColor(36, 38, 42));
@@ -641,7 +660,24 @@ void XsheetGridWidget::renderStaticGrid(QPainter &p, const QRect &clip, KisImage
         p.drawLine(plusX + COL_W, HEADER_H, plusX + COL_W, HEADER_H + rows * ROW_H);
     }
 
-    // Smart-Tab Extender Handle (bottom-right of selected cell block)
+    // Smart-Tab Extender Handles (bottom-right + top-right) & Left-Edge Move Handle (OpenToonz style!)
+    const QRect moveH = moveHandleRect();
+    if (!moveH.isEmpty()) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(255, 200, 80, 210));
+        p.drawRect(moveH);
+        if (m_draggingMoveCells && m_moveTargetDelta != 0) {
+            const int s0 = qMin(m_selRowStart, m_selRowEnd) + m_moveTargetDelta;
+            const int s1 = qMax(m_selRowStart, m_selRowEnd) + m_moveTargetDelta;
+            if (s0 >= 0) {
+                QRect preview = cellRect(s0, m_selCol) | cellRect(s1, m_selCol);
+                p.setPen(QPen(QColor(255, 200, 80), 1.5, Qt::DashLine));
+                p.setBrush(QColor(255, 200, 80, 45));
+                p.drawRect(preview);
+            }
+        }
+    }
+
     const QRect ext = extenderHandleRect();
     if (!ext.isEmpty()) {
         p.setPen(QColor(255, 255, 255, 220));
@@ -651,6 +687,22 @@ void XsheetGridWidget::renderStaticGrid(QPainter &p, const QRect &clip, KisImage
             const int s1 = qMax(m_selRowStart, m_selRowEnd);
             if (m_extenderTargetRow > s1) {
                 QRect preview = cellRect(s1 + 1, m_selCol) | cellRect(m_extenderTargetRow, m_selCol);
+                p.setPen(QPen(QColor(110, 200, 255), 1.5, Qt::DashLine));
+                p.setBrush(QColor(110, 200, 255, 45));
+                p.drawRect(preview);
+            }
+        }
+    }
+
+    const QRect uext = upperExtenderHandleRect();
+    if (!uext.isEmpty()) {
+        p.setPen(QColor(255, 255, 255, 200));
+        p.setBrush(QColor(70, 150, 235, 190));
+        p.drawRoundedRect(uext, 2, 2);
+        if (m_draggingUpperExtender && m_extenderTargetRow >= 0) {
+            const int s0 = qMin(m_selRowStart, m_selRowEnd);
+            if (m_extenderTargetRow < s0) {
+                QRect preview = cellRect(m_extenderTargetRow, m_selCol) | cellRect(s0 - 1, m_selCol);
                 p.setPen(QPen(QColor(110, 200, 255), 1.5, Qt::DashLine));
                 p.setBrush(QColor(110, 200, 255, 45));
                 p.drawRect(preview);
@@ -879,11 +931,28 @@ void XsheetGridWidget::mousePressEvent(QMouseEvent *event)
     const QPoint pos = event->position().toPoint();
     if (event->button() != Qt::LeftButton) return;
 
-    // 1. Check Smart-Tab Extender Handle first
+    // 1. Check Smart-Tab Extender Handles (bottom-right / top-right) & Left-Edge Move Handle first
     const QRect ext = extenderHandleRect();
     if (!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) {
         m_draggingExtender = true;
         m_extenderTargetRow = qMax(m_selRowStart, m_selRowEnd);
+        invalidateGridCache();
+        update();
+        return;
+    }
+    const QRect uext = upperExtenderHandleRect();
+    if (!uext.isEmpty() && uext.adjusted(-3, -3, 3, 3).contains(pos)) {
+        m_draggingUpperExtender = true;
+        m_extenderTargetRow = qMin(m_selRowStart, m_selRowEnd);
+        invalidateGridCache();
+        update();
+        return;
+    }
+    const QRect moveH = moveHandleRect();
+    if (!moveH.isEmpty() && moveH.adjusted(-2, 0, 2, 0).contains(pos)) {
+        m_draggingMoveCells = true;
+        m_moveAnchorRow = rowAtY(pos.y());
+        m_moveTargetDelta = 0;
         invalidateGridCache();
         update();
         return;
@@ -975,6 +1044,26 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
         }
         return;
     }
+    if (m_draggingUpperExtender) {
+        const int r = qBound(0, rowAtY(pos.y()), qMin(m_selRowStart, m_selRowEnd));
+        if (r != m_extenderTargetRow) {
+            m_extenderTargetRow = r;
+            invalidateGridCache();
+            update();
+        }
+        return;
+    }
+    if (m_draggingMoveCells) {
+        const int r0 = qMin(m_selRowStart, m_selRowEnd);
+        const int curRow = qMax(0, rowAtY(pos.y()));
+        const int delta = qMax(-r0, curRow - m_moveAnchorRow);
+        if (delta != m_moveTargetDelta) {
+            m_moveTargetDelta = delta;
+            invalidateGridCache();
+            update();
+        }
+        return;
+    }
     if (m_draggingRangeMarker != 0) {
         const int r = qMax(0, rowAtY(pos.y()));
         if (KisImageSP img = image()) {
@@ -1008,7 +1097,16 @@ void XsheetGridWidget::mouseMoveEvent(QMouseEvent *event)
     }
 
     const QRect ext = extenderHandleRect();
-    setCursor((!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) ? Qt::SizeVerCursor : Qt::ArrowCursor);
+    const QRect uext = upperExtenderHandleRect();
+    const QRect moveH = moveHandleRect();
+    if ((!ext.isEmpty() && ext.adjusted(-3, -3, 3, 3).contains(pos)) ||
+        (!uext.isEmpty() && uext.adjusted(-3, -3, 3, 3).contains(pos))) {
+        setCursor(Qt::SizeVerCursor);
+    } else if (!moveH.isEmpty() && moveH.adjusted(-2, 0, 2, 0).contains(pos)) {
+        setCursor(Qt::SizeAllCursor);
+    } else {
+        setCursor(Qt::ArrowCursor);
+    }
     scheduleHoverPreview(pos);
 }
 
@@ -1030,6 +1128,25 @@ void XsheetGridWidget::mouseReleaseEvent(QMouseEvent *event)
         const int target = m_extenderTargetRow;
         m_extenderTargetRow = -1;
         applyExtenderDrag(target, event->modifiers() & Qt::ControlModifier);
+        invalidateGridCache();
+        update();
+        return;
+    }
+    if (m_draggingUpperExtender) {
+        m_draggingUpperExtender = false;
+        const int target = m_extenderTargetRow;
+        m_extenderTargetRow = -1;
+        applyUpperExtenderDrag(target, event->modifiers() & Qt::ControlModifier);
+        invalidateGridCache();
+        update();
+        return;
+    }
+    if (m_draggingMoveCells) {
+        m_draggingMoveCells = false;
+        const int delta = m_moveTargetDelta;
+        m_moveTargetDelta = 0;
+        m_moveAnchorRow = -1;
+        if (delta != 0) applyMoveCellsDrag(delta);
         invalidateGridCache();
         update();
         return;
@@ -1074,6 +1191,95 @@ void XsheetGridWidget::applyExtenderDrag(int targetRow, bool cycleMode)
                                                         KisStrokeJobData::EXCLUSIVE);
     }
     m_selRowEnd = targetRow;
+    m_levelDrawingsCache.clear();
+    m_drawingLabelCache.clear();
+    invalidateGridCache();
+    updateGeometrySize();
+    update();
+}
+
+void XsheetGridWidget::applyUpperExtenderDrag(int targetRow, bool cycleMode)
+{
+    Q_UNUSED(cycleMode);
+    if (m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return;
+    KisImageSP img = image();
+    if (!img) return;
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    if (targetRow < 0 || targetRow >= r0) return;
+
+    KisNodeSP node = m_columns[m_selCol];
+    auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+    if (!rch) return;
+
+    // Copy the first drawing of the selection upward into targetRow (and clear intervening keys)
+    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+        kundo2_i18n("Xsheet: Extend Upward"),
+        [rch, r0, r1, targetRow]() -> KUndo2Command * {
+            KUndo2Command *parent = new KUndo2Command();
+            if (rch->keyframeAt(r0)) {
+                if (rch->keyframeAt(targetRow)) rch->removeKeyframe(targetRow, parent);
+                rch->cloneKeyframe(r0, targetRow, parent);
+                for (int t = targetRow + 1; t < r0; ++t) {
+                    if (rch->keyframeAt(t)) rch->removeKeyframe(t, parent);
+                }
+            }
+            Q_UNUSED(r1);
+            return parent;
+        });
+    KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                    KisStrokeJobData::BARRIER,
+                                                    KisStrokeJobData::EXCLUSIVE);
+    m_selRowStart = targetRow;
+    m_selRowEnd = r1;
+    m_levelDrawingsCache.clear();
+    m_drawingLabelCache.clear();
+    invalidateGridCache();
+    updateGeometrySize();
+    update();
+}
+
+void XsheetGridWidget::applyMoveCellsDrag(int deltaRows)
+{
+    if (deltaRows == 0 || m_selCol < 0 || m_selCol >= m_columns.size() || m_selRowStart < 0) return;
+    KisImageSP img = image();
+    if (!img) return;
+    const int r0 = qMin(m_selRowStart, m_selRowEnd);
+    const int r1 = qMax(m_selRowStart, m_selRowEnd);
+    if (r0 + deltaRows < 0) return;
+
+    KisNodeSP node = m_columns[m_selCol];
+    auto *rch = dynamic_cast<KisRasterKeyframeChannel *>(node->getKeyframeChannel(KisKeyframeChannel::Raster.id()));
+    if (!rch) return;
+
+    QList<int> keys;
+    for (int t = r0; t <= r1; ++t) {
+        if (rch->keyframeAt(t)) keys.append(t);
+    }
+    if (keys.isEmpty()) return;
+
+    // Move from the destination edge backward so adjacent keyframes never collide
+    if (deltaRows > 0) std::sort(keys.begin(), keys.end(), std::greater<int>());
+    else std::sort(keys.begin(), keys.end());
+
+    KUndo2Command *cmd = new KisCommandUtils::LambdaCommand(
+        kundo2_i18n("Xsheet: Move Frames"),
+        [rch, keys, deltaRows]() -> KUndo2Command * {
+            KUndo2Command *parent = new KUndo2Command();
+            for (int t : keys) {
+                const int dst = t + deltaRows;
+                if (dst >= 0 && rch->keyframeAt(t)) {
+                    if (rch->keyframeAt(dst)) rch->removeKeyframe(dst, parent);
+                    rch->moveKeyframe(t, dst, parent);
+                }
+            }
+            return parent;
+        });
+    KisProcessingApplicator::runSingleCommandStroke(img, cmd,
+                                                    KisStrokeJobData::BARRIER,
+                                                    KisStrokeJobData::EXCLUSIVE);
+    m_selRowStart = r0 + deltaRows;
+    m_selRowEnd = r1 + deltaRows;
     m_levelDrawingsCache.clear();
     m_drawingLabelCache.clear();
     invalidateGridCache();
