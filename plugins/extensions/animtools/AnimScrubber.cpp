@@ -586,6 +586,8 @@ bool AnimScrubber::eventFilter(QObject * /*obj*/, QEvent *ev)
             ev->accept();
             m_scrubReleaseTimer.stop();
             if (t == QEvent::ShortcutOverride) {
+                m_mode = static_cast<AnimScrubMode>(
+                    std::clamp(readAnimSetting(QStringLiteral("default_mode"), QStringLiteral("0")).toInt(), 0, 3));
                 // SingleFrame steps once per tap (no hold-repeat);
                 // Normal, Block, and Keyframe repeat while held.
                 if (!ke->isAutoRepeat() || m_mode != AnimScrubMode::SingleFrame) {
