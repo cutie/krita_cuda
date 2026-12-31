@@ -121,7 +121,7 @@ namespace KisToolUtils {
         while (node) {
             KisLayerSP layer = qobject_cast<KisLayer*>(node.data());
 
-            if (!layer || !layer->isEditable()) {
+            if (!layer || !layer->visible(false) || !layer->isEditable()) {
                 node = node->prevSibling();
                 continue;
             }
@@ -156,7 +156,7 @@ namespace KisToolUtils {
         while (node) {
             KisLayerSP layer = qobject_cast<KisLayer*>(node.data());
 
-            if (!layer || !layer->isEditable()) {
+            if (!layer || !layer->visible(false) || !layer->isEditable()) {
                 node = node->nextSibling();
                 continue;
             }
