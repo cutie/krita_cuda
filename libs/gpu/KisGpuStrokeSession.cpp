@@ -51,6 +51,7 @@
 #include <kis_transaction.h>
 #include <kis_transparency_mask.h>
 #include <kis_layer_style_projection_plane.h>
+#include <kis_onion_skin_compositor.h>
 #include <functional>
 
 #include <algorithm>
@@ -772,19 +773,36 @@ public:
         }
         if (!res) return;
         res->waitPendingProjFlush();
-        QMutexLocker rl(&res->mutex);
-        if (!res->dirtyGpuToCpuRegion.isEmpty() && res->projectionMirror) {
+        QRegion toFlush;
+        KisGpuLayerMirror *projMirror = nullptr;
+        {
+            QMutexLocker rl(&res->mutex);
+            if (!res->dirtyGpuToCpuRegion.isEmpty() && res->projectionMirror) {
+                toFlush = res->dirtyGpuToCpuRegion;
+                projMirror = res->projectionMirror.get();
+                res->dirtyGpuToCpuRegion = QRegion();
+            }
+            if (invalidateGpu) {
+                res->validGpuProjectionRegion = QRegion();
+            }
+        }
+        if (!toFlush.isEmpty() && projMirror) {
             const QRect bounds = image->bounds();
-            for (const QRect &r : res->dirtyGpuToCpuRegion) {
+            KisPaintDeviceSP imgProj = image->projection();
+            std::vector<std::future<void>> futures;
+            futures.reserve(size_t(toFlush.rectCount()));
+            for (const QRect &r : toFlush) {
                 const QRect clipped = r & bounds;
                 if (!clipped.isEmpty()) {
-                    res->projectionMirror->flushToCpu(image->projection(), clipped);
+                    std::future<void> f = projMirror->flushToCpuAsync(imgProj, clipped);
+                    if (f.valid()) {
+                        futures.push_back(std::move(f));
+                    }
                 }
             }
-            res->dirtyGpuToCpuRegion = QRegion();
-        }
-        if (invalidateGpu) {
-            res->validGpuProjectionRegion = QRegion();
+            for (auto &f : futures) {
+                f.wait();
+            }
         }
     }
 
@@ -3270,14 +3288,16 @@ void KisGpuStrokeSession::commitStrokeToCpu(KisTransaction *existingTransaction,
         }
         // Record post-transaction sequenceNumber so the next stroke keeps activeMirror hot in VRAM (zero re-upload!)
         m_d->activeMirror->recordSequenceNumber(m_d->paintLayer->paintDevice());
-        if (m_d->activeTransMaskDev || (m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
+        if (m_d->activeTransMaskDev ||
+            (!KisOnionSkinCompositor::gpuOverlayEnabled() && m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
             m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
         }
     } else {
         // Build-up mode: existingTransaction is already active on paintLayer->paintDevice()
         Q_UNUSED(existingTransaction);
         m_d->activeMirror->flushToCpu(m_d->paintLayer->paintDevice(), dirty);
-        if (m_d->activeTransMaskDev || (m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
+        if (m_d->activeTransMaskDev ||
+            (!KisOnionSkinCompositor::gpuOverlayEnabled() && m_d->paintLayer->isAnimated() && m_d->paintLayer->onionSkinEnabled())) {
             m_d->paintLayer->projectionPlane()->recalculate(dirty, m_d->paintLayer, KisRenderPassFlag::None);
         }
     }
