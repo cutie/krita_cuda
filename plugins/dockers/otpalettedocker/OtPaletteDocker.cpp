@@ -95,6 +95,9 @@ OtPaletteDock::OtPaletteDock()
     QToolButton *newPalBtn = new QToolButton(root);
     newPalBtn->setText(i18n("+ Pal"));
     newPalBtn->setToolTip(i18n("Create a new linked character palette and bind it to the active Level/Sub-Xsheet"));
+    QToolButton *renPalBtn = new QToolButton(root);
+    renPalBtn->setText(i18n("Ren"));
+    renPalBtn->setToolTip(i18n("Rename the current palette"));
     m_bindBtn = new QToolButton(root);
     m_bindBtn->setText(i18n("Bind"));
     m_bindBtn->setToolTip(i18n("Bind this palette to the active Level / Sub-Xsheet / Layer"));
@@ -103,6 +106,7 @@ OtPaletteDock::OtPaletteDock()
     m_studioBtn->setToolTip(i18n("Save to or load from shared Studio Palettes"));
     palRow->addWidget(m_paletteCombo, 1);
     palRow->addWidget(newPalBtn);
+    palRow->addWidget(renPalBtn);
     palRow->addWidget(m_bindBtn);
     palRow->addWidget(m_studioBtn);
     lay->addLayout(palRow);
@@ -158,6 +162,7 @@ OtPaletteDock::OtPaletteDock()
     setWidget(root);
 
     connect(newPalBtn, &QToolButton::clicked, this, &OtPaletteDock::onNewPalette);
+    connect(renPalBtn, &QToolButton::clicked, this, &OtPaletteDock::onRenamePalette);
     connect(m_bindBtn, &QToolButton::clicked, this, &OtPaletteDock::onBindPalette);
     connect(m_studioBtn, &QToolButton::clicked, this, &OtPaletteDock::onStudioMenu);
     connect(m_paletteCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, &OtPaletteDock::onPaletteComboChanged);
@@ -408,6 +413,23 @@ void OtPaletteDock::onNewPalette()
     syncPaletteForActiveNode();
 }
 
+void OtPaletteDock::onRenamePalette()
+{
+    KisImageSP img = image();
+    bool ok = false;
+    KisLinkedPalette pal = currentPalette(&ok);
+    if (!img || !ok) return;
+
+    bool nameOk = false;
+    const QString next = QInputDialog::getText(this, i18n("Rename Palette"), i18n("Palette name:"),
+                                               QLineEdit::Normal, pal.name, &nameOk);
+    if (!nameOk || next.trimmed().isEmpty() || next.trimmed() == pal.name) return;
+
+    pal.name = next.trimmed();
+    KisLinkedPaletteManager::instance()->savePalette(img, pal);
+    refreshAll();
+}
+
 void OtPaletteDock::onBindPalette()
 {
     KisImageSP img = image();
@@ -461,6 +483,7 @@ void OtPaletteDock::onStudioMenu()
     bool hasPal = false;
     const KisLinkedPalette cur = currentPalette(&hasPal);
     if (hasPal) {
+        menu.addAction(i18n("Rename '%1'...", cur.name), this, &OtPaletteDock::onRenamePalette);
         menu.addAction(i18n("Save '%1' to Studio Palettes", cur.name), [cur]() {
             KisLinkedPaletteManager::saveStudioPalette(cur);
         });
@@ -806,14 +829,20 @@ void OtPaletteDock::onIndexExistingArt()
     }
 
     auto *mgr = KisLinkedPaletteManager::instance();
+    const QString boundId = mgr->boundPaletteId(img, target->uuid().toString());
     bool ok = false;
-    KisLinkedPalette pal = currentPalette(&ok);
+    KisLinkedPalette pal;
+    if (!boundId.isEmpty()) {
+        pal = mgr->paletteById(img, boundId, &ok);
+    }
     if (!ok) {
-        // Auto-create a clean palette for this target so Index Art works in 1 click!
+        // Never silently hijack an unrelated Sub-Xsheet's palette when indexing an unbound target!
         pal = KisLinkedPalette();
         pal.id = QUuid::createUuid().toString();
         pal.name = i18n("%1 Palette", target->name());
         mgr->savePalette(img, pal);
+        m_currentPaletteId = pal.id;
+    } else {
         m_currentPaletteId = pal.id;
     }
 

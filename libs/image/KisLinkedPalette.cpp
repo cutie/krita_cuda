@@ -727,7 +727,10 @@ void KisLinkedPaletteManager::stampMaskPixels(KisNode *node, KisPaintDeviceSP ma
 
 namespace {
 
-void collectTargetPaintLayers(KisNodeSP root, QVector<KisPaintLayer *> &out, QSet<QString> &visitedUuids)
+void collectTargetPaintLayers(KisNodeSP root,
+                              QVector<KisPaintLayer *> &out,
+                              QSet<QString> &visitedUuids,
+                              bool followRootSprite = false)
 {
     if (!root) return;
     const QString uid = root->uuid().toString();
@@ -735,8 +738,10 @@ void collectTargetPaintLayers(KisNodeSP root, QVector<KisPaintLayer *> &out, QSe
     visitedUuids.insert(uid);
 
     if (auto *sp = qobject_cast<KisSpriteLayer *>(root.data())) {
-        if (KisNodeSP set = sp->drawingSet()) {
-            collectTargetPaintLayers(set, out, visitedUuids);
+        if (followRootSprite) {
+            if (KisNodeSP set = sp->drawingSet()) {
+                collectTargetPaintLayers(set, out, visitedUuids, false);
+            }
         }
         return;
     }
@@ -745,7 +750,9 @@ void collectTargetPaintLayers(KisNodeSP root, QVector<KisPaintLayer *> &out, QSe
         return;
     }
     for (KisNodeSP child = root->firstChild(); child; child = child->nextSibling()) {
-        collectTargetPaintLayers(child, out, visitedUuids);
+        // Never recurse into nested KisSpriteLayer columns (other Sub-Xsheets / Levels)
+        if (qobject_cast<KisSpriteLayer *>(child.data())) continue;
+        collectTargetPaintLayers(child, out, visitedUuids, false);
     }
 }
 
@@ -763,7 +770,7 @@ int KisLinkedPaletteManager::indexExistingLevelFromPalette(KisImageSP image,
 
     QVector<KisPaintLayer *> targetLayers;
     QSet<QString> visited;
-    collectTargetPaintLayers(levelNode, targetLayers, visited);
+    collectTargetPaintLayers(levelNode, targetLayers, visited, true);
     if (targetLayers.isEmpty()) return 0;
 
     auto forEachLayerFrame = [](KisPaintLayer *pl, const std::function<void(KisPaintDeviceSP, int)> &fn) {
@@ -1065,21 +1072,12 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     if (specificLevel) {
         QVector<KisPaintLayer *> layers;
         QSet<QString> visited;
-        collectTargetPaintLayers(specificLevel, layers, visited);
+        collectTargetPaintLayers(specificLevel, layers, visited, true);
         for (KisPaintLayer *pl : layers) recolorConcreteLayer(pl);
     } else {
         KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
             if (!n) return;
-            if (auto *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
-                // If a nested sprite column is inside a bound Sub-Xsheet, also recolor its drawingSet!
-                if (resolvePaletteIdForNode(image, sp) == palette.id) {
-                    QVector<KisPaintLayer *> nested;
-                    QSet<QString> visited;
-                    collectTargetPaintLayers(sp, nested, visited);
-                    for (KisPaintLayer *pl : nested) recolorConcreteLayer(pl);
-                }
-                return;
-            }
+            if (qobject_cast<KisSpriteLayer *>(n.data())) return;
             if (KisPaintLayer *pl = qobject_cast<KisPaintLayer *>(n.data())) {
                 if (resolvePaletteIdForNode(image, pl) == palette.id) {
                     recolorConcreteLayer(pl);

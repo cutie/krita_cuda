@@ -58,6 +58,7 @@ private:
     void syncPaletteForActiveNode();
 
     void onNewPalette();
+    void onRenamePalette();
     void onBindPalette();
     void onStudioMenu();
     void onPaletteComboChanged(int idx);
