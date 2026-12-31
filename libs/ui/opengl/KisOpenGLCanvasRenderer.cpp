@@ -1713,9 +1713,8 @@ void KisOpenGLCanvasRenderer::renderCanvasGL(const QRect &updateRect)
         d->quadVAO.bind();
     }
 
-    QRect alignedUpdateRect = updateRect;
-
     const bool useScissor = !updateRect.isEmpty() && !d->hadOnionSkinsLastFrame;
+    QRect alignedUpdateRect = useScissor ? updateRect : QRect();
     if (useScissor) {
         const QRect deviceUpdateRect = widgetToSurface(updateRect).toAlignedRect();
         alignedUpdateRect = surfaceToWidget(deviceUpdateRect).toAlignedRect();
