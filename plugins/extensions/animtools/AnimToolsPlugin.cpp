@@ -88,6 +88,7 @@ AnimToolsPlugin::AnimToolsPlugin(QObject *parent, const QVariantList &)
 
     bind(QStringLiteral("anim_exit_level_view"), &AnimToolsPlugin::slotExitLevelView);
     bind(QStringLiteral("anim_toggle_level_view"), &AnimToolsPlugin::slotToggleLevelView);
+    bind(QStringLiteral("anim_toggle_ref_bg"), &AnimToolsPlugin::slotToggleRefBg);
 
     connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
             this, [this](bool, KisNodeSP, int) { refreshLevelViewBanner(); });
@@ -430,6 +431,21 @@ void AnimToolsPlugin::slotExitLevelView()
     }
 }
 
+void AnimToolsPlugin::slotToggleRefBg()
+{
+    KisLevelViewController *ctrl = KisLevelViewController::instance();
+    const bool next = !ctrl->isRefBgEnabled();
+    ctrl->setRefBgEnabled(next);
+    if (m_levelRefBgBtn) {
+        m_levelRefBgBtn->blockSignals(true);
+        m_levelRefBgBtn->setChecked(next);
+        m_levelRefBgBtn->blockSignals(false);
+    }
+    if (viewManager() && viewManager()->canvasBase()) {
+        viewManager()->canvasBase()->updateCanvas();
+    }
+}
+
 void AnimToolsPlugin::slotToggleLevelView()
 {
     if (!viewManager() || !viewManager()->image()) return;
@@ -527,7 +543,7 @@ void AnimToolsPlugin::refreshLevelViewBanner()
         m_levelBannerLabel = new QLabel(m_levelBanner);
         m_levelBannerLabel->setStyleSheet(QStringLiteral(
             "QLabel { background: transparent; border: none; color: #ffffff; font-weight: bold; font-size: 12px; }"));
-        m_levelRefBgBtn = new QPushButton(i18n("Ref BG"), m_levelBanner);
+        m_levelRefBgBtn = new QPushButton(i18n("Ref BG (V, V)"), m_levelBanner);
         m_levelRefBgBtn->setCheckable(true);
         m_levelRefBgBtn->setChecked(ctrl->isRefBgEnabled());
         m_levelRefBgBtn->setFocusPolicy(Qt::NoFocus);
