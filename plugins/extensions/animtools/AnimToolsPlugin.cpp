@@ -194,11 +194,21 @@ void AnimToolsPlugin::applyFrameLockState(KisNodeSP node)
 void AnimToolsPlugin::slotCycleScrubNext()
 {
     m_scrubber->cycleScrubMode(1);
+    if (viewManager() && viewManager()->mainWindow()) {
+        viewManager()->showFloatingMessage(
+            i18n("Step Mode: %1", m_scrubber->scrubModeName()),
+            QIcon(), 1200, KisFloatingMessage::Low);
+    }
 }
 
 void AnimToolsPlugin::slotCycleScrubPrev()
 {
     m_scrubber->cycleScrubMode(-1);
+    if (viewManager() && viewManager()->mainWindow()) {
+        viewManager()->showFloatingMessage(
+            i18n("Step Mode: %1", m_scrubber->scrubModeName()),
+            QIcon(), 1200, KisFloatingMessage::Low);
+    }
 }
 
 void AnimToolsPlugin::slotToggleOnion()

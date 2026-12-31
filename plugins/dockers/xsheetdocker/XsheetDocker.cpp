@@ -1709,16 +1709,19 @@ XsheetDock::XsheetDock()
     QToolButton *step3Btn = makeChip(QStringLiteral("3s"), i18n("Retime selected span (or active column) on 3s"));
     QToolButton *step4Btn = makeChip(QStringLiteral("4s"), i18n("Retime selected span (or active column) on 4s"));
     QToolButton *revSpanBtn = makeChip(i18n("Rev"), i18n("Reverse selected span (or active column)"));
+    QToolButton *swingBtn = makeChip(i18n("Swing"), i18n("Swing / Ping-Pong selected clip range"));
+    QToolButton *cycleBtn = makeChip(i18n("Cycle"), i18n("Cycle +1 repeat on selected clip range"));
+    QToolButton *lockClipBtn = makeChip(i18n("Lock"), i18n("Lock / unlock playback clip range"));
     QToolButton *onionBtn = makeChip(i18n("Onion"), i18n("Toggle onion skins on active layer"));
-    auto *stepModeCombo = new QComboBox(root);
-    stepModeCombo->addItems({i18n("Normal"), i18n("Block"), i18n("Single"), i18n("Key")});
-    stepModeCombo->setToolTip(i18n("Frame-stepping mode for Space-hold scrub & A/D keys (replaces legacy gumdrops_anim ruler)"));
+    m_stepModeCombo = new QComboBox(root);
+    m_stepModeCombo->addItems({i18n("Normal"), i18n("Block"), i18n("Single"), i18n("Key")});
+    m_stepModeCombo->setToolTip(i18n("Frame-stepping mode for Space-hold scrub & A/D keys (W, S cycles)"));
     {
         KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
         const int curMode = std::clamp(grp.readEntry(QStringLiteral("gumdrops_anim_default_mode"), 0), 0, 3);
-        stepModeCombo->setCurrentIndex(curMode);
+        m_stepModeCombo->setCurrentIndex(curMode);
     }
-    connect(stepModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [](int idx) {
+    connect(m_stepModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [](int idx) {
         KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
         grp.writeEntry(QStringLiteral("gumdrops_anim_default_mode"), QString::number(std::clamp(idx, 0, 3)));
     });
@@ -1730,8 +1733,11 @@ XsheetDock::XsheetDock()
     chipBar->addWidget(step3Btn);
     chipBar->addWidget(step4Btn);
     chipBar->addWidget(revSpanBtn);
+    chipBar->addWidget(swingBtn);
+    chipBar->addWidget(cycleBtn);
     chipBar->addSpacing(4);
-    chipBar->addWidget(stepModeCombo);
+    chipBar->addWidget(m_stepModeCombo);
+    chipBar->addWidget(lockClipBtn);
     chipBar->addStretch(1);
     chipBar->addWidget(onionBtn);
     lay->addLayout(chipBar);
@@ -1960,6 +1966,21 @@ XsheetDock::XsheetDock()
     connect(step3Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(3); });
     connect(step4Btn, &QToolButton::clicked, this, [this]() { onRetimeStep(4); });
     connect(revSpanBtn, &QToolButton::clicked, this, &XsheetDock::onReverseSpan);
+    connect(swingBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("anim_xsheet_swing")) a->trigger();
+        }
+    });
+    connect(cycleBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("anim_xsheet_cycle")) a->trigger();
+        }
+    });
+    connect(lockClipBtn, &QToolButton::clicked, this, [this]() {
+        if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
+            if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("anim_toggle_clip_range_lock")) a->trigger();
+        }
+    });
     connect(onionBtn, &QToolButton::clicked, this, [this]() {
         if (m_canvas && m_canvas->viewManager() && m_canvas->viewManager()->actionManager()) {
             if (KisAction *a = m_canvas->viewManager()->actionManager()->actionByName("toggle_onion_skin")) a->trigger();
@@ -2151,6 +2172,15 @@ void XsheetDock::onReverseSpan()
 
 void XsheetDock::refreshTransportBar()
 {
+    if (m_stepModeCombo) {
+        KConfigGroup grp = KSharedConfig::openConfig()->group(QString());
+        const int curMode = std::clamp(grp.readEntry(QStringLiteral("gumdrops_anim_default_mode"), 0), 0, 3);
+        if (m_stepModeCombo->currentIndex() != curMode) {
+            m_stepModeCombo->blockSignals(true);
+            m_stepModeCombo->setCurrentIndex(curMode);
+            m_stepModeCombo->blockSignals(false);
+        }
+    }
     KisImageSP img = m_canvas ? KisImageSP(m_canvas->image()) : KisImageSP();
     if (!img || !img->animationInterface()) {
         m_rangeLabel->clear();

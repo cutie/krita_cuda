@@ -191,6 +191,7 @@ private:
     QToolButton *m_pinEndBtn {nullptr};
     QSpinBox *m_fpsSpin {nullptr};
     QLabel *m_rangeLabel {nullptr};
+    QComboBox *m_stepModeCombo {nullptr};
     QTimer m_altPlayTimer;
     int m_altPlayMode {0}; // 0 = off, 1 = reverse, 2 = ping-pong
     int m_altPlayDir {-1};
