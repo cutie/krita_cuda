@@ -336,6 +336,16 @@ void KisImageConfig::setOnionSkinTintFactor(int value)
     m_config.writeEntry("onionSkinTintFactor", value);
 }
 
+bool KisImageConfig::onionSkinWrapAround() const
+{
+    return m_config.readEntry("onionSkinWrapAround", false);
+}
+
+void KisImageConfig::setOnionSkinWrapAround(bool value)
+{
+    m_config.writeEntry("onionSkinWrapAround", value);
+}
+
 int KisImageConfig::onionSkinOpacity(int offset, bool requestDefault) const
 {
     int value = m_config.readEntry("onionSkinOpacity_" + QString::number(offset), -1);

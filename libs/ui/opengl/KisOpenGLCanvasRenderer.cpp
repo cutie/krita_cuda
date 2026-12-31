@@ -1087,12 +1087,22 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
     const QColor fwdColor = cfg.onionSkinTintColorForward();
     const qreal mainScale = int(cfg.onionSkinState(0)) * cfg.onionSkinOpacity(0) / 255.0;
     const QSet<int> labelFilter = comp->colorLabelFilter();
+    const bool wrapAround = comp->wrapAround();
     const bool stEnabled = comp->shiftTraceEnabled();
     const auto flipMode = comp->shiftTraceFlipMode();
 
-    auto nextKeyTime = [&](KisKeyframeChannel *ch, int t, bool backwards) -> int {
-        while (ch->keyframeAt(t)) {
-            t = backwards ? ch->previousKeyframeTime(t) : ch->nextKeyframeTime(t);
+    auto nextKeyTime = [&](KisKeyframeChannel *ch, int t, int originTime, bool backwards, const QSet<int> *usedTimes) -> int {
+        const int maxSteps = qMax(1, ch->keyframeCount());
+        for (int step = 0; step < maxSteps; ++step) {
+            if (!ch->keyframeAt(t)) return -1;
+            int next = backwards ? ch->previousKeyframeTime(t) : ch->nextKeyframeTime(t);
+            if (!ch->keyframeAt(next)) {
+                if (!wrapAround) return -1;
+                next = backwards ? ch->lastKeyframeTime() : ch->firstKeyframeTime();
+            }
+            if (next == originTime || !ch->keyframeAt(next)) return -1;
+            t = next;
+            if (usedTimes && usedTimes->contains(t)) continue;
             KisKeyframeSP kf = ch->keyframeAt(t);
             if (!kf) return -1;
             if (labelFilter.isEmpty() || labelFilter.contains(kf->colorLabel())) {
@@ -1277,18 +1287,19 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
             });
         };
 
-        int tBack = ch->activeKeyframeTime(targetTime);
-        int tFwd = tBack;
+        const int originTime = ch->activeKeyframeTime(targetTime);
+        int tBack = originTime;
+        int tFwd = originTime;
 
         if (stEnabled && flipMode != KisOnionSkinCompositor::ShiftTraceFlipMode::None) {
             if (flipMode == KisOnionSkinCompositor::ShiftTraceFlipMode::PrevGhost) {
-                tBack = nextKeyTime(ch, tBack, true);
+                tBack = nextKeyTime(ch, tBack, originTime, true, nullptr);
                 if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
                     const QTransform xf = comp->shiftTraceGhostTransform(0) * parentXf;
                     drawGhost(e->tex, e->bounds, bckColor, 0.0f, layerOp, xf);
                 }
             } else {
-                tFwd = nextKeyTime(ch, tFwd, false);
+                tFwd = nextKeyTime(ch, tFwd, originTime, false, nullptr);
                 if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
                     const QTransform xf = comp->shiftTraceGhostTransform(1) * parentXf;
                     drawGhost(e->tex, e->bounds, fwdColor, 0.0f, layerOp, xf);
@@ -1301,10 +1312,13 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
         // Snapshot tex + bounds by value so subsequent onionTexCache.append() reallocations cannot dangle.
         struct GhostDraw { QSharedPointer<QOpenGLTexture> tex; QRect bounds; QColor tint; float tf; float op; QTransform xf; };
         QVector<GhostDraw> draws;
+        QSet<int> usedTimes;
+        usedTimes.insert(originTime);
         for (int offset = 1; offset <= numSkins; ++offset) {
             if (tBack >= 0) {
-                tBack = nextKeyTime(ch, tBack, true);
+                tBack = nextKeyTime(ch, tBack, originTime, true, &usedTimes);
                 if (tBack >= 0) {
+                    usedTimes.insert(tBack);
                     const float op = float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
@@ -1315,8 +1329,9 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                 }
             }
             if (tFwd >= 0) {
-                tFwd = nextKeyTime(ch, tFwd, false);
+                tFwd = nextKeyTime(ch, tFwd, originTime, false, &usedTimes);
                 if (tFwd >= 0) {
+                    usedTimes.insert(tFwd);
                     const float op = float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp;
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {

@@ -62,6 +62,7 @@ KisOnionSkinsDocker::KisOnionSkinsDocker(QWidget *parent) :
     connect(ui->btnBackwardColor, SIGNAL(changed(KoColor)), &m_updatesCompressor, SLOT(start()));
     connect(ui->btnForwardColor, SIGNAL(changed(KoColor)), &m_updatesCompressor, SLOT(start()));
     connect(ui->doubleTintFactor, SIGNAL(valueChanged(qreal)), &m_updatesCompressor, SLOT(start()));
+    connect(ui->chkWrapAround, SIGNAL(toggled(bool)), &m_updatesCompressor, SLOT(start()));
 
     connect(&m_updatesCompressor, SIGNAL(timeout()),
             SLOT(changed()));
@@ -198,6 +199,7 @@ void KisOnionSkinsDocker::changed()
     }
 
     config.setOnionSkinTintFactor(ui->doubleTintFactor->value() * 255.0 / 100.0);
+    config.setOnionSkinWrapAround(ui->chkWrapAround->isChecked());
     config.setOnionSkinTintColorBackward(ui->btnBackwardColor->color().toQColor());
     config.setOnionSkinTintColorForward(ui->btnForwardColor->color().toQColor());
 
@@ -209,11 +211,13 @@ void KisOnionSkinsDocker::loadSettings()
     KisImageConfig config(true);
 
     KisSignalsBlocker b(ui->doubleTintFactor,
+                        ui->chkWrapAround,
                         ui->btnBackwardColor,
                         ui->btnForwardColor,
                         m_equalizerWidget);
 
     ui->doubleTintFactor->setValue(qRound(config.onionSkinTintFactor() * 100.0 / 255));
+    ui->chkWrapAround->setChecked(config.onionSkinWrapAround());
     KoColor bcol(KoColorSpaceRegistry::instance()->rgb8());
     bcol.fromQColor(config.onionSkinTintColorBackward());
     ui->btnBackwardColor->setColor(bcol);

@@ -43,6 +43,7 @@ struct KisOnionSkinCompositor::Private
     QVector<int> backwardOpacities;
     QVector<int> forwardOpacities;
     int configSeqNo = 0;
+    bool wrapAround = false;
     QSet<int> colorLabelFilter;
 
     // OpenToonz-style Shift & Trace state (transient, never persisted to .kra)
@@ -201,6 +202,7 @@ struct KisOnionSkinCompositor::Private
 
         numberOfSkins = config.numberOfOnionSkins();
         tintFactor = config.onionSkinTintFactor();
+        wrapAround = config.onionSkinWrapAround();
         backwardTintColor = config.onionSkinTintColorBackward();
         forwardTintColor = config.onionSkinTintColorForward();
 
@@ -244,6 +246,11 @@ KisOnionSkinCompositor::~KisOnionSkinCompositor()
 int KisOnionSkinCompositor::configSeqNo() const
 {
     return m_d->configSeqNo;
+}
+
+bool KisOnionSkinCompositor::wrapAround() const
+{
+    return m_d->wrapAround;
 }
 
 void KisOnionSkinCompositor::setColorLabelFilter(QSet<int> colors)

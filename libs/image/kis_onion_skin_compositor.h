@@ -43,6 +43,8 @@ public:
 
     int configSeqNo() const;
 
+    bool wrapAround() const;
+
     void setColorLabelFilter(QSet<int> colors);
     QSet<int> colorLabelFilter();
 

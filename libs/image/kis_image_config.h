@@ -84,6 +84,9 @@ public:
     QColor onionSkinTintColorForward() const;
     void setOnionSkinTintColorForward(const QColor &value);
 
+    bool onionSkinWrapAround() const;
+    void setOnionSkinWrapAround(bool value);
+
     bool autoKeyEnabled(bool requestDefault = false) const;
     void setAutoKeyEnabled(bool value);
 

@@ -145,6 +145,16 @@
       </layout>
      </item>
      <item>
+      <widget class="QCheckBox" name="chkWrapAround">
+       <property name="text">
+        <string>Loop / Wrap around</string>
+       </property>
+       <property name="toolTip">
+        <string>Wrap onion skins from the first keyframe to the last (and vice versa) for seamless loops</string>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="KisDoubleSliderSpinBox" name="doubleTintFactor" native="true">
        <property name="minimumSize">
         <size>
