@@ -504,15 +504,18 @@ void OkColorPickerPopup::finishPaletteShop()
     if (!st.image) return;
 
     if (st.cancelled || !st.pendingColor.isValid() || st.pendingColor == st.origColor) {
-        mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId);
+        mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId, KisNodeSP(), nullptr, true);
         return;
     }
 
-    // Restore original pixels briefly so the single undo command captures clean before -> after!
-    mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId);
+    // Restore original pixels on active frame briefly so the single undo command captures clean before -> after!
+    mgr->applyPaletteRecolor(st.image, st.origPalette, st.styleId, KisNodeSP(), nullptr, true);
     st.livePalette.setEffectiveColor(st.styleId, st.pendingColor);
     mgr->savePalette(st.image, st.livePalette);
     mgr->setActiveSwatch(st.livePalette.id, st.styleId);
+    if (m_vm && m_vm->canvasResourceProvider()) {
+        m_vm->canvasResourceProvider()->setFGColor(KoColor(st.pendingColor, st.image->colorSpace()));
+    }
 
     KisImageSP img = st.image;
     KisLinkedPalette finalPal = st.livePalette;
@@ -767,17 +770,21 @@ void OkColorPickerPopup::applyNow()
 
     const KoColorSpace *cs = KoColorSpaceRegistry::instance()->rgb8();
     KoColor kc(qc, cs);
+
+    if (m_paletteShop.active && m_paletteShop.image) {
+        m_paletteShop.pendingColor = qc;
+        m_paletteShop.livePalette.setEffectiveColor(m_paletteShop.styleId, qc);
+        // Fast live preview: only active frame in-place, skip setFGColor storm during drag!
+        KisLinkedPaletteManager::instance()->applyPaletteRecolor(
+            m_paletteShop.image, m_paletteShop.livePalette, m_paletteShop.styleId,
+            KisNodeSP(), nullptr, true);
+        return;
+    }
+
     m_vm->canvasResourceProvider()->setFGColor(kc);
 
     if (m_canvasOverlay->isOverlayVisible()) {
         m_canvasOverlay->setColor(qc);
-    }
-    if (m_paletteShop.active && m_paletteShop.image) {
-        m_paletteShop.pendingColor = qc;
-        m_paletteShop.livePalette.setEffectiveColor(m_paletteShop.styleId, qc);
-        KisLinkedPaletteManager::instance()->applyPaletteRecolor(
-            m_paletteShop.image, m_paletteShop.livePalette, m_paletteShop.styleId);
-        return;
     }
     if (m_shopSession && m_shopSession->isReady()) {
         m_shopSession->recolor(kc);

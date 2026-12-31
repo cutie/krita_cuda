@@ -951,7 +951,8 @@ void KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
                                                 KisPaintLayer *layer,
                                                 const KisLinkedPalette &palette,
                                                 int styleIdFilter,
-                                                KUndo2Command *undoParent)
+                                                KUndo2Command *undoParent,
+                                                bool currentFrameOnly)
 {
     if (!image || !layer || !layer->paintDevice()) return;
     QHash<quint16, QColor> styleColors;
@@ -963,86 +964,106 @@ void KisLinkedPaletteManager::recolorPaintLayer(KisImageSP image,
     if (styleColors.isEmpty()) return;
 
     KisPaintDeviceSP dev = layer->paintDevice();
-    bool anyChanged = false;
+    QRect dirtyRect;
 
     if (auto *ch = dynamic_cast<KisRasterKeyframeChannel *>(layer->getKeyframeChannel(KisKeyframeChannel::Raster.id()))) {
         if (!dev->framesInterface()) return;
+        const int curTime = image->animationInterface() ? image->animationInterface()->currentUITime() : 0;
+        const int curFid = currentLayerFrameId(layer);
         QSet<int> doneIds;
-        for (int t : ch->allKeyframeTimes()) {
-            KisRasterKeyframeSP kf = ch->keyframeAt<KisRasterKeyframe>(t);
-            if (!kf || doneIds.contains(kf->frameID())) continue;
-            doneIds.insert(kf->frameID());
+        QList<int> times = currentFrameOnly ? QList<int>{curTime} : ch->allKeyframeTimes().values();
+        for (int t : times) {
+            KisRasterKeyframeSP kf = currentFrameOnly
+                ? ch->activeKeyframeAt<KisRasterKeyframe>(t)
+                : ch->keyframeAt<KisRasterKeyframe>(t);
+            const int fid = kf ? kf->frameID() : (currentFrameOnly ? curFid : -1);
+            if (fid < 0 || doneIds.contains(fid)) continue;
+            doneIds.insert(fid);
 
-            const int fid = kf->frameID();
             KisPaintDeviceSP idxDev = loadIndexDeviceIfPresent(image, layer, fid);
-            if (!idxDev || idxDev->exactBounds().isEmpty()) continue;
+            if (!idxDev) continue;
+            const QRect idxBounds = idxDev->exactBounds();
+            if (idxBounds.isEmpty()) continue;
 
-            KisPaintDeviceSP before = new KisPaintDevice(dev->colorSpace());
-            before->setDefaultBounds(dev->defaultBounds());
-            dev->framesInterface()->writeFrameToDevice(fid, before);
+            if (currentFrameOnly && !undoParent) {
+                // Fast live-preview path: mutate active frame device directly in-place (zero clone allocations!)
+                recolorDeviceWithIndex(dev, idxDev, styleColors);
+                dirtyRect |= idxBounds;
+            } else {
+                KisPaintDeviceSP before = new KisPaintDevice(dev->colorSpace());
+                before->setDefaultBounds(dev->defaultBounds());
+                dev->framesInterface()->writeFrameToDevice(fid, before);
 
-            KisPaintDeviceSP after = new KisPaintDevice(*before);
-            recolorDeviceWithIndex(after, idxDev, styleColors);
-            dev->framesInterface()->uploadFrame(fid, after);
-            anyChanged = true;
+                KisPaintDeviceSP after = new KisPaintDevice(*before);
+                recolorDeviceWithIndex(after, idxDev, styleColors);
+                dev->framesInterface()->uploadFrame(fid, after);
+                dirtyRect |= idxBounds;
 
-            if (undoParent) {
-                struct RecolorFrameCmd : public KUndo2Command {
-                    KisPaintDeviceSP d;
-                    int frameId;
-                    KisPaintDeviceSP b, a;
-                    KisNodeWSP layerW;
-                    bool first {true};
-                    RecolorFrameCmd(KisPaintDeviceSP dev_, int fid_, KisPaintDeviceSP before_, KisPaintDeviceSP after_,
-                                    KisNodeWSP lw, KUndo2Command *parent)
-                        : KUndo2Command(parent), d(dev_), frameId(fid_), b(before_), a(after_), layerW(lw) {}
-                    void redo() override {
-                        if (first) { first = false; return; }
-                        if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, a);
-                        if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
-                    }
-                    void undo() override {
-                        if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, b);
-                        if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
-                    }
-                };
-                new RecolorFrameCmd(dev, fid, before, after, KisNodeWSP(layer), undoParent);
+                if (undoParent) {
+                    struct RecolorFrameCmd : public KUndo2Command {
+                        KisPaintDeviceSP d;
+                        int frameId;
+                        KisPaintDeviceSP b, a;
+                        KisNodeWSP layerW;
+                        bool first {true};
+                        RecolorFrameCmd(KisPaintDeviceSP dev_, int fid_, KisPaintDeviceSP before_, KisPaintDeviceSP after_,
+                                        KisNodeWSP lw, KUndo2Command *parent)
+                            : KUndo2Command(parent), d(dev_), frameId(fid_), b(before_), a(after_), layerW(lw) {}
+                        void redo() override {
+                            if (first) { first = false; return; }
+                            if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, a);
+                            if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
+                        }
+                        void undo() override {
+                            if (d && d->framesInterface()) d->framesInterface()->uploadFrame(frameId, b);
+                            if (layerW.isValid() && layerW->refCount() > 0) layerW.toStrongRef()->setDirty();
+                        }
+                    };
+                    new RecolorFrameCmd(dev, fid, before, after, KisNodeWSP(layer), undoParent);
+                }
             }
         }
     } else {
         KisPaintDeviceSP idxDev = loadIndexDeviceIfPresent(image, layer, 0);
-        if (idxDev && !idxDev->exactBounds().isEmpty()) {
-            KisTransaction txn(dev);
-            recolorDeviceWithIndex(dev, idxDev, styleColors);
-            KUndo2Command *c = txn.endAndTake();
-            if (undoParent && c) {
-                struct WrapTxn : public KUndo2Command {
-                    std::unique_ptr<KUndo2Command> inner;
-                    KisNodeWSP lw;
-                    bool first {true};
-                    WrapTxn(KUndo2Command *i, KisNodeWSP l, KUndo2Command *p) : KUndo2Command(p), inner(i), lw(l) {}
-                    void redo() override {
-                        if (first) { first = false; return; }
-                        inner->redo();
-                        if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
+        if (idxDev) {
+            const QRect idxBounds = idxDev->exactBounds();
+            if (!idxBounds.isEmpty()) {
+                if (currentFrameOnly && !undoParent) {
+                    recolorDeviceWithIndex(dev, idxDev, styleColors);
+                } else {
+                    KisTransaction txn(dev);
+                    recolorDeviceWithIndex(dev, idxDev, styleColors);
+                    KUndo2Command *c = txn.endAndTake();
+                    if (undoParent && c) {
+                        struct WrapTxn : public KUndo2Command {
+                            std::unique_ptr<KUndo2Command> inner;
+                            KisNodeWSP lw;
+                            bool first {true};
+                            WrapTxn(KUndo2Command *i, KisNodeWSP l, KUndo2Command *p) : KUndo2Command(p), inner(i), lw(l) {}
+                            void redo() override {
+                                if (first) { first = false; return; }
+                                inner->redo();
+                                if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
+                            }
+                            void undo() override {
+                                inner->undo();
+                                if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
+                            }
+                        };
+                        new WrapTxn(c, KisNodeWSP(layer), undoParent);
+                    } else {
+                        delete c;
                     }
-                    void undo() override {
-                        inner->undo();
-                        if (lw.isValid() && lw->refCount() > 0) lw.toStrongRef()->setDirty();
-                    }
-                };
-                new WrapTxn(c, KisNodeWSP(layer), undoParent);
-            } else {
-                delete c;
+                }
+                dirtyRect |= idxBounds;
             }
-            anyChanged = true;
         }
     }
 
-    if (anyChanged) {
-        layer->setDirty();
-        if (image->animationInterface()) {
-            image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), image->bounds());
+    if (!dirtyRect.isEmpty()) {
+        layer->setDirty(dirtyRect);
+        if (!currentFrameOnly && image->animationInterface()) {
+            image->animationInterface()->invalidateFrames(KisTimeSpan::infinite(0), dirtyRect);
         }
     }
 }
@@ -1051,7 +1072,8 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
                                                   const KisLinkedPalette &palette,
                                                   int styleIdFilter,
                                                   KisNodeSP specificLevel,
-                                                  KUndo2Command *undoParent)
+                                                  KUndo2Command *undoParent,
+                                                  bool currentFrameOnly)
 {
     if (!image || palette.id.isEmpty()) return;
 
@@ -1062,7 +1084,7 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         const QString uid = pl->uuid().toString();
         if (recoloredLayerUuids.contains(uid)) return;
         recoloredLayerUuids.insert(uid);
-        recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent);
+        recolorPaintLayer(image, pl, palette, styleIdFilter, undoParent, currentFrameOnly);
         touchedLevelUuids.insert(uid);
         for (KisNodeSP p = pl->parent(); p; p = p->parent()) {
             touchedLevelUuids.insert(p->uuid().toString());
@@ -1095,7 +1117,9 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
                 }
             }
         });
-        image->refreshGraphAsync();
+        if (!currentFrameOnly) {
+            image->refreshGraphAsync();
+        }
     }
 }
 

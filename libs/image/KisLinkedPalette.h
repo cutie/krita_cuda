@@ -101,11 +101,14 @@ public:
     // ---- Live & undoable recolor across all frames of a Level/Sub-Xsheet -
     /// Recolors all frames of every layer bound to `palette.id` (or `specificLevel` if non-null).
     /// When `styleIdFilter > 0`, only pixels with that Style ID are updated; when <= 0, all styles update (variant swap).
+    /// When `currentFrameOnly` is true (live drag preview), skips allocating before/after undo copies,
+    /// skips off-screen frames, and only dirties the touched bounding rect.
     void applyPaletteRecolor(KisImageSP image,
                              const KisLinkedPalette &palette,
                              int styleIdFilter = -1,
                              KisNodeSP specificLevel = KisNodeSP(),
-                             KUndo2Command *undoParent = nullptr);
+                             KUndo2Command *undoParent = nullptr,
+                             bool currentFrameOnly = false);
 
     /// Samples the Style ID under `imagePos` across visible layers under `rootNode` (top-to-bottom).
     /// Returns 0 if no indexed pixel is found at `imagePos`.
@@ -134,7 +137,8 @@ private:
                            KisPaintLayer *layer,
                            const KisLinkedPalette &palette,
                            int styleIdFilter,
-                           KUndo2Command *undoParent);
+                           KUndo2Command *undoParent,
+                           bool currentFrameOnly);
 
     mutable QRecursiveMutex m_mutex;
     QString m_activePaletteId;

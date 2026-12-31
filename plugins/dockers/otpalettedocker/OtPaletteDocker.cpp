@@ -690,7 +690,7 @@ void OtPaletteDock::editStyleColorLive(int styleId)
 
     connect(&debounce, &QTimer::timeout, &dlg, [&]() {
         livePal.setEffectiveColor(styleId, pendingColor);
-        KisLinkedPaletteManager::instance()->applyPaletteRecolor(img, livePal, styleId);
+        KisLinkedPaletteManager::instance()->applyPaletteRecolor(img, livePal, styleId, KisNodeSP(), nullptr, true);
     });
     connect(selector, &KisColorSelectorInterface::sigNewColor, &dlg, [&](const KoColor &kc) {
         const QColor c = kc.toQColor();
