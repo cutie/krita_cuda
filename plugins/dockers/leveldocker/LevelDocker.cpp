@@ -15,6 +15,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QToolButton>
@@ -347,6 +348,28 @@ LevelDock::LevelDock()
     connect(m_castList, &QListWidget::itemDoubleClicked, this, &LevelDock::onCastItemDoubleClicked);
     connect(m_stripList, &QListWidget::itemClicked, this, &LevelDock::onStripItemClicked);
     connect(m_stripList, &QListWidget::itemDoubleClicked, this, &LevelDock::onStripItemDoubleClicked);
+
+    // F2 renames the selected Level / Sub-Xsheet (in Cast) or Drawing (in Level Strip)
+    auto *renameLevelSc = new QShortcut(QKeySequence(Qt::Key_F2), m_castList);
+    renameLevelSc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(renameLevelSc, &QShortcut::activated, this, [this]() {
+        KisNodeSP lvl = selectedLevel();
+        if (!lvl) return;
+        bool ok = false;
+        const QString next = QInputDialog::getText(this, i18n("Rename Level / Sub-Xsheet"),
+                                                   i18n("Name:"), QLineEdit::Normal, lvl->name(), &ok);
+        if (ok && !next.trimmed().isEmpty()) {
+            lvl->setName(next.trimmed());
+            refreshAll();
+        }
+    });
+    auto *renameDrwSc = new QShortcut(QKeySequence(Qt::Key_F2), m_stripList);
+    renameDrwSc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(renameDrwSc, &QShortcut::activated, this, [this]() {
+        if (QListWidgetItem *it = m_stripList->currentItem()) {
+            onStripItemDoubleClicked(it);
+        }
+    });
 
     connect(KisLevelViewController::instance(), &KisLevelViewController::sigLevelViewChanged,
             this, [this](bool, KisNodeSP, int) { refreshBanner(); });

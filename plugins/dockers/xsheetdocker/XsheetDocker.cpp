@@ -1067,6 +1067,20 @@ void XsheetGridWidget::mouseDoubleClickEvent(QMouseEvent *event)
 
 void XsheetGridWidget::keyPressEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_F2 && m_selCol >= 0 && m_selCol < m_columns.size()) {
+        KisNodeSP node = m_columns[m_selCol];
+        if (node) {
+            bool ok = false;
+            const QString next = QInputDialog::getText(this, i18n("Rename Column / Sub-Xsheet"),
+                                                       i18n("Name:"), QLineEdit::Normal, node->name(), &ok);
+            if (ok && !next.trimmed().isEmpty()) {
+                node->setName(next.trimmed());
+                invalidateGridCache();
+                update();
+            }
+        }
+        return;
+    }
     if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) &&
         m_selCol >= 0 && m_selCol < m_columns.size() && m_selRowStart >= 0) {
         beginInlineEdit(m_selRowStart, m_selCol);

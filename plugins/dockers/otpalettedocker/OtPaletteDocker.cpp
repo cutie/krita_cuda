@@ -560,7 +560,14 @@ void OtPaletteDock::onSwatchClicked(QListWidgetItem *item)
     if (c.isValid() && viewManager() && viewManager()->canvasResourceProvider()) {
         viewManager()->canvasResourceProvider()->setFGColor(KoColor(c, img->colorSpace()));
     }
-    refreshSwatches();
+    // Update icons in-place (DO NOT call refreshSwatches() here — clearing the QListWidget
+    // destroys the clicked item before Qt's second click arrives, breaking itemDoubleClicked!)
+    for (int i = 0; i < m_swatchList->count(); ++i) {
+        if (QListWidgetItem *it = m_swatchList->item(i)) {
+            const int id = it->data(ROLE_STYLE_ID).toInt();
+            it->setIcon(makeSwatchIcon(pal.effectiveColor(id), id, id == sid));
+        }
+    }
 }
 
 void OtPaletteDock::onSwatchDoubleClicked(QListWidgetItem *item)
