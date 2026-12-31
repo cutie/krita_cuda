@@ -44,6 +44,9 @@ struct KisOnionSkinCompositor::Private
     QVector<int> forwardOpacities;
     int configSeqNo = 0;
     bool wrapAround = false;
+    std::atomic<bool> liveOnionActive{false};
+    std::atomic<float> liveOnionStrength{1.0f};
+    std::atomic<float> liveOnionBias{0.0f};
     QSet<int> colorLabelFilter;
 
     // OpenToonz-style Shift & Trace state (transient, never persisted to .kra)
@@ -251,6 +254,28 @@ int KisOnionSkinCompositor::configSeqNo() const
 bool KisOnionSkinCompositor::wrapAround() const
 {
     return m_d->wrapAround;
+}
+
+void KisOnionSkinCompositor::setLiveOnionGesture(bool active, float strengthScale, float bias)
+{
+    m_d->liveOnionStrength.store(qBound(0.0f, strengthScale, 2.5f), std::memory_order_release);
+    m_d->liveOnionBias.store(qBound(-1.0f, bias, 1.0f), std::memory_order_release);
+    m_d->liveOnionActive.store(active, std::memory_order_release);
+}
+
+bool KisOnionSkinCompositor::liveOnionGestureActive() const
+{
+    return m_d->liveOnionActive.load(std::memory_order_acquire);
+}
+
+float KisOnionSkinCompositor::liveOnionStrength() const
+{
+    return m_d->liveOnionStrength.load(std::memory_order_acquire);
+}
+
+float KisOnionSkinCompositor::liveOnionBias() const
+{
+    return m_d->liveOnionBias.load(std::memory_order_acquire);
 }
 
 void KisOnionSkinCompositor::setColorLabelFilter(QSet<int> colors)

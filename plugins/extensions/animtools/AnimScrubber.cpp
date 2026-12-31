@@ -20,6 +20,8 @@
 #include <kis_canvas2.h>
 #include <kis_image.h>
 #include <kis_image_animation_interface.h>
+#include <kis_onion_skin_compositor.h>
+#include <kis_canvas2.h>
 #include <kis_keyframe_channel.h>
 #include <kis_node.h>
 #include <kis_time_span.h>
@@ -421,16 +423,28 @@ void AnimScrubber::beginScrub()
     if (m_scrubbing) return;
     stopTransport();
     m_scrubbing = true;
-    if (qApp) qApp->setProperty("gumdrops_anim_scrubbing", true);
     m_accumPx = 0.0;
     m_lastCursor = QCursor::pos();
+    m_scrubStartCursor = m_lastCursor;
+    m_liveOnionStrength = 1.0f;
+    m_liveOnionBias = 0.0f;
+    m_hasTiltAnchor = false;
+    m_tiltAnchor = 0.0;
+    m_tiltRangeDeg = std::clamp(readAnimSetting(QStringLiteral("tilt_range"), QStringLiteral("25")).toDouble(), 2.0, 60.0);
+    m_tiltThresholdDeg = std::clamp(readAnimSetting(QStringLiteral("tilt_threshold"), QStringLiteral("3")).toDouble(), 0.0, 15.0);
 }
 
 void AnimScrubber::endScrub()
 {
     m_scrubbing = false;
-    if (qApp) qApp->setProperty("gumdrops_anim_scrubbing", false);
     m_accumPx = 0.0;
+    m_hasTiltAnchor = false;
+    if (KisOnionSkinCompositor::instance()->liveOnionGestureActive()) {
+        KisOnionSkinCompositor::instance()->setLiveOnionGesture(false, 1.0f, 0.0f);
+        if (m_vm && m_vm->canvasBase()) {
+            m_vm->canvasBase()->updateCanvas();
+        }
+    }
 }
 
 void AnimScrubber::slotScrubReleaseTimeout()
@@ -484,7 +498,41 @@ bool AnimScrubber::eventFilter(QObject * /*obj*/, QEvent *ev)
 
     if (isMove) {
         if (m_scrubbing) {
-            handleScrubMove(QCursor::pos());
+            const QPoint gp = QCursor::pos();
+            // Vertical drag adjusts live GL onion-skin strength (UP = stronger, DOWN = weaker)
+            const int totalDy = m_scrubStartCursor.y() - gp.y();
+            bool onionChanged = false;
+            const float nextStrength = qBound(0.0f, 1.0f + float(totalDy) / 180.0f, 2.5f);
+            if (qAbs(nextStrength - m_liveOnionStrength) >= 0.01f) {
+                m_liveOnionStrength = nextStrength;
+                onionChanged = true;
+            }
+            // Pen xTilt shifts past/future onion-skin balance (-1 = past, +1 = future)
+            if (t == QEvent::TabletMove) {
+                auto *te = static_cast<QTabletEvent *>(ev);
+                const double xt = te->xTilt();
+                if (!m_hasTiltAnchor) {
+                    m_hasTiltAnchor = true;
+                    m_tiltAnchor = xt;
+                } else {
+                    const double rawDelta = xt - m_tiltAnchor;
+                    const double delta = (std::abs(rawDelta) < m_tiltThresholdDeg) ? 0.0 : rawDelta;
+                    const float nextBias = (m_tiltRangeDeg > 0.0)
+                        ? qBound(-1.0f, float(delta / m_tiltRangeDeg), 1.0f)
+                        : 0.0f;
+                    if (qAbs(nextBias - m_liveOnionBias) >= 0.02f) {
+                        m_liveOnionBias = nextBias;
+                        onionChanged = true;
+                    }
+                }
+            }
+            if (onionChanged) {
+                KisOnionSkinCompositor::instance()->setLiveOnionGesture(true, m_liveOnionStrength, m_liveOnionBias);
+                if (m_vm && m_vm->canvasBase()) {
+                    m_vm->canvasBase()->updateCanvas();
+                }
+            }
+            handleScrubMove(gp);
             return true;
         }
         return false;

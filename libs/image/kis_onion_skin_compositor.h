@@ -45,6 +45,14 @@ public:
 
     bool wrapAround() const;
 
+    /// Live viewport-only onion-skin gesture override (Space-hold drag + pen tilt).
+    /// strengthScale >= 0 multiplies overall onion opacity (1.0 = normal, 0.0 = hidden).
+    /// bias in [-1, 1]: -1 = past only, 0 = balanced, +1 = future only.
+    void setLiveOnionGesture(bool active, float strengthScale = 1.0f, float bias = 0.0f);
+    bool liveOnionGestureActive() const;
+    float liveOnionStrength() const;
+    float liveOnionBias() const;
+
     void setColorLabelFilter(QSet<int> colors);
     QSet<int> colorLabelFilter();
 

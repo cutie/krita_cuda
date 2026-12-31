@@ -82,7 +82,14 @@ private:
     // Scrub state
     bool m_scrubbing = false;
     QPoint m_lastCursor;
+    QPoint m_scrubStartCursor;
     double m_accumPx = 0.0;
+    float m_liveOnionStrength = 1.0f;
+    float m_liveOnionBias = 0.0f;
+    bool m_hasTiltAnchor = false;
+    double m_tiltAnchor = 0.0;
+    double m_tiltRangeDeg = 25.0;
+    double m_tiltThresholdDeg = 3.0;
     int m_pxPerFrame = 22;
     bool m_fineEnabled = true;
     bool m_fineInvert = true;

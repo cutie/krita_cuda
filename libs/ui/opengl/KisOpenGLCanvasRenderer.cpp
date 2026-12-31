@@ -1092,6 +1092,11 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
     const bool wrapAround = comp->wrapAround();
     const bool stEnabled = comp->shiftTraceEnabled();
     const auto flipMode = comp->shiftTraceFlipMode();
+    const bool liveOnion = comp->liveOnionGestureActive();
+    const float liveStrength = liveOnion ? comp->liveOnionStrength() : 1.0f;
+    const float liveBias = liveOnion ? comp->liveOnionBias() : 0.0f;
+    const float pastMult = liveOnion ? (1.0f - liveBias) : 1.0f;
+    const float futureMult = liveOnion ? (1.0f + liveBias) : 1.0f;
 
     auto nextKeyTime = [&](KisKeyframeChannel *ch, int t, int originTime, bool backwards, const QSet<int> *usedTimes) -> int {
         const int maxSteps = qMax(1, ch->keyframeCount());
@@ -1321,7 +1326,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                 tBack = nextKeyTime(ch, tBack, originTime, true, &usedTimes);
                 if (tBack >= 0) {
                     usedTimes.insert(tBack);
-                    const float op = float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp;
+                    const float op = qBound(0.0f, float(mainScale * int(cfg.onionSkinState(-offset)) * cfg.onionSkinOpacity(-offset) / 255.0) * layerOp * liveStrength * pastMult, 1.0f);
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tBack)) {
                             const QTransform xf = ((stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(0) : QTransform()) * parentXf;
@@ -1334,7 +1339,7 @@ void KisOpenGLCanvasRenderer::drawOnionSkins(const QRect &updateRect)
                 tFwd = nextKeyTime(ch, tFwd, originTime, false, &usedTimes);
                 if (tFwd >= 0) {
                     usedTimes.insert(tFwd);
-                    const float op = float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp;
+                    const float op = qBound(0.0f, float(mainScale * int(cfg.onionSkinState(offset)) * cfg.onionSkinOpacity(offset) / 255.0) * layerOp * liveStrength * futureMult, 1.0f);
                     if (op > 0.001f) {
                         if (Private::OnionTexEntry *e = resolveGhost(tFwd)) {
                             const QTransform xf = ((stEnabled && offset == 1) ? comp->shiftTraceGhostTransform(1) : QTransform()) * parentXf;
