@@ -5,6 +5,7 @@
  */
 
 #include "kis_base_node.h"
+#include "KisSpriteLayer.h"
 #include <klocalizedstring.h>
 
 #include <kis_image.h>
@@ -329,6 +330,9 @@ bool KisBaseNode::isEditable(bool checkVisibility) const
 
 bool KisBaseNode::hasEditablePaintDevice() const
 {
+    if (const auto *sp = qobject_cast<const KisSpriteLayer *>(this)) {
+        if (sp->isSymbolGroup()) return false;
+    }
     return paintDevice() && isEditable();
 }
 

@@ -1324,15 +1324,15 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
         if (prof) tSp.start();
         const QRect useDirty = totalDirtyRect.isEmpty() ? image->bounds() : totalDirtyRect;
         if (image->isolationRootNode()) {
-            // Inside Level View / Sub-Xsheet: dirty the isolated root ONCE.
-            image->isolationRootNode()->setDirty(useDirty);
+            // Inside Level View / Sub-Xsheet: request ONE async projection update on the isolated root.
+            image->requestProjectionUpdate(image->isolationRootNode().data(), {useDirty}, KisProjectionUpdateFlag::None);
             spritesDirtied = 1;
         } else if (!touchedLevelUuids.isEmpty()) {
-            // In Scene View: dirty only visible top-level KisSpriteLayer(s) under rootLayer.
+            // In Scene View: request projection update only on visible top-level KisSpriteLayer(s).
             for (KisNodeSP c = image->rootLayer()->firstChild(); c; c = c->nextSibling()) {
                 if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(c.data())) {
                     if (sp->visible(false) && touchedLevelUuids.contains(sp->drawingSetUuid())) {
-                        sp->setDirty(useDirty);
+                        image->requestProjectionUpdate(sp, {useDirty}, KisProjectionUpdateFlag::None);
                         ++spritesDirtied;
                     }
                 }
