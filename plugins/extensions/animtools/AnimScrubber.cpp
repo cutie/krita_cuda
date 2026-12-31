@@ -589,8 +589,16 @@ bool AnimScrubber::eventFilter(QObject * /*obj*/, QEvent *ev)
                 m_mode = static_cast<AnimScrubMode>(
                     std::clamp(readAnimSetting(QStringLiteral("default_mode"), QStringLiteral("0")).toInt(), 0, 3));
                 // SingleFrame steps once per tap (no hold-repeat);
-                // Normal, Block, and Keyframe repeat while held.
-                if (!ke->isAutoRepeat() || m_mode != AnimScrubMode::SingleFrame) {
+                // Normal, Block, and Keyframe repeat while held, pacing repeats
+                // so the in-flight frame actually finishes rendering instead of
+                // being starved/cancelled on every X11 key-repeat tick.
+                const bool isRepeat = ke->isAutoRepeat();
+                bool frameReady = true;
+                if (isRepeat && m_vm && m_vm->image()) {
+                    KisImageSP img = m_vm->image();
+                    frameReady = img->isIdle(true);
+                }
+                if ((!isRepeat || (m_mode != AnimScrubMode::SingleFrame && frameReady))) {
                     m_lastStepTimer.start();
                     m_accumPx = 0.0;
                     m_lastCursor = QCursor::pos();
