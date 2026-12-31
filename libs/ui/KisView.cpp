@@ -8,6 +8,10 @@
 #include "KisView.h"
 
 #include "KisView_p.h"
+#include "KisLevelCast.h"
+#include <KisSpriteLayer.h>
+#include <kis_group_layer.h>
+#include <kis_image_animation_interface.h>
 
 #include <KoDockFactoryBase.h>
 #include <KoDockRegistry.h>
@@ -482,6 +486,41 @@ void KisView::dropEvent(QDropEvent *event)
 
     if (event->keyboardModifiers() & Qt::ShiftModifier && imageBounds.contains(imgCursorPos)) {
         forcedCenter = imgCursorPos;
+    }
+
+    if (KisLevelCast::hasLevelMime(event->mimeData())) {
+        const KisLevelCast::DragPayload payload = KisLevelCast::decodeMime(event->mimeData());
+        if (payload.valid) {
+            KisNodeSP lvl;
+            for (const KisNodeSP &cand : KisLevelCast::allLevels(kisimage)) {
+                if (cand && cand->uuid().toString() == payload.levelUuid) {
+                    lvl = cand;
+                    break;
+                }
+            }
+            if (lvl) {
+                KisNodeSP targetContainer;
+                if (KisLevelViewController::instance()->isInLevelView(kisimage)) {
+                    KisNodeSP activeLvl = KisLevelViewController::instance()->activeLevel(kisimage);
+                    if (activeLvl && qobject_cast<KisGroupLayer *>(activeLvl.data()) && activeLvl != lvl) {
+                        targetContainer = activeLvl;
+                    }
+                }
+                const int curFrame = kisimage->animationInterface()
+                    ? kisimage->animationInterface()->currentUITime() : 0;
+                KisNodeSP sp = KisLevelCast::exposeLevel(
+                    kisimage, lvl, curFrame, nullptr, payload.drawings, nullptr, targetContainer);
+                if (sp && d->viewManager) {
+                    if (d->viewManager->nodeManager()) {
+                        d->viewManager->nodeManager()->slotNonUiActivatedNode(sp);
+                    }
+                    d->viewManager->showFloatingMessage(
+                        i18n("Exposed '%1' at frame %2", lvl->name(), curFrame), QIcon());
+                }
+                event->acceptProposedAction();
+                return;
+            }
+        }
     }
 
     if (event->mimeData()->hasFormat("application/x-krita-node-internal-pointer")) {
@@ -1442,6 +1481,9 @@ void KisView::closeView()
 bool KisView::shouldAcceptDrag(const QDropEvent *event) const
 {
     const QMimeData *data = event->mimeData();
+    if (KisLevelCast::hasLevelMime(data)) {
+        return true;
+    }
     if (data->hasFormat(QStringLiteral("application/x-krita-node-internal-pointer"))) {
         // Don't allow dragging layers onto their own canvas, that really only
         // gets triggered accidentally if you're a bit sloppy about selecting
