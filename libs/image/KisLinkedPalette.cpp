@@ -243,22 +243,53 @@ void recolorDeviceWithIndex(KisPaintDeviceSP pxDev,
         if (profWrite) tWrite.start();
 
         // Write ONLY the matching horizontal spans straight into Krita's live tiles!
-        KisRandomAccessorSP acc = pxDev->createRandomAccessorNG();
-        for (const Run &run : cache.runs) {
-            int x = run.x0;
-            while (x <= run.x1) {
-                acc->moveTo(x, run.y);
-                const int contig = qMin(run.x1 - x + 1, acc->numContiguousColumns(x));
-                quint8 *dst = acc->rawData();
-                for (int k = 0; k < contig; ++k, dst += 4) {
-                    if (dst[3] != 0) {
-                        dst[0] = b;
-                        dst[1] = g;
-                        dst[2] = r;
+        // Split across CPU threads by 64px tile-row band so disjoint tiles never contend.
+        const int numRuns = int(cache.runs.size());
+        const int threads = (numRuns >= 256)
+            ? qBound(1, int(std::thread::hardware_concurrency()), numRuns / 64)
+            : 1;
+        auto writeSlice = [&](int from, int to) {
+            KisRandomAccessorSP acc = pxDev->createRandomAccessorNG();
+            for (int i = from; i < to; ++i) {
+                const Run &run = cache.runs[size_t(i)];
+                int x = run.x0;
+                while (x <= run.x1) {
+                    acc->moveTo(x, run.y);
+                    const int contig = qMin(run.x1 - x + 1, acc->numContiguousColumns(x));
+                    quint8 *dst = acc->rawData();
+                    for (int k = 0; k < contig; ++k, dst += 4) {
+                        if (dst[3] != 0) {
+                            dst[0] = b;
+                            dst[1] = g;
+                            dst[2] = r;
+                        }
                     }
+                    x += contig;
                 }
-                x += contig;
             }
+        };
+        if (threads > 1) {
+            // Find tile-row-aligned split boundaries (y >> 6) so two threads never touch the same 64x64 tile!
+            std::vector<int> splits;
+            splits.push_back(0);
+            const int targetChunk = (numRuns + threads - 1) / threads;
+            for (int idx = targetChunk; idx < numRuns; ) {
+                const int tileY = cache.runs[size_t(idx)].y >> 6;
+                while (idx < numRuns && (cache.runs[size_t(idx)].y >> 6) == tileY) ++idx;
+                if (idx < numRuns) {
+                    splits.push_back(idx);
+                    idx += targetChunk;
+                }
+            }
+            splits.push_back(numRuns);
+            std::vector<std::thread> pool;
+            for (size_t s = 1; s + 1 < splits.size(); ++s) {
+                pool.emplace_back(writeSlice, splits[s], splits[s + 1]);
+            }
+            writeSlice(splits[0], splits[1]);
+            for (std::thread &th : pool) th.join();
+        } else {
+            writeSlice(0, numRuns);
         }
         if (profWrite) {
             const qreal wms = tWrite.nsecsElapsed() * 1e-6;
@@ -1270,14 +1301,17 @@ void KisLinkedPaletteManager::applyPaletteRecolor(KisImageSP image,
     }
 
     // Refresh exposed KisSpriteLayer columns referencing the recolored Level/Sub-Xsheet!
-    // During live drag (`currentFrameOnly`), skip resyncAll() (and skip off-screen scene columns)
-    // so we don't trigger full-canvas recomposites on every tick.
+    // NEVER call sp->exactBounds() during live drag — on deeply nested Sub-Xsheets it
+    // recursively walks every child's exactBounds() and burns ~840ms per tick!
     if (!touchedLevelUuids.isEmpty() && (!currentFrameOnly || !image->isolationRootNode())) {
+        const QRect imgBounds = image->bounds();
         KisLayerUtils::recursiveApplyNodes(image->root(), [&](KisNodeSP n) {
             if (KisSpriteLayer *sp = qobject_cast<KisSpriteLayer *>(n.data())) {
                 if (touchedLevelUuids.contains(sp->drawingSetUuid())) {
                     if (currentFrameOnly) {
-                        sp->setDirty(sp->exactBounds());
+                        if (sp->visible(false)) {
+                            sp->setDirty(imgBounds);
+                        }
                     } else {
                         sp->resyncAll();
                     }
