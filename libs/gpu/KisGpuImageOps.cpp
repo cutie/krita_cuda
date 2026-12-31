@@ -2947,6 +2947,50 @@ bool KisGpuImageOps::floodFill(KisPaintDeviceSP srcDevice,
     return true;
 }
 
+bool KisGpuImageOps::applyDilateOrErodeU8(KisPaintDeviceSP device,
+                                          const QRect &rect,
+                                          qreal radius,
+                                          bool erode)
+{
+    if (!device || rect.isEmpty() || !device->colorSpace() || device->colorSpace()->pixelSize() != 1) {
+        return false;
+    }
+    if (!KisCudaContext::instance()->isAvailable()) return false;
+    if (radius <= 0.0) return true;
+    const int64_t pxCount = int64_t(rect.width()) * int64_t(rect.height());
+    if (pxCount < 1024 && radius < 2.0) return false;
+
+    const int w = rect.width();
+    const int h = rect.height();
+    const size_t bytes = size_t(w) * size_t(h);
+
+    QMutexLocker locker(&s_opsMutex);
+    cudaStream_t st = GpuScratchPool::instance()->stream();
+
+    uint8_t *d_src = nullptr;
+    uint8_t *d_dst = nullptr;
+    if (cudaMalloc(&d_src, bytes) != cudaSuccess) return false;
+    if (cudaMalloc(&d_dst, bytes) != cudaSuccess) {
+        cudaFree(d_src);
+        return false;
+    }
+
+    std::vector<uint8_t> staging(bytes);
+    parallelReadBytes(device, staging.data(), rect, 1);
+
+    cudaMemcpyAsync(d_src, staging.data(), bytes, cudaMemcpyHostToDevice, st);
+    KisCuda::launchDilateOrErodeDiscU8(d_src, d_dst, w, h, float(radius), erode ? 1 : 0, st);
+    cudaMemcpyAsync(staging.data(), d_dst, bytes, cudaMemcpyDeviceToHost, st);
+    const cudaError_t err = cudaStreamSynchronize(st);
+
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    if (err != cudaSuccess) return false;
+
+    parallelWriteBytes(device, staging.data(), rect, 1);
+    return true;
+}
+
 void KisGpuImageOps::notifyDeviceDestroyed(const KisPaintDevice *device)
 {
     if (!device) return;

@@ -2651,4 +2651,73 @@ void launchFloodFillCompositeColor2D(uint8_t *d_dst,
     }
 }
 
+__global__ void dilateOrErodeDiscU8Kernel(const uint8_t *__restrict__ src,
+                                          uint8_t *__restrict__ dst,
+                                          int width,
+                                          int height,
+                                          int rCeil,
+                                          float radius,
+                                          float fadeStart,
+                                          float rMax,
+                                          int erode)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= width || y >= height) return;
+
+    float sum = 0.0f;
+    const float rMaxSq = rMax * rMax;
+
+    for (int dy = -rCeil; dy <= rCeil; ++dy) {
+        const float dyf = float(dy);
+        const float dySq = dyf * dyf;
+        if (dySq > rMaxSq) continue;
+        const int sy = (y + dy < 0) ? 0 : ((y + dy >= height) ? (height - 1) : (y + dy));
+        const uint8_t *row = src + size_t(sy) * size_t(width);
+
+        // Exact horizontal span inside the circle (skips empty corners)
+        const int dxMax = int(floorf(sqrtf(rMaxSq - dySq)));
+        for (int dx = -dxMax; dx <= dxMax; ++dx) {
+            const float dist = sqrtf(float(dx * dx) + dySq);
+            if (dist > rMax) continue;
+            float w = 1.0f;
+            if (dist > fadeStart) {
+                w = fmaxf(0.0f, radius - dist);
+            }
+            const int sx = (x + dx < 0) ? 0 : ((x + dx >= width) ? (width - 1) : (x + dx));
+            float v = float(row[sx]);
+            if (erode) v = 255.0f - v;
+            sum += v * w;
+            // Early exit once saturated to 255!
+            if (sum >= 255.0f) {
+                sum = 255.0f;
+                goto done;
+            }
+        }
+    }
+
+done:
+    int outVal = __float2int_rn(fminf(fmaxf(sum, 0.0f), 255.0f));
+    if (erode) outVal = 255 - outVal;
+    dst[size_t(y) * size_t(width) + size_t(x)] = uint8_t(outVal);
+}
+
+void launchDilateOrErodeDiscU8(const uint8_t *d_src,
+                               uint8_t *d_dst,
+                               int width,
+                               int height,
+                               float radius,
+                               int erode,
+                               cudaStream_t stream)
+{
+    if (width <= 0 || height <= 0) return;
+    const int rCeil = int(ceilf(radius));
+    const float fadeStart = fmaxf(1.0f, radius - 1.0f);
+    const float rMax = radius + 1e-3f;
+    const dim3 block(16, 16, 1);
+    const dim3 grid((width + 15) / 16, (height + 15) / 16, 1);
+    dilateOrErodeDiscU8Kernel<<<grid, block, 0, stream>>>(
+        d_src, d_dst, width, height, rCeil, radius, fadeStart, rMax, erode);
+}
+
 } // namespace KisCuda

@@ -447,6 +447,17 @@ void launchFloodFillCompositeColor2D(uint8_t *d_dst,
                                      cudaStream_t stream,
                                      int channelMask = 0x0F);
 
+/// Exact 1:1 circular disc dilate/erode for 1-byte U8 alpha/selection devices
+/// (matches KisGaussianKernel::createDilateMatrix + applyErodeU8).
+/// When `erode != 0`, fuses the 255-v inversion into both read and write in a single pass.
+void launchDilateOrErodeDiscU8(const uint8_t *d_src,
+                               uint8_t *d_dst,
+                               int width,
+                               int height,
+                               float radius,
+                               int erode,
+                               cudaStream_t stream);
+
 } // namespace KisCuda
 
 #endif // KIS_GPU_IMAGE_OPS_KERNELS_H

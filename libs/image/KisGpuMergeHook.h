@@ -40,6 +40,10 @@ struct KRITAIMAGE_EXPORT KisGpuMergeCallbacks {
                                  qreal xRadius,
                                  qreal yRadius,
                                  const QBitArray &channelFlags) = nullptr;
+    bool (*tryApplyDilateOrErodeU8)(KisPaintDevice *device,
+                                    const QRect &rect,
+                                    qreal radius,
+                                    bool erode) = nullptr;
     bool (*tryApplyColorFilter)(KisPaintDevice *device,
                                 const QRect &rect,
                                 const QString &filterId,
@@ -159,6 +163,10 @@ KRITAIMAGE_EXPORT bool tryApplyGaussianBlur(KisPaintDevice *device,
                                             qreal xRadius,
                                             qreal yRadius,
                                             const QBitArray &channelFlags);
+KRITAIMAGE_EXPORT bool tryApplyDilateOrErodeU8(KisPaintDevice *device,
+                                               const QRect &rect,
+                                               qreal radius,
+                                               bool erode);
 KRITAIMAGE_EXPORT bool tryApplyColorFilter(KisPaintDevice *device,
                                            const QRect &rect,
                                            const QString &filterId,

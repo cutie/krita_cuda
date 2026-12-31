@@ -118,6 +118,18 @@ bool tryApplyGaussianBlur(KisPaintDevice *device,
     return cb->tryApplyGaussianBlur(device, rect, xRadius, yRadius, channelFlags);
 }
 
+bool tryApplyDilateOrErodeU8(KisPaintDevice *device,
+                             const QRect &rect,
+                             qreal radius,
+                             bool erode)
+{
+    const KisGpuMergeCallbacks *cb = s_callbacks.load(std::memory_order_acquire);
+    if (!cb || !cb->tryApplyDilateOrErodeU8 || !device || rect.isEmpty()) {
+        return false;
+    }
+    return cb->tryApplyDilateOrErodeU8(device, rect, radius, erode);
+}
+
 bool tryApplyColorFilter(KisPaintDevice *device,
                          const QRect &rect,
                          const QString &filterId,

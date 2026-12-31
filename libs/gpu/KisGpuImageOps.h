@@ -48,6 +48,15 @@ public:
                                   const QBitArray &channelFlags);
 
     /**
+     * CUDA-accelerated circular disc dilate/erode for 1-byte U8 alpha/selection devices.
+     * Accelerates Layer Styles (Stroke, Drop Shadow Spread, Inner Shadow Choke, Outer/Inner Glow, Bevel).
+     */
+    static bool applyDilateOrErodeU8(KisPaintDeviceSP device,
+                                      const QRect &rect,
+                                      qreal radius,
+                                      bool erode);
+
+    /**
      * CUDA-accelerated color adjustment filters (HSV/HSL/HSI/HSY, Invert, Desaturate, Color Balance, Threshold).
      * Accelerates both Filter dialogs and live Filter Layers/Masks.
      */

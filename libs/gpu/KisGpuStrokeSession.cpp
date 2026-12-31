@@ -480,6 +480,7 @@ public:
         cb.isGpuTargetDevice = &GpuSessionRegistry::hookIsGpuTargetDevice;
         cb.tryStampDab = &GpuSessionRegistry::hookTryStampDab;
         cb.tryApplyGaussianBlur = &GpuSessionRegistry::hookTryApplyGaussianBlur;
+        cb.tryApplyDilateOrErodeU8 = &GpuSessionRegistry::hookTryApplyDilateOrErodeU8;
         cb.tryApplyColorFilter = &GpuSessionRegistry::hookTryApplyColorFilter;
         cb.tryApplyMotionBlur = &GpuSessionRegistry::hookTryApplyMotionBlur;
         cb.tryApplyConvolution2D = &GpuSessionRegistry::hookTryApplyConvolution2D;
@@ -996,6 +997,15 @@ public:
     {
         if (!device) return false;
         return KisGpuImageOps::applyGaussianBlur(KisPaintDeviceSP(device), rect, xRadius, yRadius, channelFlags);
+    }
+
+    static bool hookTryApplyDilateOrErodeU8(KisPaintDevice *device,
+                                            const QRect &rect,
+                                            qreal radius,
+                                            bool erode)
+    {
+        if (!device) return false;
+        return KisGpuImageOps::applyDilateOrErodeU8(KisPaintDeviceSP(device), rect, radius, erode);
     }
 
     static bool hookTryApplyColorFilter(KisPaintDevice *device,

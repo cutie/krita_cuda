@@ -359,6 +359,20 @@ void KisGaussianKernel::applyDilate(KisPaintDeviceSP device, const QRect &rect, 
 {
     KIS_SAFE_ASSERT_RECOVER_RETURN(device->colorSpace()->pixelSize() == 1);
 
+    if (!rect.isEmpty() && radius > 0.0 && (channelFlags.isEmpty() || channelFlags.testBit(0))) {
+        if (createTransaction) {
+            KisTransaction transaction(device);
+            if (KisGpuMergeHook::tryApplyDilateOrErodeU8(device.data(), rect, radius, false)) {
+                return;
+            }
+            transaction.revert();
+        } else {
+            if (KisGpuMergeHook::tryApplyDilateOrErodeU8(device.data(), rect, radius, false)) {
+                return;
+            }
+        }
+    }
+
     QPoint srcTopLeft = rect.topLeft();
 
     KisConvolutionPainter painter(device);
@@ -384,6 +398,20 @@ void KisGaussianKernel::applyDilate(KisPaintDeviceSP device, const QRect &rect, 
 void KisGaussianKernel::applyErodeU8(KisPaintDeviceSP device, const QRect &rect, qreal radius, const QBitArray &channelFlags, KoUpdater *progressUpdater, bool createTransaction)
 {
     KIS_SAFE_ASSERT_RECOVER_RETURN(device->colorSpace()->pixelSize() == 1);
+
+    if (!rect.isEmpty() && radius > 0.0 && (channelFlags.isEmpty() || channelFlags.testBit(0))) {
+        if (createTransaction) {
+            KisTransaction transaction(device);
+            if (KisGpuMergeHook::tryApplyDilateOrErodeU8(device.data(), rect, radius, true)) {
+                return;
+            }
+            transaction.revert();
+        } else {
+            if (KisGpuMergeHook::tryApplyDilateOrErodeU8(device.data(), rect, radius, true)) {
+                return;
+            }
+        }
+    }
 
     {
         KisSequentialIterator dstIt(device, rect);
